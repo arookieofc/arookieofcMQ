@@ -161,6 +161,15 @@ pub struct MessageExtBrokerInner {
 
 impl MessageExtBrokerInner {
     pub fn from_ext(mut ext: MessageExt) -> Self {
+        // Java: producer 侧 MessageClientIDSetter 在发送前注入 UNIQ_KEY
+        // → broker encode 的属性串**包含** UNIQ_KEY。此处补设后再编码，
+        // 保证序列化字节与 Java 一致（此前先编码后插入导致 UNIQ_KEY 丢失）。
+        if !ext.message.properties.contains_key(message_const::PROPERTY_UNIQ_KEY) {
+            let uniq = format!("{}#{}", hex(&ext.born_host), gen_uniq_seq());
+            ext.message
+                .properties
+                .insert(message_const::PROPERTY_UNIQ_KEY.to_string(), uniq);
+        }
         // Java: MessageExtBrokerInner#init 预先编码 properties 与 tagsCode
         let has_tag = ext
             .message
@@ -172,12 +181,6 @@ impl MessageExtBrokerInner {
             .map(|t| tags_string_to_tags_code(t))
             .unwrap_or(0);
         let bytes_props = encode_properties(&ext.message.properties);
-        if !ext.message.properties.contains_key(message_const::PROPERTY_UNIQ_KEY) {
-            let uniq = format!("{}#{}", hex(&ext.born_host), gen_uniq_seq());
-            ext.message
-                .properties
-                .insert(message_const::PROPERTY_UNIQ_KEY.to_string(), uniq);
-        }
         Self {
             message_ext: ext,
             bytes_props,
@@ -323,6 +326,9 @@ pub struct DecodedMessage {
 pub const PROPERTY_NAME_VALUE_SEPARATOR: char = '\u{0001}';
 pub const PROPERTY_SEPARATOR: char = '\u{0002}';
 
+/// Java: `MessageDecoder#messageProperties2String` ——
+/// 每对拼 `k\u{1}v\u{2}`，末尾 `deleteCharAt(sb.length()-1)` 去掉
+/// 最后一个 PROPERTY_SEPARATOR（对齐字节级格式：属性串不以 `\u{2}` 结尾）。
 pub fn encode_properties(properties: &HashMap<String, String>) -> Vec<u8> {
     let mut s = String::new();
     for (k, v) in properties {
@@ -330,6 +336,10 @@ pub fn encode_properties(properties: &HashMap<String, String>) -> Vec<u8> {
         s.push(PROPERTY_NAME_VALUE_SEPARATOR);
         s.push_str(v);
         s.push(PROPERTY_SEPARATOR);
+    }
+    // Java: if (sb.length() > 0) sb.deleteCharAt(sb.length() - 1);
+    if !s.is_empty() {
+        s.pop();
     }
     s.into_bytes()
 }
@@ -401,15 +411,31 @@ fn gen_uniq_seq() -> u32 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Java: MessageDecoder.string2hashcode —— tag hash（用于 TagsCode 与过滤）
+/// Java: `MessageExtBrokerInner#tagsString2tagsCode` → `String#hashCode`
+///
+/// Java 的 hashCode 按 **UTF-16 code unit** 折叠 `h = 31*h + c`。
+/// 对 ASCII tag 与字节折叠等价；但非 ASCII tag（如中文）时 UTF-8 字节
+/// 折叠会得到不同值 —— 一个 Java 消费者按同一 tag 过滤将匹配不到
+/// 本存储写入的索引，因此必须用 UTF-16。
 pub fn tags_string_to_tags_code(tags: &str) -> i64 {
-    tags.bytes().fold(0i64, |h, b| {
-        h.wrapping_mul(31).wrapping_add(b as i64)
-    })
+    let mut h: i32 = 0;
+    for unit in tags.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(unit as i32);
+    }
+    h as i64
 }
 
-/// CRC32 (IEEE) —— 与 java.util.zip.CRC32 输出一致
+/// CRC32 (IEEE) —— 对齐 `org.apache.rocketmq.common.UtilAll#crc32`：
+/// `(int) (crc32.getValue() & 0x7FFFFFFF)`，恒为非负 31 位值。
+/// 注意：不能直接用原始 IEEE CRC32 —— Java 版恒清除最高位，
+/// 若高位为 1 则与 Java 写出的 BODYCRC 差 0x80000000。
 pub fn crc32(data: &[u8]) -> i32 {
+    let raw = crc32_raw(data);
+    (raw & 0x7FFFFFFF) as i32
+}
+
+/// 原始 IEEE CRC32（java.util.zip.CRC32 的全 32 位输出）
+pub fn crc32_raw(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
         crc ^= b as u32;
@@ -418,7 +444,7 @@ pub fn crc32(data: &[u8]) -> i32 {
             crc = (crc >> 1) ^ (0xEDB88320 & mask);
         }
     }
-    (!crc) as i32
+    !crc
 }
 
 pub fn now_millis() -> i64 {
@@ -503,17 +529,58 @@ mod tests {
         props.insert("TAGS".to_string(), "TagA".to_string());
         props.insert("UNIQ_KEY".to_string(), "ABC123".to_string());
         let encoded = encode_properties(&props);
-        let expected_tail = [2u8]; // PROPERTY_SEPARATOR 的 UTF-8 编码字节
-        assert_eq!(&encoded[encoded.len() - 1..], &expected_tail);
+        // Java: messageProperties2String 末尾 deleteCharAt → 不以 PROPERTY_SEPARATOR 结尾
+        assert_ne!(
+            &encoded[encoded.len() - 1..],
+            &[2u8],
+            "属性串不得以 PROPERTY_SEPARATOR 结尾（Java 版删除尾部 \\u0002）"
+        );
         let decoded = decode_properties(&encoded);
         assert_eq!(decoded, props);
     }
 
     #[test]
-    fn tags_code_matches_java_string2hashcode() {
-        // Java: "TagA".hashCode() 语义为 31 进制折叠
-        let expected = b"TagA".iter().fold(0i64, |h, &b| h * 31 + b as i64);
+    fn uniq_key_is_serialized_in_properties() {
+        // Java: UNIQ_KEY 由 producer 在发送前注入属性 → encode 的字节里必须包含它。
+        // （回归：旧版 from_ext 先编码后插入，导致 UNIQ_KEY 不进序列化字节。）
+        let born = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let inner = MessageExtBrokerInner::from_ext(MessageExt::new("T", b"b".to_vec(), born));
+        let s = String::from_utf8_lossy(&inner.bytes_props).into_owned();
+        assert!(
+            s.contains(message_const::PROPERTY_UNIQ_KEY),
+            "bytes_props 必须包含 UNIQ_KEY: {:?}",
+            s
+        );
+    }
+
+    #[test]
+    fn tags_code_matches_java_string_hashcode() {
+        // Java: "TagA".hashCode() —— UTF-16 code unit 的 31 进制折叠
+        let expected = "TagA"
+            .encode_utf16()
+            .fold(0i64, |h, u| h * 31 + u as i64);
         assert_eq!(tags_string_to_tags_code("TagA"), expected);
+    }
+
+    #[test]
+    fn tags_code_non_ascii_uses_utf16_folding() {
+        // Java: "标签".hashCode() = 31*0x6807 + 0x7B7E = 857175。
+        // 若误用 UTF-8 字节折叠（6 字节），会得到不同的值 → 字节级 tag 过滤互不兼容。
+        assert_eq!(tags_string_to_tags_code("标签"), 857175);
+    }
+
+    #[test]
+    fn crc32_masks_to_31_bits_like_java_utilall() {
+        // Java UtilAll.crc32: (int)(crc32.getValue() & 0x7FFFFFFF) —— 恒非负。
+        // "hello rocketmq" 的原始 IEEE CRC32 = 0xF3307B09（最高位为 1），
+        // Java 写入 BODYCRC 的值是掩码后的 0x73307B09。
+        let raw = crc32_raw(b"hello rocketmq");
+        assert_eq!(raw, 0xF3307B09);
+        assert_eq!(crc32(b"hello rocketmq"), 0x73307B09);
+        // 掩码恒清最高位 → i32 恒非负
+        for body in [b"x" as &[u8], b"hello rocketmq", &[0u8; 33]] {
+            assert!(crc32(body) >= 0, "BODYCRC 必须与 Java 一致恒为非负");
+        }
     }
 
     #[test]
