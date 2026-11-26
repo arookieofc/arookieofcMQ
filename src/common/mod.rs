@@ -1,0 +1,13 @@
+//! common 包 —— 对齐 RocketMQ 的 `org.apache.rocketmq.common`
+//!
+//! 与 Java 版的对应关系：
+//! - `Message`           ↔ `org.apache.rocketmq.common.message.Message`
+//! - `MessageExt`        ↔ `org.apache.rocketmq.common.message.MessageExt`
+//! - `MessageExtBrokerInner` ↔ `org.apache.rocketmq.store.MessageExtBrokerInner`
+//! - `MessageDecoder`    ↔ `org.apache.rocketmq.common.message.MessageDecoder`
+
+pub mod message;
+pub mod mix_all;
+
+pub use message::*;
+pub use mix_all::*;

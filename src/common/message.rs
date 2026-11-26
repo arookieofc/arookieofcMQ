@@ -1,0 +1,528 @@
+//! 消息模型 —— 1:1 对齐 `org.apache.rocketmq.common.message`
+//!
+//! RocketMQ CommitLog 中每条消息的序列化格式（见 Java 版 `MessageDecoder`）：
+//!
+//! | # | 字段                  | 类型        | 偏移 |
+//! |---|----------------------|-------------|------|
+//! | 1 | TOTALSIZE            | int32       | 0    |
+//! | 2 | MAGICCODE            | int32       | 4    |
+//! | 3 | BODYCRC              | int32       | 8    |
+//! | 4 | QUEUEID              | int32       | 12   |
+//! | 5 | FLAG                  | int32       | 16   |
+//! | 6 | QUEUEOFFSET          | int64       | 20   |
+//! | 7 | PHYSICALOFFSET       | int64       | 28   |
+//! | 8 | SYSFLAG              | int32       | 36   |
+//! | 9 | BORNTIMESTAMP        | int64       | 40   |
+//! | 10| BORNHOST             | 8 bytes     | 48   |
+//! | 11| STORETIMESTAMP       | int64       | 56   |
+//! | 12| STOREHOST            | 8 bytes     | 64   |
+//! | 13| RECONSUMETIMES       | int32       | 72   |
+//! | 14| PREPARED_TX_OFFSET   | int64       | 76   |
+//! | 15| BODY len + body      | int32 + n   | 84   |
+//! | 16| TOPIC len + topic    | int8 + n    | 变长 |
+//! | 17| PROPERTIES len + val | int16 + n   | 变长 |
+//!
+//! 固定头共 84 字节，大端序（Java ByteBuffer 默认）。
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+// ---------------------------------------------------------------------------
+// 常量 —— 对齐 org.apache.rocketmq.common.message.MessageDecoder / MessageConst
+// ---------------------------------------------------------------------------
+
+pub const MESSAGE_MAGIC_CODE: i32 = 0xAABBCCDDu32 as i32; // 正常消息（Java int 字面量，最高位为 1）
+pub const BLANK_MAGIC_CODE: i32 = 0xBBCCDDEEu32 as i32; // 文件末尾空洞填充
+
+/// 系统标志位 —— 对齐 org.apache.rocketmq.store.MessageSysFlag（部分）
+pub mod message_sys_flag {
+    pub const COMPRESS_FLAG: i32 = 1 << 0;
+    pub const MULTI_TAGS_FLAG: i32 = 1 << 9;
+    pub const TRANSACTION_NOT_TYPE: i32 = 0;
+    pub const TRANSACTION_PREPARED_TYPE: i32 = 1 << 2;
+    pub const TRANSACTION_COMMIT_TYPE: i32 = 1 << 3;
+    pub const TRANSACTION_ROLLBACK_TYPE: i32 = 1 << 4;
+    pub const TRANSACTION_FLAGS_MASK: i32 =
+        TRANSACTION_PREPARED_TYPE | TRANSACTION_ROLLBACK_TYPE | TRANSACTION_COMMIT_TYPE;
+}
+
+/// 消息属性 Key —— 对齐 org.apache.rocketmq.common.message.MessageConst（部分）
+pub mod message_const {
+    pub const PROPERTY_TRACE_CONTEXT: &str = "TRACE_CONTEXT";
+    pub const PROPERTY_UNIQ_KEY: &str = "UNIQ_KEY";
+    pub const PROPERTY_MAX_RECONSUME_TIMES: &str = "MAX_RECONSUME_TIMES";
+    pub const PROPERTY_CONSUME_START_TIMESTAMP: &str = "CONSUME_START_TIME";
+    pub const PROPERTY_TRANSACTION_PREPARED: &str = "TRAN_MSG";
+    pub const PROPERTY_PRODUCER_GROUP: &str = "PGROUP";
+    pub const PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS: &str = "CHECK_IMMUNITY_TIME_IN_SECONDS";
+    pub const PROPERTY_DELAY_TIME_LEVEL: &str = "DELAY";
+    pub const PROPERTY_BORN_TIMESTAMP: &str = "BORN_TIMESTAMP";
+    pub const PROPERTY_RECONSUME_TIME: &str = "RECONSUME_TIME";
+    pub const PROPERTY_START_OFF_SET: &str = "START_OFF";
+    pub const PROPERTY_KEYS: &str = "KEYS";
+    pub const PROPERTY_TAGS: &str = "TAGS";
+    pub const PROPERTY_WAIT_STORE_MSG_OK: &str = "WAIT";
+    pub const PROPERTY_DELAY_MESSAGE: &str = "DELAY_MESSAGE";
+}
+
+// ---------------------------------------------------------------------------
+// Message —— 对齐 org.apache.rocketmq.common.message.Message
+// ---------------------------------------------------------------------------
+
+/// 消息的最小字段集：Topic、可选 Tags/Keys、消息体与用户属性。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub topic: String,
+    /// 用户属性（含系统注入的 UNIQ_KEY 等）
+    pub properties: HashMap<String, String>,
+    pub body: Vec<u8>,
+    /// RocketMQ 自身不使用，保留给业务
+    pub flag: i32,
+}
+
+impl Message {
+    pub fn new(topic: &str, tags: Option<&str>, keys: Option<&str>, body: Vec<u8>) -> Self {
+        let mut properties = HashMap::new();
+        if let Some(tags) = tags {
+            properties.insert(message_const::PROPERTY_TAGS.to_string(), tags.to_string());
+        }
+        if let Some(keys) = keys {
+            properties.insert(message_const::PROPERTY_KEYS.to_string(), keys.to_string());
+        }
+        Self {
+            topic: topic.to_string(),
+            properties,
+            body,
+            flag: 0,
+        }
+    }
+
+    pub fn set_property(&mut self, key: &str, value: &str) {
+        self.properties.insert(key.to_string(), value.to_string());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MessageExt —— 对齐 org.apache.rocketmq.common.message.MessageExt
+// ---------------------------------------------------------------------------
+
+/// Message 的存储层扩展：消息进入 Broker 后填充的字段。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageExt {
+    pub message: Message,
+    /// Broker 分配的队列编号
+    pub queue_id: i32,
+    /// 队列内逻辑序号
+    pub queue_offset: i64,
+    /// CommitLog 物理偏移（= msgId 中的 offset 部分）
+    pub commit_log_offset: i64,
+    pub sys_flag: i32,
+    pub born_timestamp: i64,
+    pub born_host: SocketAddrV4,
+    pub store_timestamp: i64,
+    pub store_host: SocketAddrV4,
+    pub reconsume_times: i32,
+    pub prepared_transaction_offset: i64,
+}
+
+impl MessageExt {
+    pub fn new(topic: &str, body: Vec<u8>, born_host: SocketAddrV4) -> Self {
+        Self {
+            message: Message::new(topic, None, None, body),
+            queue_id: 0,
+            queue_offset: 0,
+            commit_log_offset: 0,
+            sys_flag: 0,
+            born_timestamp: now_millis(),
+            born_host,
+            store_timestamp: 0,
+            store_host: born_host,
+            reconsume_times: 0,
+            prepared_transaction_offset: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MessageExtBrokerInner —— 对齐 org.apache.rocketmq.store.MessageExtBrokerInner
+// ---------------------------------------------------------------------------
+
+/// Broker 存储链路内部使用的消息封装。
+#[derive(Debug, Clone)]
+pub struct MessageExtBrokerInner {
+    pub message_ext: MessageExt,
+    /// properties 的预编码字节（Java 版 bytesProps）
+    pub bytes_props: Vec<u8>,
+    /// TagsCode：tag 字符串的 hash，用于 ConsumeQueue 索引过滤
+    pub tags_code: i64,
+    pub wait_store_msg_ok: bool,
+}
+
+impl MessageExtBrokerInner {
+    pub fn from_ext(mut ext: MessageExt) -> Self {
+        // Java: MessageExtBrokerInner#init 预先编码 properties 与 tagsCode
+        let has_tag = ext
+            .message
+            .properties
+            .get(message_const::PROPERTY_TAGS)
+            .cloned();
+        let tags_code = has_tag
+            .as_deref()
+            .map(|t| tags_string_to_tags_code(t))
+            .unwrap_or(0);
+        let bytes_props = encode_properties(&ext.message.properties);
+        if !ext.message.properties.contains_key(message_const::PROPERTY_UNIQ_KEY) {
+            let uniq = format!("{}#{}", hex(&ext.born_host), gen_uniq_seq());
+            ext.message
+                .properties
+                .insert(message_const::PROPERTY_UNIQ_KEY.to_string(), uniq);
+        }
+        Self {
+            message_ext: ext,
+            bytes_props,
+            tags_code,
+            wait_store_msg_ok: true,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MessageDecoder —— 对齐 org.apache.rocketmq.common.message.MessageDecoder
+// ---------------------------------------------------------------------------
+
+pub struct MessageDecoder;
+
+/// Java 版 MessageDecoder.PHYSIC_MSG_HEADER_SIZE = 84
+pub const PHY_MSG_HEADER_SIZE: usize = 84;
+
+/// 变长区入口偏移（body length 字段位置）
+pub const BODY_LENGTH_OFFSET: usize = PHY_MSG_HEADER_SIZE;
+
+impl MessageDecoder {
+    /// Java: MessageDecoder.encode(MessageExtBrokerInner, ...)
+    ///
+    /// 编码为 CommitLog 存储字节流（与 Java 版字节级一致）。
+    pub fn encode(inner: &MessageExtBrokerInner) -> Vec<u8> {
+        let ext = &inner.message_ext;
+        let body = &ext.message.body;
+        let topic = ext.message.topic.as_bytes();
+        let props = &inner.bytes_props;
+
+        let total = PHY_MSG_HEADER_SIZE + 4 + body.len() + 1 + topic.len() + 2 + props.len();
+        debug_assert!(topic.len() <= u8::MAX as usize, "topic 超长");
+        debug_assert!(props.len() <= u16::MAX as usize, "properties 超长");
+
+        let mut buf = Vec::with_capacity(total);
+        put_i32(&mut buf, total as i32);                              // 1 TOTALSIZE
+        put_i32(&mut buf, MESSAGE_MAGIC_CODE);                        // 2 MAGICCODE
+        put_i32(&mut buf, crc32(body));                               // 3 BODYCRC
+        put_i32(&mut buf, ext.queue_id);                              // 4 QUEUEID
+        put_i32(&mut buf, ext.message.flag);                          // 5 FLAG
+        put_i64(&mut buf, ext.queue_offset);                          // 6 QUEUEOFFSET
+        put_i64(&mut buf, ext.commit_log_offset);                     // 7 PHYSICALOFFSET
+        put_i32(&mut buf, ext.sys_flag);                              // 8 SYSFLAG
+        put_i64(&mut buf, ext.born_timestamp);                        // 9 BORNTIMESTAMP
+        put_sockaddr(&mut buf, &ext.born_host);                       // 10 BORNHOST
+        put_i64(&mut buf, ext.store_timestamp);                       // 11 STORETIMESTAMP
+        put_sockaddr(&mut buf, &ext.store_host);                      // 12 STOREHOST
+        put_i32(&mut buf, ext.reconsume_times);                       // 13 RECONSUMETIMES
+        put_i64(&mut buf, ext.prepared_transaction_offset);           // 14 PREPARED_TX_OFFSET
+        put_i32(&mut buf, body.len() as i32);                         // 15a BODY length
+        buf.extend_from_slice(body);                                  // 15b body
+        buf.push(topic.len() as u8);                                  // 16a TOPIC length (1 字节)
+        buf.extend_from_slice(topic);                                 // 16b topic
+        put_i16(&mut buf, props.len() as i16);                        // 17a PROPERTIES length
+        buf.extend_from_slice(props);                                 // 17b properties
+        buf
+    }
+
+    /// Java: MessageDecoder.decode(ByteBuffer, ...)
+    ///
+    /// 从 CommitLog 字节流还原消息。失败返回 None（长度不足 / 魔数不符）。
+    pub fn decode(bytes: &[u8]) -> Option<DecodedMessage> {
+        if bytes.len() < PHY_MSG_HEADER_SIZE {
+            return None;
+        }
+        let total_size = get_i32(bytes, 0) as usize;
+        if total_size < PHY_MSG_HEADER_SIZE || bytes.len() < total_size {
+            return None;
+        }
+        if get_i32(bytes, 4) != MESSAGE_MAGIC_CODE {
+            // 魔数不符：非正常消息（空洞或未知格式）
+            return None;
+        }
+        let body_len = get_i32(bytes, BODY_LENGTH_OFFSET) as usize;
+        let body_start = BODY_LENGTH_OFFSET + 4;
+        if body_start + body_len > total_size {
+            return None;
+        }
+        let body = &bytes[body_start..body_start + body_len];
+        let topic_len_pos = body_start + body_len;
+        let topic_len = bytes[topic_len_pos] as usize;
+        let topic_start = topic_len_pos + 1;
+        if topic_start + topic_len > total_size {
+            return None;
+        }
+        let topic =
+            String::from_utf8_lossy(&bytes[topic_start..topic_start + topic_len]).into_owned();
+        let props_len_pos = topic_start + topic_len;
+        let props_len = get_i16(bytes, props_len_pos) as usize;
+        let props_start = props_len_pos + 2;
+        if props_start + props_len > total_size {
+            return None;
+        }
+        let properties = decode_properties(&bytes[props_start..props_start + props_len]);
+
+        Some(DecodedMessage {
+            total_size,
+            body_crc: get_i32(bytes, 8),
+            queue_id: get_i32(bytes, 12),
+            flag: get_i32(bytes, 16),
+            queue_offset: get_i64(bytes, 20),
+            physical_offset: get_i64(bytes, 28),
+            sys_flag: get_i32(bytes, 36),
+            born_timestamp: get_i64(bytes, 40),
+            born_host: get_sockaddr(bytes, 48),
+            store_timestamp: get_i64(bytes, 56),
+            store_host: get_sockaddr(bytes, 64),
+            reconsume_times: get_i32(bytes, 72),
+            prepared_transaction_offset: get_i64(bytes, 76),
+            topic,
+            body: body.to_vec(),
+            properties,
+        })
+    }
+}
+
+/// decode() 还原出的消息
+#[derive(Debug, Clone)]
+pub struct DecodedMessage {
+    pub total_size: usize,
+    pub body_crc: i32,
+    pub queue_id: i32,
+    pub flag: i32,
+    pub queue_offset: i64,
+    pub physical_offset: i64,
+    pub sys_flag: i32,
+    pub born_timestamp: i64,
+    pub born_host: SocketAddrV4,
+    pub store_timestamp: i64,
+    pub store_host: SocketAddrV4,
+    pub reconsume_times: i32,
+    pub prepared_transaction_offset: i64,
+    pub topic: String,
+    pub body: Vec<u8>,
+    pub properties: HashMap<String, String>,
+}
+
+// ---------------------------------------------------------------------------
+// 属性编解码 —— Java 版格式: "key1\u0001value1\u0002key2\u0001value2"
+// ---------------------------------------------------------------------------
+
+pub const PROPERTY_NAME_VALUE_SEPARATOR: char = '\u{0001}';
+pub const PROPERTY_SEPARATOR: char = '\u{0002}';
+
+pub fn encode_properties(properties: &HashMap<String, String>) -> Vec<u8> {
+    let mut s = String::new();
+    for (k, v) in properties {
+        s.push_str(k);
+        s.push(PROPERTY_NAME_VALUE_SEPARATOR);
+        s.push_str(v);
+        s.push(PROPERTY_SEPARATOR);
+    }
+    s.into_bytes()
+}
+
+pub fn decode_properties(bytes: &[u8]) -> HashMap<String, String> {
+    let s = String::from_utf8_lossy(bytes);
+    let mut map = HashMap::new();
+    for entry in s.split(PROPERTY_SEPARATOR).filter(|e| !e.is_empty()) {
+        let mut parts = entry.splitn(2, PROPERTY_NAME_VALUE_SEPARATOR);
+        if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+// ---------------------------------------------------------------------------
+// 小工具：大端序读写（Java ByteBuffer 默认大端）
+// ---------------------------------------------------------------------------
+
+pub fn put_i32(buf: &mut Vec<u8>, v: i32) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+pub fn put_i64(buf: &mut Vec<u8>, v: i64) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+pub fn put_i16(buf: &mut Vec<u8>, v: i16) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+pub fn get_i32(bytes: &[u8], offset: usize) -> i32 {
+    i32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+pub fn get_i64(bytes: &[u8], offset: usize) -> i64 {
+    i64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+pub fn get_i16(bytes: &[u8], offset: usize) -> i16 {
+    i16::from_be_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+
+fn put_sockaddr(buf: &mut Vec<u8>, addr: &SocketAddrV4) {
+    buf.extend_from_slice(&addr.ip().octets());
+    buf.extend_from_slice(&(addr.port() as i32).to_be_bytes());
+}
+
+fn get_sockaddr(bytes: &[u8], offset: usize) -> SocketAddrV4 {
+    let ip = Ipv4Addr::new(
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    );
+    let port = i32::from_be_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+    SocketAddrV4::new(ip, port as u16)
+}
+
+fn hex(addr: &SocketAddrV4) -> String {
+    let ip = addr.ip().octets();
+    format!("{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], addr.port())
+}
+
+fn gen_uniq_seq() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Java: MessageDecoder.string2hashcode —— tag hash（用于 TagsCode 与过滤）
+pub fn tags_string_to_tags_code(tags: &str) -> i64 {
+    tags.bytes().fold(0i64, |h, b| {
+        h.wrapping_mul(31).wrapping_add(b as i64)
+    })
+}
+
+/// CRC32 (IEEE) —— 与 java.util.zip.CRC32 输出一致
+pub fn crc32(data: &[u8]) -> i32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB88320 & mask);
+        }
+    }
+    (!crc) as i32
+}
+
+pub fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl fmt::Display for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Message {{ topic: {}, body: {} bytes, properties: {} }}",
+            self.topic,
+            self.body.len(),
+            self.properties.len()
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 —— 验证与 Java 版 MessageDecoder 字节布局的一致性
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_inner() -> MessageExtBrokerInner {
+        let born = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 2), 8080);
+        let mut ext = MessageExt::new("TopicTest", b"hello rocketmq".to_vec(), born);
+        ext.queue_id = 3;
+        ext.queue_offset = 42;
+        ext.commit_log_offset = 1024;
+        ext.sys_flag = 0;
+        ext.store_timestamp = 1_700_000_000_123;
+        ext.reconsume_times = 1;
+        ext.prepared_transaction_offset = 0;
+        ext.message.set_property("TAGS", "TagA");
+        ext.message.set_property("UNIQ_KEY", "C0A8010200000000001");
+        MessageExtBrokerInner::from_ext(ext)
+    }
+
+    #[test]
+    fn encode_decode_roundtrip() {
+        let inner = sample_inner();
+        let bytes = MessageDecoder::encode(&inner);
+        // TOTALSIZE 必须等于实际字节数
+        assert_eq!(get_i32(&bytes, 0) as usize, bytes.len());
+        assert_eq!(get_i32(&bytes, 4), MESSAGE_MAGIC_CODE);
+        // 固定头 84 字节，body 至少 15 字节 → 总长必然 > 100
+        assert!(bytes.len() > 100);
+
+        let decoded = MessageDecoder::decode(&bytes).expect("decode failed");
+        assert_eq!(decoded.total_size, bytes.len());
+        assert_eq!(decoded.queue_id, 3);
+        assert_eq!(decoded.queue_offset, 42);
+        assert_eq!(decoded.physical_offset, 1024);
+        assert_eq!(decoded.store_timestamp, 1_700_000_000_123);
+        assert_eq!(decoded.reconsume_times, 1);
+        assert_eq!(decoded.topic, "TopicTest");
+        assert_eq!(decoded.body, b"hello rocketmq");
+        assert_eq!(decoded.properties.get("TAGS").map(|s| s.as_str()), Some("TagA"));
+        // BODYCRC 与解码出的 body 一致
+        assert_eq!(decoded.body_crc, crc32(b"hello rocketmq"));
+    }
+
+    #[test]
+    fn decode_rejects_truncated_and_bad_magic() {
+        let inner = sample_inner();
+        let bytes = MessageDecoder::encode(&inner);
+        assert!(MessageDecoder::decode(&bytes[..10]).is_none()); // 长度不足
+        let mut bad = bytes.clone();
+        bad[4] = 0; // 破坏魔数
+        assert!(MessageDecoder::decode(&bad).is_none());
+    }
+
+    #[test]
+    fn properties_roundtrip_matches_java_format() {
+        let mut props = HashMap::new();
+        props.insert("TAGS".to_string(), "TagA".to_string());
+        props.insert("UNIQ_KEY".to_string(), "ABC123".to_string());
+        let encoded = encode_properties(&props);
+        let expected_tail = [2u8]; // PROPERTY_SEPARATOR 的 UTF-8 编码字节
+        assert_eq!(&encoded[encoded.len() - 1..], &expected_tail);
+        let decoded = decode_properties(&encoded);
+        assert_eq!(decoded, props);
+    }
+
+    #[test]
+    fn tags_code_matches_java_string2hashcode() {
+        // Java: "TagA".hashCode() 语义为 31 进制折叠
+        let expected = b"TagA".iter().fold(0i64, |h, &b| h * 31 + b as i64);
+        assert_eq!(tags_string_to_tags_code("TagA"), expected);
+    }
+
+    #[test]
+    fn empty_body_message_roundtrip() {
+        let born = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let inner = MessageExtBrokerInner::from_ext(MessageExt::new("T", vec![], born));
+        let bytes = MessageDecoder::encode(&inner);
+        let decoded = MessageDecoder::decode(&bytes).expect("decode failed");
+        assert!(decoded.body.is_empty());
+        assert_eq!(decoded.topic, "T");
+    }
+}

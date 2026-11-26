@@ -1,0 +1,11 @@
+//! broker 包 —— 1:1 对齐 `org.apache.rocketmq.broker`
+//!
+//! - `in_process` ↔ `BrokerController` 的进程内过渡形态：
+//!   Java 版 BrokerController 装配 RemotingServer + Processor + MessageStore，
+//!   Processor 把 SEND_MESSAGE / PULL_MESSAGE 请求转给 store。
+//!   remoting 网络层落地之前，`InProcessBroker` 承担 Processor 的转接职责，
+//!   保持 client → broker → store 的调用链形状与 Java 一致。
+
+pub mod in_process;
+
+pub use in_process::*;

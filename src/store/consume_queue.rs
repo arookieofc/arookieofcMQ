@@ -1,0 +1,463 @@
+//! ConsumeQueue —— 1:1 对齐 `org.apache.rocketmq.store.ConsumeQueue`
+//!
+//! RocketMQ 的读写路径分离设计：`CommitLog` 是所有 Topic 共享的物理日志，
+//! `ConsumeQueue` 是单个 (topic, queueId) 的逻辑索引。Broker 内的
+//! ReputMessageService（Java 版同名服务）扫描 CommitLog，把每条消息的
+//! `(CommitLog 物理偏移, 消息大小, TagsCode)` 以 20 字节单元写入对应队列的
+//! ConsumeQueue；消费者按 topic + queueId + queueOffset 顺序读索引，再回
+//! CommitLog 取消息体。
+//!
+//! 目录布局（与 Java 版一致）：
+//! `<storePathRootDir>/consumequeue/<topic>/<queueId>/`，
+//! 文件名是 20 位零填充的**全局字节偏移**（Java: MappedFileQueue 文件命名）。
+//!
+//! 索引单元（Java: ConsumeQueue.CQ_STORE_UNIT_SIZE = 20 字节，大端）：
+//!
+//! | 字段             | 类型   | 单元内偏移 |
+//! |------------------|--------|-----------|
+//! | COMMITLOG_OFFSET | int64  | 0         |
+//! | SIZE             | int32  | 8         |
+//! | TAGSCODE_HASH    | int64  | 12        |
+//!
+//! 单个索引文件容纳 `MessageStoreConfig.mapped_file_size_consume_queue`
+//! （Java 默认 300000）个单元，即 300000 * 20 = 6MB
+//! （Java: DefaultMessageStore 中 `mappedFileSize = mappedFileSizeConsumeQueue
+//! * CQ_STORE_UNIT_SIZE`，文件字节数必须是 20 的倍数，索引单元永不跨文件）。
+
+use std::path::{Path, PathBuf};
+
+use super::commit_log::MessageStoreConfig;
+use super::mapped_file_queue::MappedFileQueue;
+use crate::common::message::{get_i32, get_i64, put_i32, put_i64};
+
+/// Java: ConsumeQueue.CQ_STORE_UNIT_SIZE —— 一个索引单元 20 字节
+/// （i64 物理偏移 + i32 消息大小 + i64 TagsCode 哈希，大端）。
+pub const UNIT_SIZE: usize = 20;
+
+/// Java: org.apache.rocketmq.store.ConsumeQueue
+///
+/// 每个 (topic, queueId) 一个实例（Java: DefaultMessageStore#consumeQueueTable
+/// 中 `ConcurrentMap<String topic, ConcurrentMap<Integer, ConsumeQueue>>` 的叶子）。
+pub struct ConsumeQueue {
+    /// Java: ConsumeQueue#topic
+    topic: String,
+    /// Java: ConsumeQueue#queueId
+    queue_id: i32,
+    /// 队列目录 = `<root>/consumequeue/<topic>/<queueId>`（Java: ConsumeQueue#storePath，
+    /// 由 StorePathConfigHelper.getStorePathConsumeQueue(root) + topic + queueId 拼出）
+    store_path: PathBuf,
+    /// Java: ConsumeQueue#mappedFileQueue —— 索引文件队列
+    mapped_file_queue: MappedFileQueue,
+}
+
+impl ConsumeQueue {
+    /// Java: ConsumeQueue#ConsumeQueue(topic, queueId, storePath, ...)
+    ///
+    /// `store_path_root` 即 MessageStoreConfig.storePathRootDir；队列目录取
+    /// `<root>/consumequeue/<topic>/<queueId>`（Java:
+    /// StorePathConfigHelper.getStorePathConsumeQueue(root) 下挂 topic/queueId，
+    /// 等价于 `MessageStoreConfig#consume_queue_store_path()`）。
+    /// 单文件字节数 = mapped_file_size_consume_queue * UNIT_SIZE。
+    pub fn new(
+        topic: &str,
+        queue_id: i32,
+        store_path_root: impl AsRef<Path>,
+        config: MessageStoreConfig,
+    ) -> Self {
+        let queue_dir = store_path_root
+            .as_ref()
+            .join("consumequeue")
+            .join(topic)
+            .join(queue_id.to_string());
+        // 防呆：0 单元会产生 0 字节文件，使偏移定位退化（Java 版默认 300000）
+        let units_per_file = config.mapped_file_size_consume_queue.max(1);
+        let mapped_file_queue = MappedFileQueue::new(&queue_dir, units_per_file * UNIT_SIZE);
+        Self {
+            topic: topic.to_string(),
+            queue_id,
+            store_path: queue_dir,
+            mapped_file_queue,
+        }
+    }
+
+    /// Java: ConsumeQueue#getTopic()
+    pub fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    /// Java: ConsumeQueue#getQueueId()
+    pub fn queue_id(&self) -> i32 {
+        self.queue_id
+    }
+
+    /// Java: ConsumeQueue#load() —— 启动时从磁盘加载既有索引文件。
+    ///
+    /// Java 版返回 boolean；Rust 版沿用 MappedFileQueue::load 的
+    /// `io::Result<usize>`（加载到的文件数）。目录不存在（首次启动）视为空仓库，
+    /// 对应 Java 版 `dir.listFiles() == null` 时直接返回成功的语义。
+    pub fn load(&self) -> std::io::Result<usize> {
+        if !self.store_path.exists() {
+            return Ok(0);
+        }
+        self.mapped_file_queue.load()
+    }
+
+    /// Java: ConsumeQueue#recover() —— 启动恢复：校验索引单元、截掉脏数据、恢复写入游标。
+    ///
+    /// 与 Java 版 DefaultMessageStore 的启动序列一致：load() 之后调用。
+    /// 1. 只检查最后 3 个文件（Java 同款优化，更早的文件按顺序写视为完整）；
+    /// 2. 逐单元校验 `(physOffset >= 0 && size > 0)`（Java recover 的合法性判据），
+    ///    遇到首个非法单元即认定其后都是崩溃残留的脏数据；
+    /// 3. truncateDirtyFiles 截到合法边界；
+    /// 4. 恢复末文件 wrotePosition —— Java 版由 truncateDirtyFiles 内部
+    ///    `setWrotePosition(offset % fileSize)` 完成；Rust 版 MappedFile 未暴露
+    ///    setWrotePosition，这里把合法前缀读出来后**原位 append 回去**等价恢复游标
+    ///    （写回字节与盘上完全一致，仅推进 wrotePosition），恢复后续写不会覆盖旧数据。
+    pub fn recover(&self) {
+        let from = self.mapped_file_queue.get_files().len().saturating_sub(3);
+        let boundary = self.scan_valid_boundary(None, from);
+        self.truncate_to_boundary(boundary);
+    }
+
+    /// Java: ConsumeQueue#putMessagePositionIndex(DispatchRequest)
+    ///
+    /// Java 版接收 ReputMessageService 分发的 DispatchRequest；此处按扁平参数
+    /// `(tags_code, phys_offset, phys_size)` 接收 DispatchRequest 的
+    /// tagsCode / commitLogOffset / size 三个字段。
+    ///
+    /// 写入一个 20 字节单元：COMMITLOG_OFFSET(i64be) + SIZE(i32be) + TAGSCODE(i64be)。
+    /// Java 版由 putMessagePositionIndexWrapper 最多重试 30 次；单元放不下时
+    /// （文件字节数是 20 的倍数 ⟹ 末文件恰好写满）按偏移滚动新文件后重试。
+    /// 返回是否写入成功（Java 版返回 boolean）。
+    pub fn put_message_position_index(
+        &mut self,
+        tags_code: i64,
+        phys_offset: i64,
+        phys_size: i32,
+    ) -> bool {
+        let mut unit = Vec::with_capacity(UNIT_SIZE);
+        put_i64(&mut unit, phys_offset); // COMMITLOG_OFFSET
+        put_i32(&mut unit, phys_size); // SIZE
+        put_i64(&mut unit, tags_code); // TAGSCODE_HASH
+
+        // Java: putMessagePositionIndexWrapper 的 30 次重试循环
+        for _ in 0..30 {
+            // Java: getLastMappedFile(expectLogicOffset) —— 当前队列字节偏移
+            let byte_offset = self.mapped_file_queue.get_max_offset();
+            let mf = match self
+                .mapped_file_queue
+                .get_last_mapped_file_by_offset(byte_offset, true)
+            {
+                Some(f) => f,
+                None => return false,
+            };
+            if mf.wrote_position() + UNIT_SIZE <= mf.file_size() {
+                if !mf.append(&unit) {
+                    return false;
+                }
+                // 简化版同步 flush（Java 版由 FlushConsumeQueueService 异步刷盘）
+                mf.flush(0);
+                return true;
+            }
+            // 单元放不下：末文件恰好写满 → 定位下一文件起始偏移触发滚动
+            // （Java: getLastMappedFile 内部 isFull 分支）
+            let next = mf.file_from_offset + mf.file_size() as i64;
+            self.mapped_file_queue.get_last_mapped_file_by_offset(next, true);
+        }
+        false
+    }
+
+    /// Java: ConsumeQueue#getIndexBuffer(long startIndex)
+    ///
+    /// `queue_offset` 是队列逻辑偏移（单元序号），单元字节偏移 = queue_offset * UNIT_SIZE。
+    /// 返回 (COMMITLOG_OFFSET, SIZE, TAGSCODE)；未命中返回 None（Java 版返回 null）。
+    ///
+    /// Java 版 selectMappedBuffer 以 wrotePosition 为读上界。Rust 版 wrotePosition
+    /// 有两种形态：在写 / recover 后（>0，可信），以及 load() 后尚未恢复（==0，盘上
+    /// 内容才是事实）。因此校验规则为：
+    /// - wrotePosition > 0：单元必须完整落在写入边界内（截断掉的脏单元不可读，同 Java）；
+    /// - wrotePosition == 0：按盘上内容做合法性校验
+    ///   `(physOffset >= 0 && size > 0)`（与 Java recover 同款判据，未写区域是 0）。
+    pub fn get_index_buffer(&self, queue_offset: i64) -> Option<(i64, i32, i64)> {
+        if queue_offset < 0 {
+            return None;
+        }
+        let byte_offset = queue_offset * UNIT_SIZE as i64;
+        let files = self.mapped_file_queue.get_files();
+        let f = files.iter().find(|f| {
+            byte_offset >= f.file_from_offset
+                && byte_offset < f.file_from_offset + f.file_size() as i64
+        })?;
+        // 单元必须完整落在该文件内（文件大小是 20 的倍数，天然满足）
+        let pos = (byte_offset - f.file_from_offset) as usize;
+        if f.wrote_position() > 0 && pos + UNIT_SIZE > f.wrote_position() {
+            return None;
+        }
+        let unit = f.read_bytes(pos, UNIT_SIZE).ok()?;
+        let phys_offset = get_i64(&unit, 0);
+        let phys_size = get_i32(&unit, 8);
+        let tags_code = get_i64(&unit, 12);
+        if phys_offset >= 0 && phys_size > 0 {
+            Some((phys_offset, phys_size, tags_code))
+        } else {
+            None
+        }
+    }
+
+    /// Java: ConsumeQueue#getMaxOffsetInQueue() —— 已写入的索引单元数。
+    ///
+    /// 注意（与 Java 一致）：重启后须先 load() + recover() 恢复游标，
+    /// 否则该值不可信。
+    pub fn max_offset_in_queue(&self) -> i64 {
+        self.mapped_file_queue.get_max_offset() / UNIT_SIZE as i64
+    }
+
+    /// Java: ConsumeQueue#truncateDirty(long phyOffset)
+    ///
+    /// CommitLog 截断到 phyOffset 后，同步截掉物理偏移越界的索引单元
+    /// （Java: DefaultMessageStore#truncateDirtyLogicFiles 以截断后的
+    /// commitLog maxOffset 逐队列调用）。保留 physOffset < phyOffset 的前缀单元。
+    pub fn truncate_dirty(&self, phy_offset: i64) {
+        let boundary = self.scan_valid_boundary(Some(phy_offset), 0);
+        self.truncate_to_boundary(boundary);
+    }
+
+    /// Java: ConsumeQueue#destroy() —— 删除全部索引文件。
+    pub fn destroy(&self) {
+        self.mapped_file_queue.destroy();
+    }
+
+    // -----------------------------------------------------------------------
+    // 内部支撑
+    // -----------------------------------------------------------------------
+
+    /// 从 `from_file_index` 号文件起逐单元扫描，返回首个非法单元之前的
+    /// 全局字节边界（合法前缀）。`phys_limit` 给定时，单元还须满足
+    /// `phys_offset < phys_limit`（truncateDirty 语义）。
+    ///
+    /// 合法判据 = Java ConsumeQueue#recover 的 `(offset >= 0 && size > 0)`。
+    fn scan_valid_boundary(&self, phys_limit: Option<i64>, from_file_index: usize) -> i64 {
+        let files = self.mapped_file_queue.get_files();
+        let index = from_file_index.min(files.len());
+        let mut boundary: i64 = 0;
+        if let Some(first) = files.get(index) {
+            // 更早的文件按顺序写视为完整（Java: 只扫最后 3 个文件）
+            boundary = first.file_from_offset;
+        }
+        for f in &files[index..] {
+            let mut pos = 0usize;
+            let mut stopped = false;
+            while pos + UNIT_SIZE <= f.file_size() {
+                let unit = match f.read_bytes(pos, UNIT_SIZE) {
+                    Ok(u) => u,
+                    Err(_) => {
+                        stopped = true;
+                        break;
+                    }
+                };
+                let phys_offset = get_i64(&unit, 0);
+                let phys_size = get_i32(&unit, 8);
+                let valid = phys_offset >= 0
+                    && phys_size > 0
+                    && phys_limit.is_none_or(|limit| phys_offset < limit);
+                if !valid {
+                    stopped = true;
+                    break;
+                }
+                pos += UNIT_SIZE;
+            }
+            boundary = f.file_from_offset + pos as i64;
+            if stopped {
+                break;
+            }
+        }
+        boundary
+    }
+
+    /// 截到 `boundary`（全局字节偏移）：丢弃越界文件、对齐末文件游标。
+    ///
+    /// Java: MappedFileQueue#truncateDirtyFiles(offset)（内部含
+    /// setWrotePosition(offset % fileSize)）。Rust 版 MappedFileQueue 的
+    /// truncate 只能下调游标，无法把 load() 后为 0 的游标调回合法位置，
+    /// 故在 truncate 之后补一步等价恢复：读出合法前缀再原位 append 回去。
+    fn truncate_to_boundary(&self, boundary: i64) {
+        self.mapped_file_queue.truncate_dirty_files(boundary);
+        if let Some(last) = self.mapped_file_queue.get_last_mapped_file() {
+            if boundary >= last.file_from_offset {
+                let expected = (boundary - last.file_from_offset) as usize;
+                if expected <= last.file_size() && last.wrote_position() < expected {
+                    if let Ok(bytes) = last.read_bytes(0, expected) {
+                        // 字节内容原样写回，仅推进 wrotePosition
+                        last.append(&bytes);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 —— 覆盖：单元写读回、跨文件滚动、重启 load/recover、截断、销毁
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// 测试配置：独立临时目录 + 指定单文件单元数（Java: mappedFileSizeConsumeQueue）
+    fn test_config(name: &str, units_per_file: usize) -> (MessageStoreConfig, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_cq_{}", name));
+        let _ = fs::remove_dir_all(&dir);
+        let mut config = MessageStoreConfig::default();
+        config.mapped_file_size_consume_queue = units_per_file;
+        config.store_path_root_dir = dir.clone();
+        (config, dir)
+    }
+
+    /// (a) 写 3 个索引单元，按 queueOffset 顺序读回，偏移/大小/TagsCode 正确
+    #[test]
+    fn put_then_get_index_roundtrip() {
+        let (config, dir) = test_config("roundtrip", 300_000);
+        let mut cq = ConsumeQueue::new("TopicA", 0, &dir, config);
+
+        assert!(cq.put_message_position_index(11, 100, 50));
+        assert!(cq.put_message_position_index(22, 150, 60));
+        assert!(cq.put_message_position_index(33, 210, 70));
+
+        assert_eq!(cq.max_offset_in_queue(), 3);
+        assert_eq!(cq.get_index_buffer(0), Some((100, 50, 11)));
+        assert_eq!(cq.get_index_buffer(1), Some((150, 60, 22)));
+        assert_eq!(cq.get_index_buffer(2), Some((210, 70, 33)));
+        // 未写入的队列偏移
+        assert_eq!(cq.get_index_buffer(3), None);
+
+        // 单元线格式：i64be + i32be + i64be（Java: CQ_STORE_UNIT_SIZE 布局）
+        let raw = cq.mapped_file_queue.get_files()[0]
+            .read_bytes(0, UNIT_SIZE)
+            .unwrap();
+        assert_eq!(raw.len(), UNIT_SIZE);
+        assert_eq!(raw[..8], 100i64.to_be_bytes()[..]); // COMMITLOG_OFFSET
+        assert_eq!(raw[8..12], 50i32.to_be_bytes()[..]); // SIZE
+        assert_eq!(raw[12..20], 11i64.to_be_bytes()[..]); // TAGSCODE_HASH
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// (b) 写满一个索引文件后滚动到下一个（单文件 4 单元 = 80 字节）
+    #[test]
+    fn rolls_over_into_second_index_file() {
+        let (config, dir) = test_config("rollover", 4);
+        let mut cq = ConsumeQueue::new("TopicB", 3, &dir, config);
+
+        // 9 个单元 → 4 + 4 + 1，跨两个文件边界
+        for i in 0..9i64 {
+            assert!(
+                cq.put_message_position_index(1000 + i, i * 40, 40),
+                "unit {} 写入失败",
+                i
+            );
+        }
+        assert_eq!(cq.max_offset_in_queue(), 9);
+
+        let files = cq.mapped_file_queue.get_files();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].file_from_offset, 0);
+        assert_eq!(files[1].file_from_offset, 80);
+        assert_eq!(files[2].file_from_offset, 160);
+        // 文件名是 20 位零填充的全局字节偏移
+        assert_eq!(
+            files[1].file_name().file_name().unwrap().to_str().unwrap(),
+            "00000000000000000080"
+        );
+
+        // 跨文件按序读回
+        for i in 0..9i64 {
+            assert_eq!(cq.get_index_buffer(i), Some((i * 40, 40, 1000 + i)), "unit {}", i);
+        }
+        assert_eq!(cq.get_index_buffer(9), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// (c) 重启后 load() 重新加载可读回先前单元；recover() 恢复游标后可继续追加
+    #[test]
+    fn reload_after_restart() {
+        let (config, dir) = test_config("restart", 4);
+        {
+            let mut cq = ConsumeQueue::new("TopicC", 0, &dir, config.clone());
+            for i in 0..5i64 {
+                assert!(cq.put_message_position_index(i, i * 30, 30));
+            }
+        } // drop：模拟 broker 停机（不销毁数据）
+
+        let mut cq2 = ConsumeQueue::new("TopicC", 0, &dir, config);
+        assert_eq!(cq2.load().unwrap(), 2); // 4 + 1 个单元 → 2 个索引文件
+        // load() 后即可读回全部先前单元
+        for i in 0..5i64 {
+            assert_eq!(cq2.get_index_buffer(i), Some((i * 30, 30, i)), "unit {}", i);
+        }
+
+        // Java: DefaultMessageStore 启动序列 load() → recover()
+        cq2.recover();
+        assert_eq!(cq2.max_offset_in_queue(), 5);
+
+        // 游标恢复后继续分发：必须接续写入而非从头覆盖
+        assert!(cq2.put_message_position_index(99, 300, 30));
+        assert_eq!(cq2.max_offset_in_queue(), 6);
+        assert_eq!(cq2.get_index_buffer(5), Some((300, 30, 99)));
+        // 旧单元未被覆盖
+        for i in 0..5i64 {
+            assert_eq!(cq2.get_index_buffer(i), Some((i * 30, 30, i)), "unit {}", i);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java: ConsumeQueue#truncateDirty —— CommitLog 截断后同步截掉越界索引单元
+    #[test]
+    fn truncate_dirty_keeps_units_below_phys_offset() {
+        let (config, dir) = test_config("truncdirty", 300_000);
+        let mut cq = ConsumeQueue::new("TopicD", 0, &dir, config);
+        cq.put_message_position_index(1, 100, 50);
+        cq.put_message_position_index(2, 150, 50);
+        cq.put_message_position_index(3, 200, 50);
+
+        // CommitLog 截断回 200：physOffset >= 200 的索引单元必须被截掉
+        cq.truncate_dirty(200);
+        assert_eq!(cq.max_offset_in_queue(), 2);
+        assert_eq!(cq.get_index_buffer(0), Some((100, 50, 1)));
+        assert_eq!(cq.get_index_buffer(1), Some((150, 50, 2)));
+        // 截断后的单元不可读（Java: selectMappedBuffer 以 wrotePosition 为上界）
+        assert_eq!(cq.get_index_buffer(2), None);
+
+        // 截断后继续分发：从游标处接续
+        assert!(cq.put_message_position_index(4, 200, 50));
+        assert_eq!(cq.get_index_buffer(2), Some((200, 50, 4)));
+        assert_eq!(cq.max_offset_in_queue(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java: ConsumeQueue#destroy() —— 删除全部索引文件
+    #[test]
+    fn destroy_removes_index_files() {
+        let (config, dir) = test_config("destroy", 4);
+        let mut cq = ConsumeQueue::new("TopicE", 0, &dir, config);
+        assert!(cq.put_message_position_index(1, 0, 10));
+
+        let queue_dir = dir.join("consumequeue").join("TopicE").join("0");
+        assert!(queue_dir.join("00000000000000000000").exists());
+        cq.destroy();
+        assert!(cq.mapped_file_queue.get_files().is_empty());
+        assert!(!queue_dir.join("00000000000000000000").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java: ConsumeQueue#load() —— 全新目录视为空仓库
+    #[test]
+    fn load_on_fresh_store_returns_zero() {
+        let (config, dir) = test_config("fresh", 4);
+        let cq = ConsumeQueue::new("TopicF", 0, &dir, config);
+        assert_eq!(cq.load().unwrap(), 0);
+        assert_eq!(cq.max_offset_in_queue(), 0);
+        assert_eq!(cq.get_index_buffer(0), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

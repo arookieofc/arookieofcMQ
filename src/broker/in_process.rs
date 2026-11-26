@@ -1,0 +1,95 @@
+//! InProcessBroker —— 承担 Java 版 `SendMessageProcessor` / `PullMessageProcessor`
+//! 的转接职责（进程内过渡形态，待 remoting 层落地后替换为网络处理器）。
+//!
+//! 调用链对齐：
+//! ```text
+//! Java:   Producer → RemotingClient → BrokerController.processor → DefaultMessageStore
+//! 本项目: Producer → InProcessBroker.put_message        → DefaultMessageStore
+//!         Consumer → InProcessBroker.get_message        → DefaultMessageStore
+//! ```
+
+use crate::client::consumer::{PullResult, PullStatus};
+use crate::client::producer::{SendResult, SendStatus};
+use crate::common::message::{Message, MessageExt, MessageExtBrokerInner};
+use crate::store::commit_log::MessageStoreConfig;
+use crate::store::default_message_store::{
+    DefaultMessageStore, GetMessageStatus,
+};
+
+pub struct InProcessBroker {
+    /// Java: brokerController.getMessageStore()
+    pub message_store: DefaultMessageStore,
+    /// Java: brokerConfig 的 writeQueueNums（默认 8，demo 场景调小）
+    write_queue_num: usize,
+}
+
+impl InProcessBroker {
+    /// Java: BrokerController#initialize → new DefaultMessageStore(config)
+    pub fn new(config: MessageStoreConfig, write_queue_num: usize) -> Self {
+        let mut store = DefaultMessageStore::new(config);
+        store.load().expect("message store 加载失败");
+        Self {
+            message_store: store,
+            write_queue_num,
+        }
+    }
+
+    pub fn read_queue_num(&self) -> usize {
+        self.write_queue_num
+    }
+
+    /// Java: SendMessageProcessor#sendMessage —— 处理 SEND_MESSAGE 请求
+    pub fn put_message(&self, msg: &mut Message, queue_id: i32) -> Result<SendResult, String> {
+        let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut ext = MessageExt::new(&msg.topic, msg.body.clone(), host);
+        ext.queue_id = queue_id;
+        ext.message.properties = msg.properties.clone();
+        ext.message.flag = msg.flag;
+        let mut inner = MessageExtBrokerInner::from_ext(ext);
+
+        let result = self.message_store.put_message(&mut inner);
+        match result.status {
+            crate::store::commit_log::PutMessageStatus::Ok => Ok(SendResult {
+                send_status: SendStatus::SendOk,
+                msg_id: inner
+                    .message_ext
+                    .message
+                    .properties
+                    .get(crate::common::message::message_const::PROPERTY_UNIQ_KEY)
+                    .cloned()
+                    .unwrap_or_default(),
+                message_queue_topic: msg.topic.clone(),
+                message_queue_id: queue_id,
+                queue_offset: inner.message_ext.queue_offset,
+                queue_commit_log_offset: result.wrote_offset,
+            }),
+            crate::store::commit_log::PutMessageStatus::MessageSizeExceeded => {
+                Err("MESSAGE_SIZE_EXCEEDED".to_string())
+            }
+            crate::store::commit_log::PutMessageStatus::EndOfFile => Err("END_OF_FILE".to_string()),
+            crate::store::commit_log::PutMessageStatus::UnknownError => Err("UNKNOWN".to_string()),
+        }
+    }
+
+    /// Java: PullMessageProcessor#processRequest —— 处理 PULL_MESSAGE 请求
+    pub fn get_message(&self, topic: &str, queue_id: i32, offset: i64, max_nums: i32) -> PullResult {
+        let result = self
+            .message_store
+            .get_message(topic, queue_id, offset, max_nums as u32);
+        let status = match result.status {
+            GetMessageStatus::Found => PullStatus::Found,
+            GetMessageStatus::NoMatchedMessage => PullStatus::NoMatchedMsg,
+            GetMessageStatus::NoMessageInQueue => PullStatus::NoNewMsg,
+            GetMessageStatus::OffsetOverflowBadly => PullStatus::OffsetIllegal,
+            GetMessageStatus::OffsetOverflowOne => PullStatus::OffsetIllegal,
+            GetMessageStatus::OffsetTooSmall => PullStatus::OffsetIllegal,
+        };
+        PullResult {
+            pull_status: status,
+            next_begin_offset: result.next_begin_offset,
+            min_offset: 0,
+            max_offset: result.max_offset,
+            msg_found_list: result.msg_found_list,
+        }
+    }
+}
