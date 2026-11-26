@@ -1,44 +1,86 @@
 //! RocketMQSerializable —— 1:1 对齐
 //! `org.apache.rocketmq.remoting.protocol.RocketMQSerializable`
+//! （组帧部分对齐 `org.apache.rocketmq.remoting.protocol.RemotingCommand`
+//! 的 `encode` / `decode`）
 //!
-//! RocketMQ 私有二进制协议的编解码。帧布局（Java `RemotingCommand#encode`
-//! → `NettyEncoder`，实际线上是 netty 长度帧 + 自定义序列化）：
+//! RocketMQ 私有二进制协议的编解码。线上帧布局（Java `RemotingCommand#encode`
+//! → `NettyEncoder` 写出；反方向 netty `LengthFieldBasedFrameDecoder` 按
+//! 总长分帧 → `RemotingCommand#decode`）：
 //!
 //! ```text
-//! int32   总长（含自身 4 字节 —— netty LengthFieldBasedFrameDecoder 语义）
-//! byte    serializeType（0=JSON，Rust 版仅定义值域，恒用自定义二进制 1）
-//! int16   版本
-//! int32   code（请求码/响应码）
-//! byte    language
-//! int32   opaque
-//! int32   flag
-//! string  remark（int32 长度 + 字节，长度 0 表示 null）
-//! int32   extFields 数量 N，随后 N 个 (string key, string value)
-//! bytes   body（总长 - 已消费字节数）
+//! int32   总长 length = 4 + headerLen + bodyLen
+//!         —— 帧内除本字段自身外的全部字节数（整帧字节数 = length + 4）
+//! byte[4] markProtocolType(headerLen)（Java: RemotingCommand#markProtocolType）
+//!         —— [0] = serializeType（1=ROCKETMQ，0=JSON）
+//!            [1] = (headerLen >> 16) & 0xFF
+//!            [2] = (headerLen >> 8) & 0xFF
+//!            [3] = headerLen & 0xFF
+//! header[headerLen] —— rocketMQProtocolEncode 输出：
+//!         int16 code / byte language / int16 version / int32 opaque /
+//!         int32 flag / int32 remarkLen + remark 字节（0 = null 或空串）/
+//!         int32 extLen + 连接块 [int16 keyLen][key][int32 valLen][val] ...
+//! body[bodyLen]
 //! ```
 //!
-//! Java 版 extFields 在 JSON 序列化分支里是 JSON 对象；在自定义二进制分支
-//! （`RocketMQSerializable#mapWrite`）中按上面的数量 + string 对编码，此处对齐后者。
+//! 函数 ↔ Java 对照：
+//!
+//! | Rust           | Java                                                 |
+//! |----------------|------------------------------------------------------|
+//! | `encode`       | `RocketMQSerializable#rocketMQProtocolEncode`        |
+//! | `decode`       | `RocketMQSerializable#rocketMQProtocolDecode`        |
+//! | `encode_frame` | `RemotingCommand#encode`（int32 总长 + 帧体）        |
+//! | `decode_frame` | `RemotingCommand#decode`（完整帧，含 int32 总长）     |
+//! | `read_frame`   | `NettyDecoder`（LengthFieldBasedFrameDecoder 分帧）  |
+//! | `write_frame`  | `NettyEncoder`                                       |
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
 use super::command::{LanguageCode, RemotingCommand};
 
+/// Java: NettyDecoder#FRAME_MAX_LENGTH —— 单帧上限 16MB，
+/// 超限 netty 抛 TooLongFrameException 后关闭连接。
+const FRAME_MAX_LENGTH: usize = 16777216;
+
 // ---------------------------------------------------------------------------
-// 写出 —— Java: RocketMQSerializable#write / mapWrite
+// SerializeType —— 对齐 org.apache.rocketmq.remoting.protocol.SerializeType
 // ---------------------------------------------------------------------------
 
-fn put_string(buf: &mut Vec<u8>, s: Option<&str>) {
-    match s {
-        None => buf.extend_from_slice(&0i32.to_be_bytes()),
-        Some(s) => {
-            let bytes = s.as_bytes();
-            buf.extend_from_slice(&(bytes.len() as i32 + 1).to_be_bytes()); // Java: null 与 "" 用 +1 区分
-            buf.extend_from_slice(bytes);
+/// Java: SerializeType（JSON=0, ROCKETMQ=1）
+///
+/// Java 服务端默认 serializeTypeConfigInThisServer=JSON（可用系统属性
+/// `rocketmq.serialize.type` / 环境变量 `ROCKETMQ_SERIALIZE_TYPE` 覆盖为
+/// ROCKETMQ）。本 std-only 版固定走 ROCKETMQ 自定义二进制分支：JSON 分支
+/// 依赖 `RemotingSerializable#decode`（fastjson 反序列化），不在此实现 ——
+/// decode 侧读到 serializeType=0 的帧返回 InvalidData。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerializeType {
+    /// Java: JSON((byte) 0)
+    Json = 0,
+    /// Java: ROCKETMQ((byte) 1) —— RocketMQ 私有二进制协议
+    RocketMq = 1,
+}
+
+impl SerializeType {
+    /// Java: SerializeType#getCode
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Java: SerializeType#valueOf(byte) —— 未知值返回 null
+    /// （headerDecode 落到 default 分支 → decode 返回 null → 连接关闭）。
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(SerializeType::Json),
+            1 => Some(SerializeType::RocketMq),
+            _ => None,
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 写出 —— Java: RocketMQSerializable#rocketMQProtocolEncode / mapSerialize
+// ---------------------------------------------------------------------------
 
 fn put_i16(buf: &mut Vec<u8>, v: i16) {
     buf.extend_from_slice(&v.to_be_bytes());
@@ -52,45 +94,113 @@ fn put_byte(buf: &mut Vec<u8>, v: u8) {
     buf.push(v);
 }
 
-/// Java: RocketMQSerializable.rocketMQProtocolEncode(RemotingCommand)
+/// Java: RocketMQSerializable#mapSerialize(HashMap) —— extFields 连接块
 ///
-/// 编码不含外层 4 字节总长（对齐 Java：总长由 NettyEncoder 补），
-/// `encode_frame` 才是完整帧。
-pub fn encode(cmd: &RemotingCommand) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(64 + cmd.body.as_ref().map_or(0, |b| b.len()));
-    put_byte(&mut buf, 1); // serializeType: 自定义二进制（JSON 为 0）
-    put_i16(&mut buf, cmd.version);
-    put_i32(&mut buf, cmd.code);
-    put_byte(&mut buf, cmd.language.to_byte());
-    put_i32(&mut buf, cmd.opaque as i32);
-    put_i32(&mut buf, cmd.flag);
-    put_string(&mut buf, cmd.remark.as_deref());
-    // extFields: 数量 + kv 对（Java: mapWrite）
-    let mut keys: Vec<&String> = cmd.ext_fields.keys().collect();
-    keys.sort(); // HashMap 无序 → 排序保证字节稳定（Java 用 TreeMap/JSON 对象序）
-    put_i32(&mut buf, keys.len() as i32);
+/// ```text
+/// [int16 keyLen][key][int32 valLen][val] ...（逐条串接，无数量前缀，
+/// 总长由外层 int32 extLen 界定）
+/// ```
+///
+/// Java 按 HashMap 迭代序写出（由 hash 分布决定，跨运行不确定）；
+/// 序列化前按 key 排序 —— Rust 侧唯一可复现的选择。Java 解码端
+/// （mapDeserialize）按长度前缀逐条读取，对条目顺序不敏感。
+fn map_serialize(map: &HashMap<String, String>) -> Vec<u8> {
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort(); // Java HashMap 迭代序不定 → 按 key 排序保证字节稳定
+    let mut buf = Vec::new();
     for k in keys {
-        let v = &cmd.ext_fields[k];
-        put_string(&mut buf, Some(k));
-        put_string(&mut buf, Some(v));
-    }
-    if let Some(body) = &cmd.body {
-        buf.extend_from_slice(body);
+        let v = &map[k];
+        let kb = k.as_bytes();
+        let vb = v.as_bytes();
+        // Java: putShort((short) key.length) —— key 字节数超 32767 时
+        // 与 Java 同样发生 short 截断（Java 原样缺陷，保持一致）
+        put_i16(&mut buf, kb.len() as i16);
+        buf.extend_from_slice(kb);
+        put_i32(&mut buf, vb.len() as i32);
+        buf.extend_from_slice(vb);
     }
     buf
 }
 
-/// 完整帧：外层 4 字节总长 + payload（NettyEncoder 语义）。
+/// Java: RocketMQSerializable#rocketMQProtocolEncode(RemotingCommand)
+///
+/// 编码 header 段。不含 markProtocolType 4 字节区、不含外层 int32 总长、
+/// 不含 body —— Java 中这三者由 `RemotingCommand#encode` 统一组帧
+/// （见 `encode_frame`）；对应 `RemotingCommand#headerEncode` 的
+/// ROCKETMQ 分支。
+pub fn encode(cmd: &RemotingCommand) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(21 + cmd.remark.as_ref().map_or(0, |s| s.len()));
+    // int code(~32767) —— Java: putShort((short) getCode())，超界同 Java 截断
+    put_i16(&mut buf, cmd.code as i16);
+    // LanguageCode language
+    put_byte(&mut buf, cmd.language.to_byte());
+    // int version(~32767) —— Java: putShort((short) getVersion())
+    put_i16(&mut buf, cmd.version);
+    // int opaque —— Java opaque 即 int32（putInt(getOpaque())）
+    put_i32(&mut buf, cmd.opaque as i32);
+    // int flag
+    put_i32(&mut buf, cmd.flag);
+    // String remark —— int32 裸字节长度，0 = null 或空串（Java 无 +1 偏移）
+    match cmd.remark.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let b = s.as_bytes();
+            put_i32(&mut buf, b.len() as i32);
+            buf.extend_from_slice(b);
+        }
+        None => put_i32(&mut buf, 0),
+    }
+    // HashMap<String, String> extFields —— int32 连接块总长 + 连接块（空 → 0）
+    if cmd.ext_fields.is_empty() {
+        put_i32(&mut buf, 0);
+    } else {
+        let block = map_serialize(&cmd.ext_fields);
+        put_i32(&mut buf, block.len() as i32);
+        buf.extend_from_slice(&block);
+    }
+    buf
+}
+
+/// Java: RemotingCommand#markProtocolType(int source, SerializeType type)
+///
+/// `[0]=serializeType, [1..3]=source(headerLen) 大端低 24 位`。
+fn mark_protocol_type(source: usize, serialize_type: SerializeType) -> [u8; 4] {
+    let source = source & 0xFFFFFF;
+    [
+        serialize_type.code(),
+        ((source >> 16) & 0xFF) as u8,
+        ((source >> 8) & 0xFF) as u8,
+        (source & 0xFF) as u8,
+    ]
+}
+
+/// Java: RemotingCommand#encode —— 完整帧（int32 总长 + 帧体）。
+///
+/// ```text
+/// int32   总长 = 4 + headerLen + bodyLen（帧内除本字段外的全部字节数）
+/// byte[4] markProtocolType(headerLen, serializeType)
+/// header[headerLen]
+/// body[bodyLen]
+/// ```
 pub fn encode_frame(cmd: &RemotingCommand) -> Vec<u8> {
-    let payload = encode(cmd);
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    put_i32(&mut frame, (4 + payload.len()) as i32);
-    frame.extend_from_slice(&payload);
+    let header = encode(cmd);
+    let body = cmd.body.as_deref().unwrap_or(&[]);
+    // Java: 1> length = 4（header length 区自身）; 2> += headerData.length;
+    //      3> += body.length
+    let length = 4 + header.len() + body.len();
+    let mut frame = Vec::with_capacity(4 + length);
+    // length
+    put_i32(&mut frame, length as i32);
+    // header length —— serializeTypeCurrentRPC 固定 ROCKETMQ（见 SerializeType 注释）
+    frame.extend_from_slice(&mark_protocol_type(header.len(), SerializeType::RocketMq));
+    // header data
+    frame.extend_from_slice(&header);
+    // body data
+    frame.extend_from_slice(body);
     frame
 }
 
 // ---------------------------------------------------------------------------
-// 读取 —— Java: RocketMQSerializable#rocketMQProtocolDecode
+// 读取 —— Java: RocketMQSerializable#rocketMQProtocolDecode / mapDeserialize
 // ---------------------------------------------------------------------------
 
 struct Reader<'a> {
@@ -129,18 +239,14 @@ impl<'a> Reader<'a> {
         self.pos += 4;
         Ok(v)
     }
-    fn string(&mut self) -> io::Result<Option<String>> {
-        let len_plus = self.i32()?;
-        if len_plus == 0 {
-            return Ok(None);
-        }
-        let len = (len_plus - 1) as usize;
-        if self.remaining() < len {
+    /// 消费 n 字节并返回其切片（不足则视为截断）。
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if self.remaining() < n {
             return Err(eof());
         }
-        let s = String::from_utf8_lossy(&self.buf[self.pos..self.pos + len]).into_owned();
-        self.pos += len;
-        Ok(Some(s))
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
     }
 }
 
@@ -148,32 +254,66 @@ fn eof() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "frame truncated")
 }
 
-/// Java: rocketMQProtocolDecode(byte[]) → RemotingCommand
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+/// Java: RocketMQSerializable#mapDeserialize(byte[])
 ///
-/// `bytes` 应是不含外层总长的 payload（`decode_frame` 负责剥掉总长）。
+/// 按 `[int16 keyLen][key][int32 valLen][val]` 连续读取直到块耗尽；
+/// 重复 key 后写覆盖（Java HashMap.put 同义）。
+fn map_deserialize(bytes: &[u8]) -> io::Result<HashMap<String, String>> {
+    let mut r = Reader::new(bytes);
+    let mut map = HashMap::new();
+    while r.remaining() > 0 {
+        // Java: new byte[负数] → NegativeArraySizeException
+        let key_len = r.i16()?;
+        if key_len < 0 {
+            return Err(invalid("negative ext key length"));
+        }
+        let key = String::from_utf8_lossy(r.take(key_len as usize)?).into_owned();
+        let val_len = r.i32()?;
+        if val_len < 0 {
+            return Err(invalid("negative ext value length"));
+        }
+        let val = String::from_utf8_lossy(r.take(val_len as usize)?).into_owned();
+        map.insert(key, val);
+    }
+    Ok(map)
+}
+
+/// Java: RocketMQSerializable#rocketMQProtocolDecode(byte[]) → RemotingCommand
+///
+/// `bytes` 是帧内 header 段（markProtocolType 之后、body 之前的 headerLen
+/// 字节），只解出命令头；body 由 `decode_frame` / `read_frame` 从帧尾补挂
+/// （Java 同义：`RemotingCommand#decode` 在 headerDecode 之后才读 body）。
 pub fn decode(bytes: &[u8]) -> io::Result<RemotingCommand> {
     let mut r = Reader::new(bytes);
-    let _serialize_type = r.byte()?; // 恒为自定义二进制
-    let version = r.i16()?;
-    let code = r.i32()?;
+    // int code(~32767) —— Java: getShort() 窄化后存 int（符号扩展）
+    let code = r.i16()? as i32;
+    // LanguageCode language
     let language = LanguageCode::from_byte(r.byte()?);
+    // int version(~32767)
+    let version = r.i16()?;
+    // int opaque
     let opaque = r.i32()? as i64;
+    // int flag
     let flag = r.i32()?;
-    let remark = r.string()?;
-    let n = r.i32()?;
-    if n < 0 || n as usize > r.remaining() / 8 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad ext count"));
-    }
-    let mut ext = HashMap::new();
-    for _ in 0..n {
-        let k = r.string()?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "null key"))?;
-        let v = r.string()?.unwrap_or_default();
-        ext.insert(k, v);
-    }
-    let body = if r.remaining() > 0 {
-        Some(buf_get_remaining(&mut r))
+    // String remark —— Java: remarkLength > 0 才读，0/负数均保持 null
+    let remark_len = r.i32()?;
+    let remark = if remark_len > 0 {
+        let b = r.take(remark_len as usize)?;
+        Some(String::from_utf8_lossy(b).into_owned())
     } else {
         None
+    };
+    // HashMap<String, String> extFields —— Java: extFieldsLength > 0 才读
+    let ext_len = r.i32()?;
+    let ext_fields = if ext_len > 0 {
+        let block = r.take(ext_len as usize)?;
+        map_deserialize(block)?
+    } else {
+        HashMap::new() // Java 保持 null，Rust 结构用空 map 等价表达
     };
     Ok(RemotingCommand {
         code,
@@ -182,47 +322,91 @@ pub fn decode(bytes: &[u8]) -> io::Result<RemotingCommand> {
         opaque,
         flag,
         remark,
-        ext_fields: ext,
-        body,
+        ext_fields,
+        body: None,
     })
 }
 
-fn buf_get_remaining(r: &mut Reader) -> Vec<u8> {
-    let b = &r.buf[r.pos..];
-    r.pos = r.buf.len();
-    b.to_vec()
+/// Java: RemotingCommand#decode(ByteBuffer) —— 输入是 netty
+/// `LengthFieldBasedFrameDecoder` 剥去 4 字节总长后的帧体
+/// `[markProtocolType(4B)][header][body]`。
+fn decode_stripped(buf: &[u8]) -> io::Result<RemotingCommand> {
+    if buf.len() < 4 {
+        return Err(eof());
+    }
+    let ori_header_len = i32::from_be_bytes(buf[0..4].try_into().unwrap());
+    // Java: getHeaderLength(int) → length & 0xFFFFFF
+    let header_len = (ori_header_len & 0x00FF_FFFF) as usize;
+    // Java: getProtocolType(int) → SerializeType.valueOf((byte)((source >> 24) & 0xFF))
+    let serialize_type = ((ori_header_len >> 24) & 0xFF) as u8;
+    match SerializeType::from_code(serialize_type) {
+        // Java 此处走 RemotingSerializable#decode（fastjson 反序列化）；
+        // std-only 版不实现 JSON 分支
+        Some(SerializeType::Json) => Err(invalid(
+            "JSON serialize type not supported (Java: RemotingSerializable#decode)",
+        )),
+        Some(SerializeType::RocketMq) => {
+            if buf.len() < 4 + header_len {
+                return Err(eof());
+            }
+            let mut cmd = decode(&buf[4..4 + header_len])?;
+            // Java: bodyLength = length - 4 - headerLength; > 0 才有 body
+            let body_len = buf.len() - 4 - header_len;
+            cmd.body = if body_len > 0 {
+                Some(buf[4 + header_len..].to_vec())
+            } else {
+                None
+            };
+            Ok(cmd)
+        }
+        // Java: headerDecode default → null → 连接关闭
+        None => Err(invalid("unknown serialize type")),
+    }
 }
 
-/// 解完整帧（netty LengthFieldBasedFrameDecoder 语义：前 4 字节为总长）。
+/// 解完整帧（Java: NettyDecoder + RemotingCommand#decode）。
+///
+/// `frame` = `[int32 总长][帧体]`，总长 = 帧体字节数（不含本字段自身），
+/// 整帧 = 总长 + 4。
 pub fn decode_frame(frame: &[u8]) -> io::Result<RemotingCommand> {
     if frame.len() < 4 {
         return Err(eof());
     }
-    let total = i32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
+    let length = i32::from_be_bytes(frame[0..4].try_into().unwrap());
+    if length < 0 {
+        return Err(invalid("bad frame length"));
+    }
+    let total = 4 + length as usize;
     if frame.len() < total {
         return Err(eof());
     }
-    decode(&frame[4..total])
+    decode_stripped(&frame[4..total])
 }
 
 // ---------------------------------------------------------------------------
 // 网络收发的分帧辅助 —— Java: NettyEncoder + LengthFieldBasedFrameDecoder
 // ---------------------------------------------------------------------------
 
-/// 从流中读一个完整帧（先读 4 字节总长再读载荷）。
+/// 从流中读一个完整帧（Java: NettyDecoder 语义 —— 先读 int32 总长，
+/// 再读总长指定的帧体字节数）。
 pub fn read_frame<R: Read>(stream: &mut R) -> io::Result<RemotingCommand> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf)?;
-    let total = i32::from_be_bytes(len_buf) as usize;
-    if total < 4 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad frame length"));
+    let length = i32::from_be_bytes(len_buf);
+    if length < 4 {
+        // 帧体至少要容纳 markProtocolType 的 4 字节区
+        return Err(invalid("bad frame length"));
     }
-    let mut payload = vec![0u8; total - 4];
-    stream.read_exact(&mut payload)?;
-    decode(&payload)
+    if length as usize + 4 > FRAME_MAX_LENGTH {
+        // Java: TooLongFrameException → 连接关闭
+        return Err(invalid("frame too long"));
+    }
+    let mut stripped = vec![0u8; length as usize];
+    stream.read_exact(&mut stripped)?;
+    decode_stripped(&stripped)
 }
 
-/// 把完整帧写出到流。
+/// 把完整帧写出到流（Java: NettyEncoder 直接写出 RemotingCommand#encode 的 ByteBuffer）。
 pub fn write_frame<W: Write>(stream: &mut W, cmd: &RemotingCommand) -> io::Result<()> {
     stream.write_all(&encode_frame(cmd))
 }
@@ -231,6 +415,158 @@ pub fn write_frame<W: Write>(stream: &mut W, cmd: &RemotingCommand) -> io::Resul
 mod tests {
     use super::*;
     use crate::remoting::command::RequestCode;
+    use std::io::Cursor;
+
+    /// 黄金帧 —— 手工按 Java 4.9.2 布局逐字节推演（非 roundtrip）：
+    ///
+    /// 固定命令: code=10 / language=JAVA / version=200 / opaque=0x01020304 /
+    /// flag=8 / remark="ok" / extFields={"queueId"="0","topic"="T"} /
+    /// body=[DE AD BE EF]
+    ///
+    /// header 段推演（rocketMQProtocolEncode，49 字节）：
+    /// ```text
+    /// 000A              code=10        (int16)
+    /// 00                language=JAVA  (byte)
+    /// 00C8              version=200    (int16)
+    /// 01020304          opaque         (int32)
+    /// 00000008          flag           (int32)
+    /// 00000002 6F6B     remarkLen=2 + "ok"
+    /// 0000001A          extLen=26
+    ///   0007 "queueId" 00000001 "0"    ← 2+7+4+1 = 14 字节
+    ///   0005 "topic"   00000001 "T"    ← 2+5+4+1 = 12 字节（ext 块合计 26）
+    ///   （key 按 byte 序排序: "queueId"(0x71..) < "topic"(0x74..)）
+    /// ```
+    /// 帧推演: 总长 = 4 + 49 + 4 = 57(0x39);
+    /// markProtocolType(49, ROCKETMQ) = 01 00 00 31。
+    #[test]
+    fn golden_frame_bytes() {
+        let mut ext = HashMap::new();
+        ext.insert("queueId".to_string(), "0".to_string());
+        ext.insert("topic".to_string(), "T".to_string());
+        let cmd = RemotingCommand {
+            code: 10,
+            language: LanguageCode::Java,
+            version: 200,
+            opaque: 0x0102_0304,
+            flag: 8,
+            remark: Some("ok".to_string()),
+            ext_fields: ext,
+            body: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+        };
+
+        // header 段逐字节断言
+        assert_eq!(
+            encode(&cmd),
+            vec![
+                0x00, 0x0A, // code = 10
+                0x00, // language = JAVA
+                0x00, 0xC8, // version = 200
+                0x01, 0x02, 0x03, 0x04, // opaque
+                0x00, 0x00, 0x00, 0x08, // flag
+                0x00, 0x00, 0x00, 0x02, 0x6F, 0x6B, // remarkLen=2 + "ok"
+                0x00, 0x00, 0x00, 0x1A, // extLen = 26
+                0x00, 0x07, 0x71, 0x75, 0x65, 0x75, 0x65, 0x49, 0x64, // keyLen=7 + "queueId"
+                0x00, 0x00, 0x00, 0x01, 0x30, // valLen=1 + "0"
+                0x00, 0x05, 0x74, 0x6F, 0x70, 0x69, 0x63, // keyLen=5 + "topic"
+                0x00, 0x00, 0x00, 0x01, 0x54, // valLen=1 + "T"
+            ]
+        );
+
+        // 完整帧逐字节断言（61 字节 = 4 + 57）
+        assert_eq!(
+            encode_frame(&cmd),
+            vec![
+                0x00, 0x00, 0x00, 0x39, // int32 总长 = 57
+                0x01, 0x00, 0x00, 0x31, // markProtocolType: serializeType=1, headerLen=49
+                0x00, 0x0A, // code
+                0x00, // language
+                0x00, 0xC8, // version
+                0x01, 0x02, 0x03, 0x04, // opaque
+                0x00, 0x00, 0x00, 0x08, // flag
+                0x00, 0x00, 0x00, 0x02, 0x6F, 0x6B, // remark
+                0x00, 0x00, 0x00, 0x1A, // extLen
+                0x00, 0x07, 0x71, 0x75, 0x65, 0x75, 0x65, 0x49, 0x64, 0x00, 0x00, 0x00, 0x01,
+                0x30, // queueId = "0"
+                0x00, 0x05, 0x74, 0x6F, 0x70, 0x69, 0x63, 0x00, 0x00, 0x00, 0x01, 0x54, // topic = "T"
+                0xDE, 0xAD, 0xBE, 0xEF, // body
+            ]
+        );
+
+        // 黄金字节回读 —— 与逐字节推演互为印证
+        let golden = encode_frame(&cmd);
+        let decoded = decode_frame(&golden).unwrap();
+        assert_eq!(decoded.code, 10);
+        assert_eq!(decoded.language, LanguageCode::Java);
+        assert_eq!(decoded.version, 200);
+        assert_eq!(decoded.opaque, 0x0102_0304);
+        assert_eq!(decoded.flag, 8);
+        assert!(!decoded.is_response());
+        assert_eq!(decoded.remark.as_deref(), Some("ok"));
+        assert_eq!(decoded.get_ext_field("queueId"), Some("0"));
+        assert_eq!(decoded.get_ext_field("topic"), Some("T"));
+        assert_eq!(decoded.body.as_deref(), Some(&[0xDE, 0xAD, 0xBE, 0xEF][..]));
+    }
+
+    /// 全空命令的黄金帧：code=0 / version=0 / opaque=0 / flag=0 /
+    /// remark=null / extFields 空 / body 空。
+    ///
+    /// header 21 字节（2+1+2+4+4+4+4）全零；markProtocolType(21) = 01 00 00 15；
+    /// 总长 = 4 + 21 + 0 = 25(0x19)；整帧 29 字节。
+    #[test]
+    fn golden_minimal_frame() {
+        let cmd = RemotingCommand {
+            code: 0,
+            language: LanguageCode::Java,
+            version: 0,
+            opaque: 0,
+            flag: 0,
+            remark: None,
+            ext_fields: HashMap::new(),
+            body: None,
+        };
+        assert_eq!(
+            encode_frame(&cmd),
+            vec![
+                0x00, 0x00, 0x00, 0x19, // int32 总长 = 25
+                0x01, 0x00, 0x00, 0x15, // markProtocolType: serializeType=1, headerLen=21
+                0x00, 0x00, // code = 0
+                0x00, // language = JAVA
+                0x00, 0x00, // version = 0
+                0x00, 0x00, 0x00, 0x00, // opaque = 0
+                0x00, 0x00, 0x00, 0x00, // flag = 0
+                0x00, 0x00, 0x00, 0x00, // remarkLen = 0 (null)
+                0x00, 0x00, 0x00, 0x00, // extLen = 0 (空)
+            ]
+        );
+        let decoded = decode_frame(&encode_frame(&cmd)).unwrap();
+        assert_eq!(decoded.code, 0);
+        assert!(decoded.remark.is_none());
+        assert!(decoded.body.is_none());
+        assert!(decoded.ext_fields.is_empty());
+    }
+
+    /// serializeType=0(JSON) → InvalidData（Java 此处走 fastjson 反序列化，
+    /// std-only 未实现 JSON 分支）。
+    #[test]
+    fn json_serialize_type_rejected() {
+        let cmd = RemotingCommand::create_request(RequestCode::HeartBeat);
+        let mut frame = encode_frame(&cmd);
+        frame[4] = SerializeType::Json.code(); // markProtocolType 首字节改为 JSON
+        let err = decode_frame(&frame).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("JSON"), "错误信息须指明 JSON 分支");
+    }
+
+    /// 未知 serializeType（Java: SerializeType.valueOf → null → headerDecode
+    /// default → decode 返回 null → 连接关闭）。
+    #[test]
+    fn unknown_serialize_type_rejected() {
+        let cmd = RemotingCommand::create_request(RequestCode::HeartBeat);
+        let mut frame = encode_frame(&cmd);
+        frame[4] = 2;
+        let err = decode_frame(&frame).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn encode_decode_roundtrip() {
@@ -241,10 +577,20 @@ mod tests {
         cmd.body = Some(b"hello".to_vec());
 
         let frame = encode_frame(&cmd);
+        // Java: int32 总长 = 帧内除本字段外的全部字节数，整帧 = 总长 + 4
         assert_eq!(
-            i32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize,
+            i32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize + 4,
             frame.len(),
-            "外层总长必须等于帧长"
+            "整帧字节数必须等于 int32 总长 + 4"
+        );
+        // markProtocolType: serializeType=1(ROCKETMQ)，headerLen 占低 24 位
+        assert_eq!(frame[4], 1, "serializeType 必须为 ROCKETMQ(1)");
+        let header_len =
+            u32::from_be_bytes([0, frame[5], frame[6], frame[7]]) as usize;
+        assert_eq!(header_len, encode(&cmd).len(), "markProtocolType 低 24 位 = headerLen");
+        assert_eq!(
+            8 + header_len + cmd.body.as_ref().unwrap().len(),
+            frame.len()
         );
 
         let decoded = decode_frame(&frame).unwrap();
@@ -269,6 +615,22 @@ mod tests {
         assert_eq!(decoded.code, 0);
     }
 
+    /// write_frame / read_frame 走流式分帧（Java: NettyEncoder / NettyDecoder）。
+    #[test]
+    fn read_write_frame_stream_roundtrip() {
+        let mut cmd = RemotingCommand::create_request(RequestCode::HeartBeat);
+        cmd.set_ext_field("clientIP", "127.0.0.1");
+        cmd.body = Some(vec![1, 2, 3]);
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &cmd).unwrap();
+
+        let decoded = read_frame(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(decoded.code, RequestCode::HeartBeat as i32);
+        assert_eq!(decoded.opaque, cmd.opaque);
+        assert_eq!(decoded.get_ext_field("clientIP"), Some("127.0.0.1"));
+        assert_eq!(decoded.body.as_deref(), Some(&[1u8, 2, 3][..]));
+    }
+
     #[test]
     fn truncated_frame_rejected() {
         let cmd = RemotingCommand::create_request(RequestCode::HeartBeat);
@@ -277,11 +639,44 @@ mod tests {
         assert!(decode_frame(&frame[..3]).is_err(), "不足 4 字节头");
     }
 
+    /// header 段截断 / extLen 声明超过实际剩余 → 截断错误。
+    #[test]
+    fn truncated_header_rejected() {
+        // 21 字节最小 header 只给 10 字节 → 中途截断
+        assert!(decode(&[0u8; 10]).is_err());
+        // extLen=26 但块只剩 5 字节 → 截断
+        let mut short = vec![
+            0x00, 0x00, // code
+            0x00, // language
+            0x00, 0x00, // version
+            0x00, 0x00, 0x00, 0x00, // opaque
+            0x00, 0x00, 0x00, 0x00, // flag
+            0x00, 0x00, 0x00, 0x00, // remarkLen = 0
+            0x00, 0x00, 0x00, 0x1A, // extLen = 26
+        ];
+        short.extend_from_slice(&[0u8; 5]);
+        assert!(decode(&short).is_err());
+    }
+
     #[test]
     fn empty_body_and_null_remark_roundtrip() {
         let cmd = RemotingCommand::create_request(RequestCode::PullMessage);
         let decoded = decode(&encode(&cmd)).unwrap();
         assert!(decoded.body.is_none());
         assert!(decoded.remark.is_none());
+    }
+
+    /// Java: remark 空串与 null 同编码（length() > 0 才写正文）→ 解码回 None。
+    #[test]
+    fn empty_remark_encodes_as_null() {
+        let mut cmd = RemotingCommand::create_request(RequestCode::HeartBeat);
+        cmd.remark = Some(String::new());
+        let frame = encode_frame(&cmd);
+        // remarkLen 位于: 总长(4) + mark(4) + code(2) + language(1) + version(2)
+        //                + opaque(4) + flag(4) = 偏移 21 处的 int32
+        let remark_len_off = 4 + 4 + 2 + 1 + 2 + 4 + 4;
+        assert_eq!(&frame[remark_len_off..remark_len_off + 4], &[0, 0, 0, 0]);
+        let decoded = decode_frame(&frame).unwrap();
+        assert!(decoded.remark.is_none(), "空串 remark 须与 null 同编码");
     }
 }

@@ -5,14 +5,18 @@
 //! | `command`     | `RemotingCommand` / `CommandCode` / `RemotingCommandType` / `ResponseCode` / `LanguageCode` |
 //! | `protocol`    | `RocketMQSerializable`（自定义二进制协议编解码） |
 //!
-//! RocketMQ 私有协议帧布局（Java `RocketMQSerializable#writeCustomHeader` +
-//! RemotingCommand#encode 的 netty Header + body 两段式）：
+//! RocketMQ 私有协议帧布局（Java `RemotingCommand#encode` 组帧 +
+//! `RocketMQSerializable#rocketMQProtocolEncode` 编 header，serializeType=ROCKETMQ）：
 //!
 //! ```text
-//! [4B 总长(含自身)] [4B 序列化类型+版本] [4B 请求码/响应码] [4B 语言码]
-//! [4B 版本] [8B opaque(请求标识)] [4B flag] [若请求: 2B+自定义头字段串]
-//! [body...]
+//! [4B 总长 = 4 + headerLen + bodyLen（不含本字段自身，整帧 = 总长 + 4）]
+//! [4B markProtocolType: serializeType(1B) + headerLen(3B 大端低 24 位)]
+//! [headerLen B header: int16 code / 1B language / int16 version /
+//!  int32 opaque / int32 flag / int32 remarkLen + remark /
+//!  int32 extLen + 连接块 [int16 keyLen][key][int32 valLen][val]...]
+//! [bodyLen B body]
 //! ```
+//! 详见 protocol.rs 的布局图与逐函数 Java 对照。
 
 pub mod command;
 pub mod net;
