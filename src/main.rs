@@ -34,6 +34,7 @@ fn main() {
     let config = MessageStoreConfig {
         mapped_file_size_commit_log: 1024 * 1024,
         mapped_file_size_consume_queue: 32,
+        max_message_size: 1024 * 1024 * 4, // Java: MessageStoreConfig 默认 4MB
         store_path_root_dir: store_dir.into(),
     };
     let mut store = DefaultMessageStore::new(config);

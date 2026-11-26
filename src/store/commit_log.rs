@@ -21,6 +21,8 @@ pub struct MessageStoreConfig {
     pub mapped_file_size_commit_log: usize,
     /// ConsumeQueue 单文件条数（Java 默认 300000，每条 20 字节 → 6MB/文件）
     pub mapped_file_size_consume_queue: usize,
+    /// Java: maxMessageSize = 1024 * 1024 * 4（MessageStoreConfig 原文默认 4MB）
+    pub max_message_size: usize,
     /// 存储根目录
     pub store_path_root_dir: PathBuf,
 }
@@ -30,6 +32,7 @@ impl Default for MessageStoreConfig {
         Self {
             mapped_file_size_commit_log: 1024 * 1024 * 1024,
             mapped_file_size_consume_queue: 300_000,
+            max_message_size: 1024 * 1024 * 4,
             store_path_root_dir: PathBuf::from("store"),
         }
     }
@@ -52,7 +55,13 @@ impl MessageStoreConfig {
 pub enum PutMessageStatus {
     Ok,
     EndOfFile,
+    /// Java: MESSAGE_SIZE_EXCEEDED（doAppend 的 END_OF_FILE 写满分支）
     MessageSizeExceeded,
+    /// Java: MESSAGE_ILLEGAL —— checkMessageConfig 校验失败
+    /// （属性超长 / 消息总长超 maxMessageSize / topic 非法）
+    MessageIllegal,
+    /// Java: PROPERTIES_SIZE_EXCEEDED —— propertiesLength > Short.MAX_VALUE
+    PropertiesSizeExceeded,
     UnknownError,
 }
 
@@ -172,12 +181,31 @@ impl CommitLog {
         let topic = inner.message_ext.message.topic.clone();
         let queue_id = inner.message_ext.queue_id;
 
-        // Java: checkMessageAndReturnSize —— 消息超过单文件上限直接拒绝。
-        // （Java 版对比 maxMessageSize 配置；此处用单文件大小作等价上限）
+        // Java: encode() 前置校验（checkMessageConfig 语义）：
+        // 1> propertiesLength > Short.MAX_VALUE → PROPERTIES_SIZE_EXCEEDED
+        // 2> msgLen > maxMessageSize(4MB) → MESSAGE_ILLEGAL
+        // 3> topic UTF-8 字节数 > 255 → MESSAGE_ILLEGAL（1 字节装不下）
+        {
+            // Java: encode() 的 propertiesData = getPropertiesString().getBytes(UTF8)
+            // —— MessageExtBrokerInner#init 预编码的 bytes_props 即该串
+            let properties_len = inner.bytes_props.len();
+            if properties_len > i16::MAX as usize {
+                return PutMessageResult {
+                    status: PutMessageStatus::PropertiesSizeExceeded,
+                    wrote_offset: -1,
+                };
+            }
+            if topic.as_bytes().len() > 255 {
+                return PutMessageResult {
+                    status: PutMessageStatus::MessageIllegal,
+                    wrote_offset: -1,
+                };
+            }
+        }
         let encoded_probe = MessageDecoder::encode(inner);
-        if encoded_probe.len() > self.config.mapped_file_size_commit_log {
+        if encoded_probe.len() > self.config.max_message_size {
             return PutMessageResult {
-                status: PutMessageStatus::MessageSizeExceeded,
+                status: PutMessageStatus::MessageIllegal,
                 wrote_offset: -1,
             };
         }
@@ -400,16 +428,62 @@ mod tests {
     /// 旧版在尺寸检查前自增，被拒消息会留下编号空洞 → ConsumeQueue 索引错位。
     #[test]
     fn rejected_message_does_not_consume_queue_offset() {
-        let (cl, dir) = commit_log("no_consume");
-        // (a) 一条超限消息被拒
-        let mut too_big = inner_msg("T", 0, &[0u8; 2048]); // 2KB > 1KB 单文件
+        // 单独建仓：max_message_size 压小到 512 → 2KB 消息触发 Java encode
+        // 校验分支（msgLen > maxMessageSize → MESSAGE_ILLEGAL）
+        let mut config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024,
+            ..Default::default()
+        };
+        config.max_message_size = 512;
+        let dir = std::env::temp_dir().join("arookieofc_mq_cl_no_consume");
+        let _ = std::fs::remove_dir_all(&dir);
+        config.store_path_root_dir = dir.clone();
+        let cl = CommitLog::new(config);
+
+        // (a) 超限消息被拒
+        let mut too_big = inner_msg("T", 0, &[0u8; 2048]);
         let r = cl.put_message(&mut too_big);
-        assert_eq!(r.status, PutMessageStatus::MessageSizeExceeded);
+        assert_eq!(
+            r.status,
+            PutMessageStatus::MessageIllegal,
+            "超过 maxMessageSize 的消息须按 Java encode 校验拒绝"
+        );
         // (b) 后续正常消息必须拿到 queueOffset=0，而不是 1
         let mut m = inner_msg("T", 0, b"ok");
         let r2 = cl.put_message(&mut m);
         assert_eq!(r2.status, PutMessageStatus::Ok);
         assert_eq!(m.message_ext.queue_offset, 0, "被拒消息不得消耗编号");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java: propertiesLength > Short.MAX_VALUE → PROPERTIES_SIZE_EXCEEDED
+    /// （CommitLog.encode 原文第一个校验）
+    #[test]
+    fn properties_over_short_max_rejected() {
+        let (cl, dir) = commit_log("props_limit");
+        // 属性串以 32KB 填充 → bytes_props 超 32767 字节
+        let mut m = inner_msg("T", 0, b"x");
+        m.message_ext
+            .message
+            .properties
+            .insert("k".to_string(), "v".repeat(33000));
+        m.bytes_props = crate::common::message::encode_properties(
+            &m.message_ext.message.properties,
+        );
+        let r = cl.put_message(&mut m);
+        assert_eq!(r.status, PutMessageStatus::PropertiesSizeExceeded);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java: topic UTF-8 字节数须 <= 255（1 字节 topicLen 装不下 →
+    /// encode 侧拒绝；Java 在 TopicValidator/长度截断处保证）
+    #[test]
+    fn topic_over_255_bytes_rejected() {
+        let (cl, dir) = commit_log("topic_limit");
+        let long_topic = "t".repeat(256);
+        let mut m = inner_msg(&long_topic, 0, b"x");
+        let r = cl.put_message(&mut m);
+        assert_eq!(r.status, PutMessageStatus::MessageIllegal);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
