@@ -64,6 +64,10 @@ pub mod message_const {
     pub const PROPERTY_TAGS: &str = "TAGS";
     pub const PROPERTY_WAIT_STORE_MSG_OK: &str = "WAIT";
     pub const PROPERTY_DELAY_MESSAGE: &str = "DELAY_MESSAGE";
+    /// Java: MessageConst.PROPERTY_REAL_TOPIC —— 延迟消息备份原 topic
+    pub const PROPERTY_REAL_TOPIC: &str = "REAL_TOPIC";
+    /// Java: MessageConst.PROPERTY_REAL_QUEUE_ID —— 延迟消息备份原 queueId
+    pub const PROPERTY_REAL_QUEUE_ID: &str = "REAL_QID";
 }
 
 // ---------------------------------------------------------------------------
@@ -100,6 +104,22 @@ impl Message {
 
     pub fn set_property(&mut self, key: &str, value: &str) {
         self.properties.insert(key.to_string(), value.to_string());
+    }
+
+    /// Java: `Message#getDelayTimeLevel` —— DELAY 属性的 int 存取器
+    pub fn get_delay_time_level(&self) -> i32 {
+        self.properties
+            .get(message_const::PROPERTY_DELAY_TIME_LEVEL)
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Java: `Message#setDelayTimeLevel`
+    pub fn set_delay_time_level(&mut self, level: i32) {
+        self.properties.insert(
+            message_const::PROPERTY_DELAY_TIME_LEVEL.to_string(),
+            level.to_string(),
+        );
     }
 }
 
