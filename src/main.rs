@@ -42,9 +42,11 @@ fn main() {
     // ========== 1. NameServer（Java: NamesrvStartup → NamesrvController）==========
     let namesrv = RemotingServer::bind("127.0.0.1:9876").expect("端口 9876 绑定失败");
     let namesrv = Arc::new(namesrv);
+    // Java: namesrvController.routeInfoManager（processor 与 housekeeping 共享）
+    let route_manager = Arc::new(RouteInfoManager::new());
     {
         let ctx = Arc::new(NamesrvRequestContext {
-            route_info_manager: Arc::new(RouteInfoManager::new()),
+            route_info_manager: route_manager.clone(),
         });
         // Java: namesrvController.getRemotingServer().registerProcessor(
         //       RequestCode.REGISTER_BROKER / GET_ROUTEINFO_BY_TOPIC, processor)
@@ -54,6 +56,18 @@ fn main() {
     }
     let ns = namesrv.clone();
     std::thread::spawn(move || ns.run());
+
+    // Java: NamesrvController#start —— scheduleAtFixedRate(
+    //       routeInfoManager::scanNotActiveBroker, 5, 10, SECONDS)
+    // 演示期 broker 持续在线（扫描只处理断连 broker），此处体现拓扑完整性
+    let scan_route = route_manager.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5)); // initialDelay = 5s
+        loop {
+            std::thread::sleep(Duration::from_secs(10)); // period = 10s
+            scan_route.scan_not_active_broker();
+        }
+    });
 
     // ========== 2. Broker（Java: BrokerStartup → BrokerController）==========
     let store_dir = "broker-store";
