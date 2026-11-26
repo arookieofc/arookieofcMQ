@@ -91,6 +91,8 @@ pub enum ResponseCode {
     SlaveNotAvailable = 11,
     MessageIllegal = 13,
     TopicNotExist = 17,
+    /// Java: NO_PERMISSION —— isNotAllowedSendTopic 拒发
+    NoPermission = 16,
     TopicExistAlready = 18,
     /// Java: PULL_NOT_FOUND —— broker 队列中无新消息 → PullStatus.NO_NEW_MSG
     PullNotFound = 19,
