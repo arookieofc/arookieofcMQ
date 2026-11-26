@@ -45,15 +45,18 @@ impl LanguageCode {
 // RequestCode / ResponseCode —— 对齐 RemotingCommand 的 code 字段语义
 // ---------------------------------------------------------------------------
 
-/// Java: org.apache.rocketmq.remoting.protocol.RequestCode（节选核心码）
+/// Java: org.apache.rocketmq.remoting.protocol.RequestCode（节选核心码，
+/// 数值已对齐 4.9.2 原文逐一核实）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestCode {
     SendMessage = 10,
     PullMessage = 11,
-    HeartBeat = 26,
-    UnregisterClient = 27,
-    GetConsumerListByGroup = 38,
     UpdateConsumerOffset = 15,
+    HeartBeat = 34,
+    UnregisterClient = 35,
+    GetConsumerListByGroup = 38,
+    RegisterBroker = 103,
+    UnregisterBroker = 104,
     GetTopicRouteInfo = 105,
 }
 
@@ -62,28 +65,31 @@ impl RequestCode {
         match v {
             10 => Some(RequestCode::SendMessage),
             11 => Some(RequestCode::PullMessage),
-            26 => Some(RequestCode::HeartBeat),
-            27 => Some(RequestCode::UnregisterClient),
-            38 => Some(RequestCode::GetConsumerListByGroup),
             15 => Some(RequestCode::UpdateConsumerOffset),
+            34 => Some(RequestCode::HeartBeat),
+            35 => Some(RequestCode::UnregisterClient),
+            38 => Some(RequestCode::GetConsumerListByGroup),
+            103 => Some(RequestCode::RegisterBroker),
+            104 => Some(RequestCode::UnregisterBroker),
             105 => Some(RequestCode::GetTopicRouteInfo),
             _ => None,
         }
     }
 }
 
-/// Java: org.apache.rocketmq.remoting.protocol.ResponseCode（节选核心码）
+/// Java: org.apache.rocketmq.remoting.protocol.ResponseCode（节选核心码，
+/// 数值已对齐 4.9.2 原文逐一核实）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResponseCode {
     Success = 0,
     SystemError = 1,
     SystemBusy = 2,
-    MessageIllegal = 12,
-    NoMessage = 19,
-    TopicNotExist = 17,
-    SubscriptionNotExist = 20,
     FlushDiskTimeout = 10,
     SlaveNotAvailable = 11,
+    MessageIllegal = 13,
+    TopicNotExist = 17,
+    SubscriptionNotExist = 20,
+    NoMessage = 208,
 }
 
 // ---------------------------------------------------------------------------
@@ -196,11 +202,16 @@ mod tests {
 
     #[test]
     fn request_codes_match_java_values() {
-        // 与 org.apache.rocketmq.remoting.protocol.RequestCode 的数值一致
+        // 与 org.apache.rocketmq.remoting.protocol.RequestCode 4.9.2 数值逐一核对
         assert_eq!(RequestCode::SendMessage as i32, 10);
         assert_eq!(RequestCode::PullMessage as i32, 11);
-        assert_eq!(RequestCode::HeartBeat as i32, 26);
+        assert_eq!(RequestCode::HeartBeat as i32, 34, "Java 原文 HEART_BEAT=34（旧值 26 是偏差）");
+        assert_eq!(RequestCode::RegisterBroker as i32, 103);
+        assert_eq!(RequestCode::UnregisterBroker as i32, 104);
+        assert_eq!(RequestCode::GetTopicRouteInfo as i32, 105);
         assert_eq!(ResponseCode::Success as i32, 0);
         assert_eq!(ResponseCode::TopicNotExist as i32, 17);
+        assert_eq!(ResponseCode::NoMessage as i32, 208, "Java 原文 NO_MESSAGE=208（旧值 19 是偏差）");
+        assert_eq!(ResponseCode::MessageIllegal as i32, 13, "Java 原文 MESSAGE_ILLEGAL=13（旧值 12 是偏差）");
     }
 }
