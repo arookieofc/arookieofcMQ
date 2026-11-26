@@ -270,6 +270,39 @@ fn main() {
         u32::from_be_bytes(raw[4..8].try_into().unwrap())
     );
 
+    // ---- 延迟消息演示（Java: setDelayTimeLevel → SCHEDULE topic → 到期还原）----
+    println!("\n=== 延迟消息：DELAY=1 发送后进 SCHEDULE topic ===");
+    let mut delay_req = RemotingCommand::create_request(RequestCode::SendMessage);
+    delay_req.set_ext_field("topic", "TopicTest");
+    delay_req.set_ext_field("queueId", "1");
+    delay_req.set_ext_field("producerGroup", "PID_DEMO");
+    delay_req.set_ext_field("properties", "DELAY\u{0001}1\u{0002}");
+    delay_req.body = Some(b"delayed-hello".to_vec());
+    let delay_resp = client.invoke_sync(delay_req).expect("延迟消息发送失败");
+    assert_eq!(delay_resp.code, ResponseCode::Success as i32);
+    println!("📨 延迟消息 SUCCESS（CommitLog 已改写进 SCHEDULE_TOPIC_XXXX/queueId=0）");
+
+    // 原 topic queueId=1 拉不到（消息在 SCHEDULE topic 里）
+    let mut pull_real = RemotingCommand::create_request(RequestCode::PullMessage);
+    pull_real.set_ext_field("topic", "TopicTest");
+    pull_real.set_ext_field("queueId", "1");
+    pull_real.set_ext_field("queueOffset", "0");
+    let real_resp = client.invoke_sync(pull_real).expect("拉取失败");
+    assert_eq!(real_resp.code, ResponseCode::NoMessage as i32);
+    println!("🚫 原 topic TopicTest/queueId=1 → NO_NEW_MSG（消息暂存 SCHEDULE）");
+
+    // SCHEDULE topic queueId=0（delayLevel2QueueId(1)）能拉到
+    let mut pull_sched = RemotingCommand::create_request(RequestCode::PullMessage);
+    pull_sched.set_ext_field("topic", "SCHEDULE_TOPIC_XXXX");
+    pull_sched.set_ext_field("queueId", "0");
+    pull_sched.set_ext_field("queueOffset", "0");
+    let sched_resp = client.invoke_sync(pull_sched).expect("拉取失败");
+    assert_eq!(sched_resp.code, ResponseCode::Success as i32);
+    println!(
+        "⏳ SCHEDULE_TOPIC_XXXX/queueId=0 → SUCCESS msgCount={}（到期后 ScheduleMessageService 还原投递）",
+        sched_resp.get_ext_field("msgCount").unwrap_or(""),
+    );
+
     // ---- 清理（Java: shutdown 钩子; 服务器线程因 accept 循环不返回, 进程直接退出）----
     let _ = std::fs::remove_dir_all(store_dir);
     println!("\n✨ 三角色全链路演示完成（client → namesrv 路由 → broker → 协议帧 → processor → store → 拉回）");
