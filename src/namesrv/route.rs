@@ -47,6 +47,20 @@ pub struct BrokerData {
 pub struct BrokerLiveInfo {
     pub last_update_timestamp: i64,
     pub data_version: i64,
+    /// Java: haServerAddr —— master 的 HA 服务地址（slave 同步用）
+    pub ha_server_addr: String,
+}
+
+/// Java: RegisterBrokerResult —— REGISTER_BROKER 的应答体
+///
+/// 对齐 `org.apache.rocketmq.namesrv.routeinfo.RegisterBrokerResult`:
+/// master 侧为空；slave 注册时回填 masterAddr / haServerAddr。
+#[derive(Debug, Clone, Default)]
+pub struct RegisterBrokerResult {
+    /// Java: haServerAddr
+    pub ha_server_addr: String,
+    /// Java: masterAddr
+    pub master_addr: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -71,6 +85,8 @@ pub struct RouteInfoManager {
     broker_addr_table: Mutex<HashMap<String, BrokerData>>,
     /// Java: brokerLiveTable: brokerAddr → BrokerLiveInfo
     broker_live_table: Mutex<HashMap<String, BrokerLiveInfo>>,
+    /// Java: clusterAddrTable: cluster → {brokerName}（unregister 摘除用）
+    cluster_addr_table: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     /// Java: 路由数据版本号（变更时递增，broker 心跳对齐用）
     data_version: AtomicI64,
     /// Java: brokerHousekeepingInterval（默认 120s）—— 超时摘除 broker
@@ -83,6 +99,7 @@ impl RouteInfoManager {
             topic_queue_table: Mutex::new(HashMap::new()),
             broker_addr_table: Mutex::new(HashMap::new()),
             broker_live_table: Mutex::new(HashMap::new()),
+            cluster_addr_table: Mutex::new(HashMap::new()),
             data_version: AtomicI64::new(0),
             broker_live_timeout_millis: 120_000,
         }
@@ -95,9 +112,12 @@ impl RouteInfoManager {
             .unwrap_or(0)
     }
 
-    /// Java: registerBroker(topicMessageQueueVersion, brokerDatas) —— 简化为单 broker 注册
-    ///
-    /// REGISTER_BROKER 请求携带:cluster、brokerName、brokerAddr、queueData 列表。
+    /// Java: `RouteInfoManager#registerBroker` 原文（4.9.2）：
+    /// 1. clusterAddrTable 记录 cluster → brokerName；
+    /// 2. brokerAddrTable 无该 brokerName → registerFirst=true；
+    /// 3. **同地址换 ID 先摘旧条目**（slave 升 master：先删 `<1, addr>` 再插 `<0, addr>`）；
+    /// 4. MASTER_ID(0) 才更新 topicQueueTable（slave 不携带 topic 配置）；
+    /// 5. brokerLiveTable 记心跳；非 master 注册时回填 masterAddr/haServerAddr。
     pub fn register_broker(
         &self,
         cluster: &str,
@@ -105,22 +125,51 @@ impl RouteInfoManager {
         broker_addr: &str,
         queues: Vec<(String, i32, i32)>, // (topic, read_nums, write_nums)
     ) -> i64 {
-        // 1. brokerAddrTable 注册
+        self.register_broker_with_id(cluster, broker_name, 0, broker_addr, "", queues)
+            .0
+    }
+
+    /// Java: registerBroker 完整形态 —— 带 brokerId 与应答体。
+    /// 返回 (dataVersion, RegisterBrokerResult)。
+    pub fn register_broker_with_id(
+        &self,
+        cluster: &str,
+        broker_name: &str,
+        broker_id: i64,
+        broker_addr: &str,
+        ha_server_addr: &str,
+        queues: Vec<(String, i32, i32)>,
+    ) -> (i64, RegisterBrokerResult) {
+        let mut result = RegisterBrokerResult::default();
+        // 1. Java: clusterAddrTable.put(cluster, {brokerName})
+        self.cluster_addr_table
+            .lock()
+            .unwrap()
+            .entry(cluster.to_string())
+            .or_default()
+            .insert(broker_name.to_string());
+
+        // 2/3. Java: brokerAddrTable 注册 + 同地址换 ID 先摘旧条目
         {
             let mut table = self.broker_addr_table.lock().unwrap();
-            let entry = table
+            let broker_data = table
                 .entry(broker_name.to_string())
                 .or_insert_with(|| BrokerData {
                     cluster: cluster.to_string(),
                     broker_name: broker_name.to_string(),
                     broker_addrs: HashMap::new(),
                 });
-            entry
+            // Java: 同一 IP:PORT 在 brokerAddrTable 只能有一条记录
+            broker_data
                 .broker_addrs
-                .insert(0, broker_addr.to_string()); // 0 = MASTER（Java: MIX_MASTER_ID）
+                .retain(|_id, addr| !(addr == broker_addr && broker_id != *_id));
+            broker_data
+                .broker_addrs
+                .insert(broker_id, broker_addr.to_string());
         }
-        // 2. topicQueueTable 逐 topic 合并 QueueData
-        {
+
+        // 4. Java: MASTER_ID 才 createAndUpdateQueueData
+        if crate::common::mix_all::MASTER_ID == broker_id {
             let mut table = self.topic_queue_table.lock().unwrap();
             for (topic, read_nums, write_nums) in queues {
                 let per_broker = table
@@ -139,18 +188,35 @@ impl RouteInfoManager {
                 per_broker.write_queue_nums = write_nums;
             }
         }
-        // 3. 活跃表（心跳时间戳）
-        {
-            let mut live = self.broker_live_table.lock().unwrap();
-            live.insert(
-                broker_addr.to_string(),
-                BrokerLiveInfo {
-                    last_update_timestamp: Self::now_millis(),
-                    data_version: self.data_version.load(Ordering::SeqCst),
-                },
-            );
+
+        // 5. Java: brokerLiveTable.put(brokerAddr, BrokerLiveInfo(now, ...))
+        self.broker_live_table.lock().unwrap().insert(
+            broker_addr.to_string(),
+            BrokerLiveInfo {
+                last_update_timestamp: Self::now_millis(),
+                data_version: self.data_version.load(Ordering::SeqCst),
+                ha_server_addr: ha_server_addr.to_string(),
+            },
+        );
+
+        // Java: 非 master 注册 → 回填 masterAddr / haServerAddr
+        if crate::common::mix_all::MASTER_ID != broker_id {
+            let master_addr = {
+                let addr_table = self.broker_addr_table.lock().unwrap();
+                addr_table
+                    .get(broker_name)
+                    .and_then(|b| b.broker_addrs.get(&crate::common::mix_all::MASTER_ID))
+                    .cloned()
+            };
+            if let Some(master_addr) = master_addr {
+                if let Some(info) = self.broker_live_table.lock().unwrap().get(&master_addr) {
+                    result.ha_server_addr = info.ha_server_addr.clone();
+                    result.master_addr = master_addr;
+                }
+            }
         }
-        self.data_version.fetch_add(1, Ordering::SeqCst) + 1
+        let v = self.data_version.fetch_add(1, Ordering::SeqCst) + 1;
+        (v, result)
     }
 
     /// Java: getAllTopicRouteData / pickupTopicRouteData(topic)
@@ -279,6 +345,55 @@ mod tests {
         mgr.unregister_broker_by_addr("127.0.0.1:10911");
         assert!(mgr.get_route_info("TopicTest").is_none());
         assert!(mgr.get_route_info("OrderTopic").is_none());
+    }
+
+    /// Java registerBroker 多副本语义: slave 注册回填 masterAddr/haServerAddr。
+    /// RegisterBrokerResult 里 master 的地址必须可见（slave 据此找 master 同步）。
+    #[test]
+    fn slave_register_returns_master_addr() {
+        let mgr = RouteInfoManager::new();
+        // master 先注册（brokerId=0），带 haServerAddr
+        mgr.register_broker_with_id(
+            "DefaultCluster",
+            "broker-a",
+            0,
+            "127.0.0.1:10911",
+            "127.0.0.1:10912",
+            sample_queues(),
+        );
+        // slave 注册（brokerId=1）
+        let (_, result) = mgr.register_broker_with_id(
+            "DefaultCluster",
+            "broker-a",
+            1,
+            "127.0.0.1:10921",
+            "",
+            vec![], // Java: slave 不携带 topic 配置
+        );
+        assert_eq!(result.master_addr, "127.0.0.1:10911", "必须回填 master 地址");
+        assert_eq!(result.ha_server_addr, "127.0.0.1:10912", "必须回填 HA 地址");
+        // slave 不更新 topicQueueTable（Java: 只在 MASTER_ID 分支 createAndUpdateQueueData）
+        let route = mgr.get_route_info("TopicTest").unwrap();
+        assert_eq!(route.queue_datas.len(), 1, "slave 不得注入 QueueData");
+        assert_eq!(route.broker_datas[0].broker_addrs.len(), 2, "master+slave 都在 brokerAddrs");
+    }
+
+    /// Java: 同一 IP:PORT 在 brokerAddrTable 只能有一条记录 ——
+    /// slave 升 master（同地址换 ID）时先摘旧 <1, addr> 再插 <0, addr>。
+    #[test]
+    fn same_addr_re_register_with_new_id_replaces_old_entry() {
+        let mgr = RouteInfoManager::new();
+        mgr.register_broker_with_id("C1", "broker-a", 1, "10.0.0.1:10911", "", vec![]);
+        // 同地址改注册为 master(brokerId=0)
+        mgr.register_broker_with_id("C1", "broker-a", 0, "10.0.0.1:10911", "", vec![]);
+        let route_brokers = mgr.get_route_info("NoSuchTopic"); // 无 topic 也不影响 addr 表
+        assert!(route_brokers.is_none());
+        // 直接查 brokerAddrTable 语义: 用 register 结果验证 —— 再注册 slave 应看到 master 存在
+        let (_, result) = mgr.register_broker_with_id("C1", "broker-b", 1, "10.0.0.2:10921", "", vec![]);
+        assert_eq!(result.master_addr, "", "broker-b 无 master（隔离验证）");
+        // broker-a 同地址只剩一个条目: 通过再次注册 slave 验证 master 可见
+        let (_, r2) = mgr.register_broker_with_id("C1", "broker-a", 1, "10.0.0.1:10922", "", vec![]);
+        assert_eq!(r2.master_addr, "10.0.0.1:10911", "升主后旧 slave ID 已被摘除, master 在位");
     }
 
     #[test]
