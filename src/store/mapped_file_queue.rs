@@ -41,48 +41,46 @@ impl MappedFileQueue {
         files.last().cloned()
     }
 
-    /// Java: getLastMappedFile(startOffset, needCreate)
-    ///
-    /// 按全局偏移定位（必要时创建）应写入的文件。
+    /// Java: `getLastMappedFile(startOffset, needCreate)` 原文语义：
+    /// - 队列为空 → createOffset = startOffset 对齐到文件边界；
+    /// - 末文件 isFull() → createOffset = 末文件起始 + mappedFileSize；
+    /// - 其余情况 → **永远返回末文件**（不按 startOffset 定位任意文件）。
+    /// needCreate=true 时在 createOffset 处建新文件（只建一个，不补空洞）。
     pub fn get_last_mapped_file_by_offset(
         &self,
         start_offset: i64,
         need_create: bool,
     ) -> Option<std::sync::Arc<MappedFile>> {
-        // 计算该偏移所属文件的起始偏移（文件按 mapped_file_size 对齐）
-        let file_start = if self.mapped_file_size == 0 {
-            0
-        } else {
-            (start_offset / self.mapped_file_size as i64) * self.mapped_file_size as i64
-        };
-        let index = if self.mapped_file_size == 0 {
-            0
-        } else {
-            (file_start / self.mapped_file_size as i64) as usize
-        };
+        let mut create_offset: i64 = -1;
+        let last = self.get_last_mapped_file();
 
-        {
-            let files = self.files.read().unwrap();
-            if index < files.len() {
-                return Some(files[index].clone());
+        if last.is_none() {
+            // Java: createOffset = startOffset - (startOffset % mappedFileSize)
+            create_offset = if self.mapped_file_size == 0 {
+                0
+            } else {
+                start_offset - (start_offset % self.mapped_file_size as i64)
+            };
+        }
+        if let Some(f) = &last {
+            if f.is_full() {
+                create_offset = f.file_from_offset + self.mapped_file_size as i64;
             }
         }
 
-        if !need_create {
-            return None;
+        if create_offset != -1 && need_create {
+            // Java: tryCreateMappedFile(createOffset) —— 文件名 = 20 位偏移
+            let name = self.store_path.join(format!("{:020}", create_offset));
+            let mf = std::sync::Arc::new(MappedFile::create(&name, self.mapped_file_size).ok()?);
+            self.files.write().unwrap().push(mf.clone());
+            self.next_begin_offset.store(
+                create_offset + self.mapped_file_size as i64,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            return Some(mf);
         }
 
-        // 创建缺失的文件（Java 版会补齐空洞：从 files.len() 到 index 全建）
-        let mut files = self.files.write().unwrap();
-        while files.len() <= index {
-            let begin = files.len() as i64 * self.mapped_file_size as i64;
-            let name = self.store_path.join(format!("{:020}", begin));
-            let mf = std::sync::Arc::new(MappedFile::create(&name, self.mapped_file_size).ok()?);
-            files.push(mf.clone());
-            self.next_begin_offset
-                .store(begin + self.mapped_file_size as i64, std::sync::atomic::Ordering::SeqCst);
-        }
-        Some(files[index].clone())
+        last
     }
 
     /// 当前写入游标（全局偏移）—— Java: getMaxOffset()
@@ -101,17 +99,32 @@ impl MappedFileQueue {
         }
     }
 
-    /// Java: truncateDirtyFiles(long offset) —— 回滚到指定全局偏移
-    ///
-    /// 例如 Broker 启动时校验末文件 magic code 发现非正常消息则截断。
+    /// Java: `truncateDirtyFiles(long offset)` 原文：
+    /// - 文件尾 `fileFromOffset + mappedFileSize > offset` 且
+    ///   `offset >= fileFromOffset`（offset 落在该文件内）→ 只回退游标
+    ///   `setWrotePosition(offset % mappedFileSize)`（**不物理截短文件**）；
+    /// - 整个文件在 offset 之后 → `file.destroy()` 删盘 + 从列表移除。
     pub fn truncate_dirty_files(&self, offset: i64) {
         let mut files = self.files.write().unwrap();
-        // 丢弃完全在 offset 之后的文件
-        files.retain(|f| f.file_from_offset < offset);
+        // Java: willRemoveFiles + deleteExpiredFile —— 超出 offset 的文件删盘
+        let mut keep: Vec<std::sync::Arc<MappedFile>> = Vec::with_capacity(files.len());
+        for f in files.iter() {
+            let file_tail = f.file_from_offset + self.mapped_file_size as i64;
+            if file_tail > offset {
+                if offset >= f.file_from_offset {
+                    keep.push(f.clone()); // offset 在文件内 → 保留，仅回退游标
+                } else {
+                    f.destroy(); // Java: file.destroy(1000) —— 整文件作废删盘
+                }
+            } else {
+                keep.push(f.clone()); // 文件整体在 offset 前 → 完整有效
+            }
+        }
+        *files = keep;
         if let Some(last) = files.last() {
             let in_file = (offset - last.file_from_offset) as usize;
             if in_file < last.wrote_position() {
-                // 截断末文件：重置写入位置（简化版，不缩小物理文件）
+                // Java: setWrotePosition(offset % mappedFileSize)
                 last.truncate_to(in_file.min(last.file_size()));
             }
         }
@@ -181,9 +194,16 @@ mod tests {
         let queue = MappedFileQueue::new(&dir, 100);
         let f0 = queue.get_last_mapped_file_by_offset(0, true).unwrap();
         assert_eq!(f0.file_from_offset, 0);
-        // 偏移 150 → 第二个文件（起始 100）
+        // Java 语义: 队列非空且末文件未满时, 无论 startOffset 是多少
+        // 都返回末文件 (getLastMappedFile 只在 isFull 时才滚动)
         let f1 = queue.get_last_mapped_file_by_offset(150, true).unwrap();
-        assert_eq!(f1.file_from_offset, 100);
+        assert_eq!(f1.file_from_offset, 0, "未满时必须返回末文件自身");
+        assert_eq!(queue.get_files().len(), 1);
+        // 末文件写满 → 下一次调用在 fileFromOffset+size 建新文件
+        assert!(f1.append(&[0u8; 100]));
+        assert!(f1.is_full());
+        let f2 = queue.get_last_mapped_file_by_offset(150, true).unwrap();
+        assert_eq!(f2.file_from_offset, 100, "full 后滚动到下一文件");
         assert_eq!(queue.get_files().len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }

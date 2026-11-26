@@ -132,17 +132,41 @@ impl MappedFile {
     ///
     /// 与 append() 的区别：文件剩余空间不足时返回 EndOfFile 而非 bool，
     /// 并报告 wrote_offset（全局物理偏移）。
+    ///
+    /// Java `doAppend` 的 END_OF_FILE 语义（4.9.2 原文）：
+    /// - 阈值是 `msgLen + END_FILE_MIN_BLANK_LENGTH(8) > maxBlank` ——
+    ///   消息即使恰好放得下、但剩余不足 8 字节时也滚动；
+    /// - 滚动前写入 **8 字节空白记录**（TOTALSIZE=maxBlank +
+    ///   MAGICCODE=BLANK_MAGIC_CODE），recover 据此识别"文件正常写满"
+    ///   （无此标记则 Java 视为非法魔数 → 按损坏截断）；
+    /// - 声明 `wrote_bytes = maxBlank`（只写 8 字节但按 maxBlank 记账），
+    ///   wrotePosition 直接推满 → is_full() == true。
     pub fn append_message(&self, encoded: &[u8]) -> AppendMessageResult {
+        const END_FILE_MIN_BLANK_LENGTH: usize = 4 + 4; // Java: END_FILE_MIN_BLANK_LENGTH
+
         let mut pos = self.wrote_position.lock().unwrap();
-        // Java: doAppend —— 剩余空间不足一律返回 END_OF_FILE，
-        // 由上层（CommitLog）滚动新文件重试。
-        // MESSAGE_SIZE_EXCEEDED 是 CommitLog#checkMessageAndReturnSize 对比
-        // maxMessageSize 配置产生的，MappedFile 本身不判断。
-        if *pos + encoded.len() > self.file_size {
+        let max_blank = self.file_size - *pos;
+        // Java: (msgLen + END_FILE_MIN_BLANK_LENGTH) > maxBlank → END_OF_FILE
+        if encoded.len() + END_FILE_MIN_BLANK_LENGTH > max_blank {
+            let wrote_offset = self.file_from_offset + *pos as i64;
+            // Java: 写入 8 字节空白记录（TOTALSIZE=maxBlank, MAGICCODE=BLANK）
+            if max_blank >= END_FILE_MIN_BLANK_LENGTH {
+                let mut blank = Vec::with_capacity(8);
+                blank.extend_from_slice(&(max_blank as i32).to_be_bytes());
+                blank.extend_from_slice(
+                    &(crate::common::message::BLANK_MAGIC_CODE).to_be_bytes(),
+                );
+                let mut file = self.file.lock().unwrap();
+                let _ = file
+                    .seek(SeekFrom::Start(*pos as u64))
+                    .and_then(|_| file.write_all(&blank));
+            }
+            // Java: 声明 wrote maxBlank —— wrotePosition 推满，文件标记为 full
+            *pos = self.file_size;
             return AppendMessageResult {
                 status: AppendMessageStatus::EndOfFile,
-                wrote_bytes: 0,
-                wrote_offset: self.file_from_offset + *pos as i64,
+                wrote_bytes: max_blank as i32,
+                wrote_offset,
                 logics_offset: 0,
                 store_timestamp: 0,
                 left: 0,
@@ -274,6 +298,65 @@ mod tests {
         let mf = MappedFile::create(&path, 10).unwrap();
         let result = mf.append_message(&[0u8; 20]);
         assert_eq!(result.status, AppendMessageStatus::EndOfFile);
+        mf.destroy();
+    }
+
+    /// Java doAppend END_OF_FILE: 写 8 字节空白记录(TOTALSIZE=maxBlank +
+    /// BLANK_MAGIC_CODE), wrote_bytes=maxBlank, wrotePosition 推满。
+    /// Java recover 靠该魔数识别"文件正常写满"; 缺失则按损坏截断。
+    #[test]
+    fn end_of_file_writes_blank_magic_record() {
+        let path = tmp_file("mf_blank.log");
+        let file_size = 64usize;
+        let mf = MappedFile::create(&path, file_size).unwrap();
+        assert!(mf.append(&[0u8; 50])); // 剩 14 字节 < msgLen(20)+8
+        let result = mf.append_message(&[0u8; 20]);
+        assert_eq!(result.status, AppendMessageStatus::EndOfFile);
+        // Java: 只写 8 字节, 但声明 wrote_bytes = maxBlank = 14
+        assert_eq!(result.wrote_bytes, 14);
+        assert!(mf.is_full(), "wrotePosition 必须推满");
+        // 磁盘上的空白记录: [0..4]=maxBlank(14), [4..8]=BLANK_MAGIC_CODE
+        let blank = mf.read_bytes(50, 8).unwrap();
+        assert_eq!(i32::from_be_bytes(blank[0..4].try_into().unwrap()), 14);
+        assert_eq!(
+            i32::from_be_bytes(blank[4..8].try_into().unwrap()),
+            crate::common::message::BLANK_MAGIC_CODE
+        );
+        mf.destroy();
+    }
+
+    /// Java 阈值: msgLen + END_FILE_MIN_BLANK_LENGTH(8) > maxBlank 才滚动。
+    /// 剩余恰好 28 = msgLen(20)+8 → 不滚动, 正常写入。
+    #[test]
+    fn message_fitting_with_8_byte_margin_appends_ok() {
+        let path = tmp_file("mf_margin.log");
+        let mf = MappedFile::create(&path, 78).unwrap();
+        assert!(mf.append(&[0u8; 50])); // 剩 28 字节
+        let result = mf.append_message(&[0u8; 20]); // 20 + 8 == 28 → 不滚动
+        assert_eq!(result.status, AppendMessageStatus::Ok);
+        assert_eq!(mf.wrote_position(), 70);
+        mf.destroy();
+    }
+
+    /// Java 阈值下界: 剩 27 字节 < msgLen(20)+8 → 滚动 + 空白记录
+    #[test]
+    fn message_leaving_less_than_8_byte_tail_rolls_over() {
+        let path = tmp_file("mf_margin2.log");
+        let mf = MappedFile::create(&path, 77).unwrap();
+        assert!(mf.append(&[0u8; 50])); // 剩 27 字节
+        let result = mf.append_message(&[0u8; 20]);
+        assert_eq!(
+            result.status,
+            AppendMessageStatus::EndOfFile,
+            "剩余 < msgLen+8 必须 END_OF_FILE(Java 同款阈值)"
+        );
+        let blank = mf.read_bytes(50, 8).unwrap();
+        assert_eq!(
+            i32::from_be_bytes(blank[0..4].try_into().unwrap()),
+            27,
+            "TOTALSIZE 字段 = maxBlank"
+        );
+        assert!(mf.is_full());
         mf.destroy();
     }
 }
