@@ -172,19 +172,6 @@ impl CommitLog {
         let topic = inner.message_ext.message.topic.clone();
         let queue_id = inner.message_ext.queue_id;
 
-        // Java: topicQueueTable 取下一个逻辑偏移，写入消息头 QUEUEOFFSET
-        let queue_offset = {
-            let mut table = self.topic_queue_table.lock().unwrap();
-            let offsets = table.entry(topic.clone()).or_default();
-            while offsets.len() <= queue_id as usize {
-                offsets.push(0);
-            }
-            let q = offsets[queue_id as usize];
-            offsets[queue_id as usize] += 1;
-            q
-        };
-        inner.message_ext.queue_offset = queue_offset;
-
         // Java: checkMessageAndReturnSize —— 消息超过单文件上限直接拒绝。
         // （Java 版对比 maxMessageSize 配置；此处用单文件大小作等价上限）
         let encoded_probe = MessageDecoder::encode(inner);
@@ -194,6 +181,21 @@ impl CommitLog {
                 wrote_offset: -1,
             };
         }
+
+        // Java: topicQueueTable 取下一个逻辑偏移，写入消息头 QUEUEOFFSET。
+        // 注意自增时机：Java 的 doAppend 只在**字节成功落盘后**才
+        // `topicQueueTable.put(key, ++queueOffset)`；失败路径（尺寸超限、
+        // 写入异常）不消耗编号 → ConsumeQueue 的 queueOffset 不会出现空洞。
+        // 此处对齐：尺寸检查先行，自增挪到 Ok 分支。
+        let queue_offset = {
+            let mut table = self.topic_queue_table.lock().unwrap();
+            let offsets = table.entry(topic.clone()).or_default();
+            while offsets.len() <= queue_id as usize {
+                offsets.push(0);
+            }
+            offsets[queue_id as usize]
+        };
+        inner.message_ext.queue_offset = queue_offset;
 
         // 定位写入文件（Java: checkMessageAndReturnSize + getLastMappedFile）。
         // EndOfFile 时 Java 版回到 doAppend 外层循环 → 创建新文件重试一次。
@@ -223,6 +225,15 @@ impl CommitLog {
             let result = mf.append_message(&encoded);
             match result.status {
                 AppendMessageStatus::Ok => {
+                    // Java: 字节落盘成功后才自增 topicQueueTable（doAppend 的
+                    // `topicQueueTable.put(key, ++queueOffset)` 位于成功路径）
+                    {
+                        let mut table = self.topic_queue_table.lock().unwrap();
+                        table
+                            .get_mut(&topic)
+                            .and_then(|offsets| offsets.get_mut(queue_id as usize))
+                            .map(|v| *v += 1);
+                    }
                     // 简化版同步 flush（Java 版由 FlushCommitLogService 异步刷盘）
                     mf.flush(0);
                     return PutMessageResult {
@@ -387,6 +398,23 @@ mod tests {
         // 第二个文件中的消息必须可整条读回
         let second = cl.get_message(offsets[6]).expect("跨文件消息丢失");
         assert_eq!(second.message.body.len(), 64);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java: 失败路径不消耗 topicQueueTable 编号 → queueOffset 无空洞。
+    /// 旧版在尺寸检查前自增，被拒消息会留下编号空洞 → ConsumeQueue 索引错位。
+    #[test]
+    fn rejected_message_does_not_consume_queue_offset() {
+        let (cl, dir) = commit_log("no_consume");
+        // (a) 一条超限消息被拒
+        let mut too_big = inner_msg("T", 0, &[0u8; 2048]); // 2KB > 1KB 单文件
+        let r = cl.put_message(&mut too_big);
+        assert_eq!(r.status, PutMessageStatus::MessageSizeExceeded);
+        // (b) 后续正常消息必须拿到 queueOffset=0，而不是 1
+        let mut m = inner_msg("T", 0, b"ok");
+        let r2 = cl.put_message(&mut m);
+        assert_eq!(r2.status, PutMessageStatus::Ok);
+        assert_eq!(m.message_ext.queue_offset, 0, "被拒消息不得消耗编号");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
