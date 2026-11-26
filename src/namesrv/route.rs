@@ -260,8 +260,9 @@ impl RouteInfoManager {
         }
     }
 
-    /// Java: unregisterBroker(brokerName)
-    fn unregister_broker_by_addr(&self, broker_addr: &str) {
+    /// Java: unregisterBroker —— 按 brokerAddr 摘除（scanNotActiveBroker 与
+    /// UNREGISTER_BROKER 请求共用；Java 按精确 brokerId，此处以地址为键）
+    pub fn unregister_broker_by_addr(&self, broker_addr: &str) {
         // 1. 摘除 live 表
         self.broker_live_table
             .lock()
