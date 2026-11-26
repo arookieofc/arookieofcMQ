@@ -5,30 +5,54 @@
 //! BrokerStartup → BrokerController(config) → initialize():
 //!   RemotingServer(bind 10911) + 注册 Processor(SEND_MESSAGE→SendMessageProcessor,
 //!   PULL_MESSAGE→PullMessageProcessor) + DefaultMessageStore(load/recover)
-//! → start(): netty eventLoop 起线程
+//! → start(): netty eventLoop 起线程 → BrokerOuterAPI.registerBrokerAll(namesrv)
 //! ```
 //!
-//! 本演示同构：
-//! 1. 起 TCP RemotingServer(:10911),注册 SEND_MESSAGE / PULL_MESSAGE 处理器;
-//! 2. 内嵌"生产者"客户端 invokeSync 发 2 条消息;
-//! 3. 内嵌"消费者"客户端拉回并解码;
+//! 本演示同构（单进程三角色，对齐 Java 的 namesrv/broker/client 三进程拓扑）：
+//! 1. NameServer: RemotingServer(:9876) + DefaultRequestProcessor；
+//! 2. Broker: RemotingServer(:10911) + SEND/PULL processor + MessageStore，
+//!    启动后经 BrokerOuterAPI 向 NameServer 注册路由；
+//! 3. Client: MQClientAPIImpl 先 GET_ROUTEINFO_BY_TOPIC 从 NameServer 拿到
+//!    broker 地址，再经 TCP SEND_MESSAGE / PULL_MESSAGE 收发消息；
 //! 4. 打印 CommitLog 落盘字节验证存储真实发生。
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use arookieofcMQ::broker::outer_api::BrokerOuterAPI;
 use arookieofcMQ::broker::processor::{
     pull_message_processor, send_message_processor, BrokerRequestContext,
 };
+use arookieofcMQ::client::mq_client_api::MQClientAPIImpl;
+use arookieofcMQ::namesrv::processor::{
+    namesrv_request_processor, NamesrvRequestContext,
+};
+use arookieofcMQ::namesrv::route::RouteInfoManager;
 use arookieofcMQ::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 use arookieofcMQ::remoting::net::{RemotingClient, RemotingServer};
 use arookieofcMQ::store::commit_log::MessageStoreConfig;
 use arookieofcMQ::store::default_message_store::DefaultMessageStore;
 
 fn main() {
-    println!("🚀 arookieofcMQ —— TCP 版消息队列演示（对齐 RocketMQ BrokerStartup）\n");
+    println!("🚀 arookieofcMQ —— 三角色全链路演示（namesrv + broker + client）\n");
 
-    // ---- BrokerController#initialize: 初始化 MessageStore ----
+    // ========== 1. NameServer（Java: NamesrvStartup → NamesrvController）==========
+    let namesrv = RemotingServer::bind("127.0.0.1:9876").expect("端口 9876 绑定失败");
+    let namesrv = Arc::new(namesrv);
+    {
+        let ctx = Arc::new(NamesrvRequestContext {
+            route_info_manager: Arc::new(RouteInfoManager::new()),
+        });
+        // Java: namesrvController.getRemotingServer().registerProcessor(
+        //       RequestCode.REGISTER_BROKER / GET_ROUTEINFO_BY_TOPIC, processor)
+        namesrv.register_default_processor(Arc::new(move |req| {
+            namesrv_request_processor(&ctx, req)
+        }));
+    }
+    let ns = namesrv.clone();
+    std::thread::spawn(move || ns.run());
+
+    // ========== 2. Broker（Java: BrokerStartup → BrokerController）==========
     let store_dir = "broker-store";
     let _ = std::fs::remove_dir_all(store_dir);
     let config = MessageStoreConfig {
@@ -43,27 +67,56 @@ fn main() {
         message_store: Arc::new(store),
     });
 
-    // ---- 注册 Processor 并启动 RemotingServer（Java: brokerController.start()）----
-    let server = RemotingServer::bind("127.0.0.1:10911").expect("端口 10911 绑定失败");
-    let server = Arc::new(server);
+    let broker = RemotingServer::bind("127.0.0.1:10911").expect("端口 10911 绑定失败");
+    let broker = Arc::new(broker);
     {
         let send_ctx = ctx.clone();
-        server.register_processor(RequestCode::SendMessage, Arc::new(move |req| {
+        broker.register_processor(RequestCode::SendMessage, Arc::new(move |req| {
             send_message_processor(&send_ctx, req)
         }));
         let pull_ctx = ctx.clone();
-        server.register_processor(RequestCode::PullMessage, Arc::new(move |req| {
+        broker.register_processor(RequestCode::PullMessage, Arc::new(move |req| {
             pull_message_processor(&pull_ctx, req)
         }));
     }
-    let srv = server.clone();
-    let server_thread = std::thread::spawn(move || srv.run());
+    let br = broker.clone();
+    std::thread::spawn(move || br.run());
 
-    // 等监听就绪（Java: netty channelActive）
-    std::thread::sleep(Duration::from_millis(50));
+    std::thread::sleep(Duration::from_millis(50)); // 等监听就绪
+
+    // ---- BrokerOuterAPI.registerBrokerAll（Java: brokerController.start() 内
+    //      向全部 namesrv 注册 topic 配置）----
+    let outer_api = BrokerOuterAPI::new(vec!["127.0.0.1:9876".to_string()]);
+    let results = outer_api.register_broker_all(
+        "DefaultCluster",
+        "127.0.0.1:10911",
+        "broker-a",
+        0, // Java: MixAll.MASTER_ID
+        "",
+        &[("TopicTest".to_string(), 4, 4)],
+    );
+    assert_eq!(results.len(), 1, "注册必须成功");
+    println!("📡 Broker → NameServer 注册成功（REGISTER_BROKER → SUCCESS）");
+
+    // ========== 3. Client: 先查路由（Java: MQClientInstance.updateTopicRouteInfoFromNameServer）==========
+    let api = MQClientAPIImpl::new("127.0.0.1:9876").expect("连接 namesrv 失败");
+    let route = api
+        .get_topic_route_info_from_name_server("TopicTest", false)
+        .expect("拉取路由失败")
+        .expect("TopicTest 路由必须存在");
+    println!(
+        "🗺️ 路由: queueDatas={}, brokerDatas={}, master={}",
+        route.queue_datas.len(),
+        route.broker_datas.len(),
+        route.broker_datas[0]
+            .broker_addrs
+            .get(&0)
+            .map(|s| s.as_str())
+            .unwrap_or("")
+    );
 
     // ---- Producer: 网络发送 2 条消息（Java: DefaultMQProducer.send → invokeSync）----
-    println!("=== 生产者：经 TCP SEND_MESSAGE 发送 ===");
+    println!("\n=== 生产者：经 TCP SEND_MESSAGE 发送 ===");
     let client = RemotingClient::connect("127.0.0.1:10911").expect("连接 broker 失败");
     for i in 0..2 {
         let mut req = RemotingCommand::create_request(RequestCode::SendMessage);
@@ -132,6 +185,5 @@ fn main() {
 
     // ---- 清理（Java: shutdown 钩子; 服务器线程因 accept 循环不返回, 进程直接退出）----
     let _ = std::fs::remove_dir_all(store_dir);
-    println!("\n✨ TCP 消息全链路演示完成（client → 协议帧 → processor → store → 索引 → 拉回）");
-    drop(server_thread); // 进程退出, 后台线程随之结束
+    println!("\n✨ 三角色全链路演示完成（client → namesrv 路由 → broker → 协议帧 → processor → store → 拉回）");
 }
