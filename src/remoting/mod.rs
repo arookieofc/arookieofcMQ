@@ -3,7 +3,8 @@
 //! | Rust 模块      | Java 类                              |
 //! |---------------|--------------------------------------|
 //! | `command`     | `RemotingCommand` / `CommandCode` / `RemotingCommandType` / `ResponseCode` / `LanguageCode` |
-//! | `protocol`    | `RocketMQSerializable`（自定义二进制协议编解码） |
+//! | `protocol`    | `RocketMQSerializable`（自定义二进制协议编解码）+ `RemotingSerializable#decode`（JSON 头解码） |
+//! | `net`         | `NettyRemotingServer` / `NettyRemotingClient`（processRequestCommand 等） |
 //!
 //! RocketMQ 私有协议帧布局（Java `RemotingCommand#encode` 组帧 +
 //! `RocketMQSerializable#rocketMQProtocolEncode` 编 header，serializeType=ROCKETMQ）：

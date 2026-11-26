@@ -50,9 +50,8 @@ const FRAME_MAX_LENGTH: usize = 16777216;
 ///
 /// Java 服务端默认 serializeTypeConfigInThisServer=JSON（可用系统属性
 /// `rocketmq.serialize.type` / 环境变量 `ROCKETMQ_SERIALIZE_TYPE` 覆盖为
-/// ROCKETMQ）。本 std-only 版固定走 ROCKETMQ 自定义二进制分支：JSON 分支
-/// 依赖 `RemotingSerializable#decode`（fastjson 反序列化），不在此实现 ——
-/// decode 侧读到 serializeType=0 的帧返回 InvalidData。
+/// ROCKETMQ）。两个分支此处都支持：JSON 头走 `json_header_decode`
+/// （std-only 手写极简 fastjson 解析），ROCKETMQ 头走 `decode`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SerializeType {
     /// Java: JSON((byte) 0)
@@ -101,9 +100,11 @@ fn put_byte(buf: &mut Vec<u8>, v: u8) {
 /// 总长由外层 int32 extLen 界定）
 /// ```
 ///
-/// Java 按 HashMap 迭代序写出（由 hash 分布决定，跨运行不确定）；
-/// 序列化前按 key 排序 —— Rust 侧唯一可复现的选择。Java 解码端
-/// （mapDeserialize）按长度前缀逐条读取，对条目顺序不敏感。
+/// Java 按 `map.entrySet()` 的 HashMap 迭代序写出 —— 由 hash 分布决定，
+/// 跨 JVM/插入序不确定，Java 自身即不存在"对齐基准"。序列化前按 key
+/// 排序是 Rust 侧唯一可复现的选择（黄金字节测试的前提）。两侧解码端
+/// （`mapDeserialize` / `map_deserialize`）均按长度前缀逐条读取，
+/// 对条目顺序不敏感 —— 排序仅影响线上字节形态，不影响互操作。
 fn map_serialize(map: &HashMap<String, String>) -> Vec<u8> {
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort(); // Java HashMap 迭代序不定 → 按 key 排序保证字节稳定
@@ -190,7 +191,13 @@ pub fn encode_frame(cmd: &RemotingCommand) -> Vec<u8> {
     let mut frame = Vec::with_capacity(4 + length);
     // length
     put_i32(&mut frame, length as i32);
-    // header length —— serializeTypeCurrentRPC 固定 ROCKETMQ（见 SerializeType 注释）
+    // Java: serializeTypeCurrentRPC = this.serializeTypeCurrentRPC
+    // （RemotingCommand 构造时取 RemotingCommand 配置的 serializeType）。
+    // 本 std-only 版写出侧固定 ROCKETMQ 分支（Java 客户端 SDK 实际同样
+    // 固定 ROCKETMQ：RemotingCommand.createRequestCommand 内部
+    // serializeTypeRPC 取 SerializeType.ROCKETMQ）；JSON 头在解码侧
+    // 完整支持（json_header_decode），保证与默认 serializeType=JSON
+    // 的 Java 服务端互操作。
     frame.extend_from_slice(&mark_protocol_type(header.len(), SerializeType::RocketMq));
     // header data
     frame.extend_from_slice(&header);
@@ -327,6 +334,262 @@ pub fn decode(bytes: &[u8]) -> io::Result<RemotingCommand> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// JSON header 解码 —— Java: RemotingSerializable#decode(RemotingCommand)
+// ---------------------------------------------------------------------------
+
+/// Java: fastjson `RemotingSerializable.decode(bytes, RemotingCommand.class)`
+/// 的 std-only 手写极简实现。
+///
+/// Java 侧 fastjson 按字段名装填：code(int) / language(LanguageCode 枚举名)
+/// / version(int) / opaque(int) / flag(int) / remark(String) /
+/// extFields(Map<String,String>)。缺字段保持默认值（int=0、引用=null）。
+///
+/// 手写解析只覆盖 JSON 文法子集：对象 + 字符串/整数键值 +
+/// 字符串键值映射。字符串支持 fastjson 转义（\" \\ \/ \b \f \n \r \t
+/// \uXXXX）；不允许嵌套对象/数组/浮点/布尔 —— RemotingCommand 的头
+/// 字段不出现这些类型。
+fn json_header_decode(bytes: &[u8]) -> io::Result<RemotingCommand> {
+    let mut p = JsonParser { buf: bytes, pos: 0 };
+    let mut cmd = RemotingCommand {
+        code: 0,
+        language: LanguageCode::Java, // Java fastjson 对缺省 language 装填 null → encode 落 OTHER
+        version: 0,
+        opaque: 0,
+        flag: 0,
+        remark: None,
+        ext_fields: HashMap::new(),
+        body: None,
+    };
+    let mut language_name: Option<String> = None;
+
+    p.ws();
+    p.expect_byte(b'{')?;
+    p.ws();
+    if p.peek() == Some(b'}') {
+        p.pos += 1;
+    } else {
+        loop {
+            p.ws();
+            let key = p.parse_string()?;
+            p.ws();
+            p.expect_byte(b':')?;
+            p.ws();
+            match key.as_str() {
+                "code" => cmd.code = p.parse_int()? as i32,
+                "version" => cmd.version = p.parse_int()? as i16,
+                "opaque" => cmd.opaque = p.parse_int()?,
+                "flag" => cmd.flag = p.parse_int()? as i32,
+                "remark" => cmd.remark = Some(p.parse_string()?),
+                "language" => language_name = Some(p.parse_string()?),
+                "extFields" => cmd.ext_fields = p.parse_string_map()?,
+                // fastjson 忽略未知字段；body 字段在头里不出现（帧尾另挂）
+                _ => p.skip_value()?,
+            }
+            p.ws();
+            match p.next_byte()? {
+                b',' => continue,
+                b'}' => break,
+                _ => return Err(invalid("json header: expected ',' or '}'")),
+            }
+        }
+    }
+    p.ws();
+    if p.remaining() > 0 {
+        return Err(invalid("json header: trailing bytes"));
+    }
+    if let Some(name) = language_name {
+        // Java: fastjson 按枚举名解析，未知名抛 JSONException → closeChannel
+        cmd.language = LanguageCode::from_name(&name)
+            .ok_or_else(|| invalid("json header: unknown language code"))?;
+    }
+    Ok(cmd)
+}
+
+/// JSON 文法子集解析器（见 `json_header_decode`）
+struct JsonParser<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+    fn peek(&self) -> Option<u8> {
+        self.buf.get(self.pos).copied()
+    }
+    fn next_byte(&mut self) -> io::Result<u8> {
+        match self.peek() {
+            Some(b) => {
+                self.pos += 1;
+                Ok(b)
+            }
+            None => Err(eof()),
+        }
+    }
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')) {
+            self.pos += 1;
+        }
+    }
+    fn expect_byte(&mut self, b: u8) -> io::Result<()> {
+        if self.next_byte()? == b {
+            Ok(())
+        } else {
+            Err(invalid("json header: unexpected token"))
+        }
+    }
+    /// JSON 字符串（含 fastjson 转义）→ UTF-8 String
+    fn parse_string(&mut self) -> io::Result<String> {
+        self.expect_byte(b'"')?;
+        let mut out = Vec::new();
+        loop {
+            let b = self.next_byte()?;
+            match b {
+                b'"' => break,
+                b'\\' => {
+                    let e = self.next_byte()?;
+                    match e {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0C),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            let mut cp = 0u32;
+                            for _ in 0..4 {
+                                let h = self.next_byte()?;
+                                cp = cp * 16
+                                    + (h as char)
+                                        .to_digit(16)
+                                        .ok_or_else(|| invalid("json header: bad \\u escape"))?;
+                            }
+                            // 代理对合成（fastjson 语义）
+                            if (0xD800..0xDC00).contains(&cp) {
+                                self.expect_byte(b'\\')?;
+                                self.expect_byte(b'u')?;
+                                let mut lo = 0u32;
+                                for _ in 0..4 {
+                                    let h = self.next_byte()?;
+                                    lo = lo * 16
+                                        + (h as char)
+                                            .to_digit(16)
+                                            .ok_or_else(|| invalid("json header: bad \\u escape"))?;
+                                }
+                                let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                out.extend_from_slice(
+                                    char::from_u32(c)
+                                        .ok_or_else(|| invalid("json header: bad surrogate pair"))?
+                                        .to_string()
+                                        .as_bytes(),
+                                );
+                            } else {
+                                out.extend_from_slice(
+                                    char::from_u32(cp)
+                                        .ok_or_else(|| invalid("json header: bad codepoint"))?
+                                        .to_string()
+                                        .as_bytes(),
+                                );
+                            }
+                        }
+                        _ => return Err(invalid("json header: bad escape")),
+                    }
+                }
+                // 非转义 UTF-8 原样透传（JSON 允许任何多字节序列）
+                _ => {
+                    self.pos -= 1;
+                    let start = self.pos;
+                    while let Some(c) = self.peek() {
+                        if c == b'"' || c == b'\\' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    out.extend_from_slice(&self.buf[start..self.pos]);
+                }
+            }
+        }
+        String::from_utf8(out).map_err(|_| invalid("json header: invalid UTF-8"))
+    }
+    /// JSON 整数（负号可选）→ i64
+    fn parse_int(&mut self) -> io::Result<i64> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        let s = std::str::from_utf8(&self.buf[start..self.pos])
+            .map_err(|_| invalid("json header: bad int"))?;
+        s.parse::<i64>()
+            .map_err(|_| invalid("json header: bad int"))
+    }
+    /// JSON Map<String,String>（RemotingCommand.extFields 类型）
+    fn parse_string_map(&mut self) -> io::Result<HashMap<String, String>> {
+        let mut map = HashMap::new();
+        self.expect_byte(b'{')?;
+        self.ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(map);
+        }
+        loop {
+            self.ws();
+            let k = self.parse_string()?;
+            self.ws();
+            self.expect_byte(b':')?;
+            self.ws();
+            let v = self.parse_string()?;
+            map.insert(k, v);
+            self.ws();
+            match self.next_byte()? {
+                b',' => continue,
+                b'}' => break,
+                _ => return Err(invalid("json header: expected ',' or '}' in map")),
+            }
+        }
+        Ok(map)
+    }
+    /// 跳过未知字段的值（fastjson 忽略未知字段；RemotingCommand 头不含
+    /// 嵌套结构，此处仅覆盖 null / 字符串 / 数字 / 布尔）
+    fn skip_value(&mut self) -> io::Result<()> {
+        self.ws();
+        match self.peek() {
+            Some(b'"') => {
+                self.parse_string()?;
+            }
+            Some(b'n') => {
+                self.expect_literal(b"null")?;
+            }
+            Some(b't') => {
+                self.expect_literal(b"true")?;
+            }
+            Some(b'f') => {
+                self.expect_literal(b"false")?;
+            }
+            Some(b'{') => return Err(invalid("json header: nested object not supported")),
+            Some(b'[') => return Err(invalid("json header: array not supported")),
+            Some(c) if c == b'-' || c.is_ascii_digit() => {
+                self.parse_int()?;
+            }
+            _ => return Err(invalid("json header: bad value")),
+        }
+        Ok(())
+    }
+    fn expect_literal(&mut self, lit: &[u8]) -> io::Result<()> {
+        if self.buf.len() - self.pos < lit.len() || &self.buf[self.pos..self.pos + lit.len()] != lit {
+            return Err(invalid("json header: bad literal"));
+        }
+        self.pos += lit.len();
+        Ok(())
+    }
+}
+
 /// Java: RemotingCommand#decode(ByteBuffer) —— 输入是 netty
 /// `LengthFieldBasedFrameDecoder` 剥去 4 字节总长后的帧体
 /// `[markProtocolType(4B)][header][body]`。
@@ -340,11 +603,21 @@ fn decode_stripped(buf: &[u8]) -> io::Result<RemotingCommand> {
     // Java: getProtocolType(int) → SerializeType.valueOf((byte)((source >> 24) & 0xFF))
     let serialize_type = ((ori_header_len >> 24) & 0xFF) as u8;
     match SerializeType::from_code(serialize_type) {
-        // Java 此处走 RemotingSerializable#decode（fastjson 反序列化）；
-        // std-only 版不实现 JSON 分支
-        Some(SerializeType::Json) => Err(invalid(
-            "JSON serialize type not supported (Java: RemotingSerializable#decode)",
-        )),
+        // Java 此处走 RemotingSerializable#decode（fastjson 反序列化）
+        Some(SerializeType::Json) => {
+            if buf.len() < 4 + header_len {
+                return Err(eof());
+            }
+            let mut cmd = json_header_decode(&buf[4..4 + header_len])?;
+            // Java: bodyLength = length - 4 - headerLength; > 0 才有 body
+            let body_len = buf.len() - 4 - header_len;
+            cmd.body = if body_len > 0 {
+                Some(buf[4 + header_len..].to_vec())
+            } else {
+                None
+            };
+            Ok(cmd)
+        }
         Some(SerializeType::RocketMq) => {
             if buf.len() < 4 + header_len {
                 return Err(eof());
@@ -394,7 +667,12 @@ pub fn read_frame<R: Read>(stream: &mut R) -> io::Result<RemotingCommand> {
     stream.read_exact(&mut len_buf)?;
     let length = i32::from_be_bytes(len_buf);
     if length < 4 {
-        // 帧体至少要容纳 markProtocolType 的 4 字节区
+        // 帧体至少要容纳 markProtocolType 的 4 字节区。
+        // 时机差异：Java LengthFieldBasedFrameDecoder(FRAME_MAX_LENGTH, 0, 4,
+        // 0, 4) 不在分帧层拒 length<4 的帧，而是照常上抛、由
+        // RemotingCommand#decode 的 getInt/getShort underflow 抛异常 →
+        // closeChannel —— 可观测结果与此处一致（帧被拒、连接不可用），
+        // 仅报错机制与时机不同。
         return Err(invalid("bad frame length"));
     }
     if length as usize + 4 > FRAME_MAX_LENGTH {
@@ -545,16 +823,85 @@ mod tests {
         assert!(decoded.ext_fields.is_empty());
     }
 
-    /// serializeType=0(JSON) → InvalidData（Java 此处走 fastjson 反序列化，
-    /// std-only 未实现 JSON 分支）。
+    /// serializeType=0(JSON) 头可解 —— Java 默认服务端 serializeType 即 JSON，
+    /// 此分支走 `RemotingSerializable#decode`（fastjson）。std-only 版以
+    /// `json_header_decode` 手写解析同名字段：code/language/version/opaque/
+    /// flag/remark/extFields。
     #[test]
-    fn json_serialize_type_rejected() {
-        let cmd = RemotingCommand::create_request(RequestCode::HeartBeat);
-        let mut frame = encode_frame(&cmd);
-        frame[4] = SerializeType::Json.code(); // markProtocolType 首字节改为 JSON
-        let err = decode_frame(&frame).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("JSON"), "错误信息须指明 JSON 分支");
+    fn json_serialize_type_decodes() {
+        // 手工构造 Java fastjson 风格的 JSON 头（字段名与 RemotingCommand 对齐）
+        let json = br#"{"code":34,"language":"JAVA","version":0,"opaque":7,"flag":0,"remark":"hi","extFields":{"a":"1","b":"2"}}"#;
+        // 组帧：int32 总长 + markProtocolType(headerLen, JSON) + header + body
+        let body: &[u8] = &[0xAA, 0xBB];
+        let length = 4 + json.len() + body.len();
+        let mut frame = Vec::new();
+        put_i32(&mut frame, length as i32);
+        frame.extend_from_slice(&mark_protocol_type(json.len(), SerializeType::Json));
+        frame.extend_from_slice(json);
+        frame.extend_from_slice(body);
+
+        let cmd = decode_frame(&frame).expect("JSON 头必须可解（Java 默认 serializeType）");
+        assert_eq!(cmd.code, 34);
+        assert_eq!(cmd.language, LanguageCode::Java);
+        assert_eq!(cmd.opaque, 7);
+        assert_eq!(cmd.flag, 0);
+        assert_eq!(cmd.remark.as_deref(), Some("hi"));
+        assert_eq!(cmd.get_ext_field("a"), Some("1"));
+        assert_eq!(cmd.get_ext_field("b"), Some("2"));
+        assert_eq!(cmd.body.as_deref(), Some(&[0xAA, 0xBB][..]));
+
+        // 非默认语言：GO=9 按枚举名解析
+        let json_go = br#"{"code":10,"language":"GO","opaque":1}"#;
+        let mut f2 = Vec::new();
+        put_i32(&mut f2, (4 + json_go.len()) as i32);
+        f2.extend_from_slice(&mark_protocol_type(json_go.len(), SerializeType::Json));
+        f2.extend_from_slice(json_go);
+        let cmd2 = decode_frame(&f2).unwrap();
+        assert_eq!(cmd2.language, LanguageCode::Go);
+        // Java: fastjson 对未知名抛 JSONException → decode null → closeChannel
+        let json_bad = br#"{"code":10,"language":"NO_SUCH_LANG"}"#;
+        let mut f3 = Vec::new();
+        put_i32(&mut f3, (4 + json_bad.len()) as i32);
+        f3.extend_from_slice(&mark_protocol_type(json_bad.len(), SerializeType::Json));
+        f3.extend_from_slice(json_bad);
+        assert_eq!(
+            decode_frame(&f3).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+            "未知名 language 须对齐 fastjson JSONException → InvalidData"
+        );
+    }
+
+    /// JSON 头缺字段 → fastjson 装填默认值（int=0、引用=null）
+    #[test]
+    fn json_header_missing_fields_default() {
+        let json = br#"{"code":10}"#;
+        let mut frame = Vec::new();
+        put_i32(&mut frame, (4 + json.len()) as i32);
+        frame.extend_from_slice(&mark_protocol_type(json.len(), SerializeType::Json));
+        frame.extend_from_slice(json);
+        let cmd = decode_frame(&frame).unwrap();
+        assert_eq!(cmd.code, 10);
+        assert_eq!(cmd.opaque, 0);
+        assert_eq!(cmd.flag, 0);
+        assert!(cmd.remark.is_none());
+        assert!(cmd.ext_fields.is_empty());
+        assert!(cmd.body.is_none());
+    }
+
+    /// JSON 字符串转义（fastjson 语义：\" \\ \n \uXXXX 等）
+    #[test]
+    fn json_header_string_escapes() {
+        // remark 内嵌 \" \\ \n 与 中（即 "中"）四种转义形式
+        let json = "{\"code\":0,\"remark\":\"a\\\"b\\\\c\\nd\\u4E2D\",\"extFields\":{\"k\":\"v\\tw\"}}"
+            .to_string()
+            .into_bytes();
+        let mut frame = Vec::new();
+        put_i32(&mut frame, (4 + json.len()) as i32);
+        frame.extend_from_slice(&mark_protocol_type(json.len(), SerializeType::Json));
+        frame.extend_from_slice(&json);
+        let cmd = decode_frame(&frame).unwrap();
+        assert_eq!(cmd.remark.as_deref(), Some("a\"b\\c\nd中"));
+        assert_eq!(cmd.get_ext_field("k"), Some("v\tw"));
     }
 
     /// 未知 serializeType（Java: SerializeType.valueOf → null → headerDecode
