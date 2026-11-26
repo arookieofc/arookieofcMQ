@@ -39,6 +39,43 @@ pub fn namesrv_request_processor(
             ctx.route_info_manager.unregister_broker_by_addr(addr);
             RemotingCommand::create_response(ResponseCode::Success, request.opaque)
         }
+        Some(RequestCode::GetAllTopicList) => {
+            // Java: getAllTopicListFromNameserver ——
+            //   body = routeInfoManager.getAllTopicList(); SUCCESS + remark=null
+            // Java: TopicList.encode()（JSON {"topicList":[...]}）；
+            // std-only 版行格式（每行一个 topic），客户端对称解码
+            let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+            let body = ctx.route_info_manager.get_all_topic_list().join("\n");
+            resp.body = Some(body.into_bytes());
+            resp
+        }
+        Some(RequestCode::GetTopicsByCluster) => {
+            // Java: getTopicsByCluster —— GetTopicsByClusterRequestHeader{cluster}
+            let cluster = request.get_ext_field("cluster").unwrap_or("");
+            // Java: @CFNotNull 缺 cluster → RemotingCommandException → SYSTEM_ERROR
+            if cluster.is_empty() {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some("cluster is null".into());
+                return resp;
+            }
+            let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+            let body = ctx.route_info_manager.get_topics_by_cluster(cluster).join("\n");
+            resp.body = Some(body.into_bytes());
+            resp
+        }
+        Some(RequestCode::DeleteTopicInNamesrv) => {
+            // Java: deleteTopicInNamesrv —— DeleteTopicInNamesrvRequestHeader{topic}
+            let topic = request.get_ext_field("topic").unwrap_or("");
+            if topic.is_empty() {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some("topic is null".into());
+                return resp;
+            }
+            ctx.route_info_manager.delete_topic(topic);
+            RemotingCommand::create_response(ResponseCode::Success, request.opaque)
+        }
         _ => {
             // Java 原文 default 分支 return null（协议层转 SYSTEM_ERROR）。
             // 对齐：SystemError + remark 指明不支持的码。
@@ -249,5 +286,72 @@ mod tests {
         let resp = namesrv_request_processor(&c, &req);
         assert_eq!(resp.code, ResponseCode::SystemError as i32);
         assert!(resp.remark.unwrap().contains("not supported"));
+    }
+
+    /// Java: GET_ALL_TOPIC_LIST_FROM_NAMESERVER ——
+    /// body=TopicList 编码（此处行格式），恒 SUCCESS + remark=null
+    #[test]
+    fn get_all_topic_list_over_network() {
+        let c = ctx();
+        namesrv_request_processor(&c, &register_request("127.0.0.1:10911", 0, "TopicTest:4:4,OrderTopic:2:2"));
+
+        let req = RemotingCommand::create_request(RequestCode::GetAllTopicList);
+        let resp = namesrv_request_processor(&c, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert!(resp.remark.is_none(), "Java 原文 setRemark(null)");
+        let body = String::from_utf8(resp.body.expect("topic 列表必须带 body")).unwrap();
+        let topics: Vec<&str> = body.lines().collect();
+        assert_eq!(topics, vec!["OrderTopic", "TopicTest"], "全部 topic: {}", body);
+    }
+
+    /// Java: GET_TOPICS_BY_CLUSTER —— cluster 为 @CFNotNull；
+    /// 命中返回该集群 broker 注册的 topic 列表
+    #[test]
+    fn get_topics_by_cluster_over_network() {
+        let c = ctx();
+        namesrv_request_processor(&c, &register_request("127.0.0.1:10911", 0, "TopicTest:4:4"));
+        // 另一集群的 broker
+        let mut other = RemotingCommand::create_request(RequestCode::RegisterBroker);
+        other.set_ext_field("clusterName", "OtherCluster");
+        other.set_ext_field("brokerName", "broker-b");
+        other.set_ext_field("brokerAddr", "127.0.0.1:10921");
+        other.set_ext_field("brokerId", "0");
+        other.set_ext_field("topicConfigList", "BatchTopic:2:2");
+        namesrv_request_processor(&c, &other);
+
+        let mut req = RemotingCommand::create_request(RequestCode::GetTopicsByCluster);
+        req.set_ext_field("cluster", "DefaultCluster");
+        let resp = namesrv_request_processor(&c, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        let body = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(body, "TopicTest", "只含 DefaultCluster broker 的 topic: {}", body);
+
+        // 缺 cluster（@CFNotNull）→ SYSTEM_ERROR
+        let missing = RemotingCommand::create_request(RequestCode::GetTopicsByCluster);
+        let resp2 = namesrv_request_processor(&c, &missing);
+        assert_eq!(resp2.code, ResponseCode::SystemError as i32);
+    }
+
+    /// Java: DELETE_TOPIC_IN_NAMESRV —— 删路由后 GET_ROUTEINFO_BY_TOPIC
+    /// 返回 TOPIC_NOT_EXIST；删除恒 SUCCESS
+    #[test]
+    fn delete_topic_in_namesrv_over_network() {
+        let c = ctx();
+        namesrv_request_processor(&c, &register_request("127.0.0.1:10911", 0, "TopicTest:4:4"));
+
+        let mut req = RemotingCommand::create_request(RequestCode::DeleteTopicInNamesrv);
+        req.set_ext_field("topic", "TopicTest");
+        let resp = namesrv_request_processor(&c, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+
+        let mut q = RemotingCommand::create_request(RequestCode::GetTopicRouteInfo);
+        q.set_ext_field("topic", "TopicTest");
+        let resp2 = namesrv_request_processor(&c, &q);
+        assert_eq!(resp2.code, ResponseCode::TopicNotExist as i32);
+
+        // 缺 topic（@CFNotNull）→ SYSTEM_ERROR
+        let missing = RemotingCommand::create_request(RequestCode::DeleteTopicInNamesrv);
+        let resp3 = namesrv_request_processor(&c, &missing);
+        assert_eq!(resp3.code, ResponseCode::SystemError as i32);
     }
 }

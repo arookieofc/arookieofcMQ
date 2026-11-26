@@ -290,6 +290,69 @@ impl MQClientAPIImpl {
         }
         Ok(())
     }
+
+    /// Java: `MQClientAPIImpl#getTopicListFromNameServer`（1390-1408 行）
+    ///
+    /// GET_ALL_TOPIC_LIST_FROM_NAMESERVER → TopicList.decode(body)。
+    /// Java body 为 JSON `{"topicList":[...]}`；std-only 版解
+    /// namesrv::processor 的行格式（每行一个 topic）。
+    /// 非 SUCCESS（含 body=null 的 default 分支）→ MQClientException。
+    pub fn get_topic_list_from_name_server(&self) -> Result<Vec<String>, String> {
+        let request = RemotingCommand::create_request(RequestCode::GetAllTopicList);
+        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        // Java: case SUCCESS → body != null 才 decode，否则落 default → throw
+        if response.code != ResponseCode::Success as i32 {
+            return Err(format!(
+                "get topic list failed, code={}, remark={:?}",
+                response.code, response.remark
+            ));
+        }
+        match response.body {
+            Some(body) => {
+                let text = String::from_utf8_lossy(&body);
+                Ok(text
+                    .lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .map(|l| l.to_string())
+                    .collect())
+            }
+            None => Err(format!(
+                "get topic list failed, code={}, remark={:?}",
+                response.code, response.remark
+            )),
+        }
+    }
+
+    /// Java: `MQClientAPIImpl#getTopicsByCluster`（1727-1745 行）
+    ///
+    /// GET_TOPICS_BY_CLUSTER + GetTopicsByClusterRequestHeader{cluster} → TopicList。
+    pub fn get_topics_by_cluster(&self, cluster: &str) -> Result<Vec<String>, String> {
+        let mut request = RemotingCommand::create_request(RequestCode::GetTopicsByCluster);
+        request.set_ext_field("cluster", cluster);
+        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        if response.code != ResponseCode::Success as i32 {
+            return Err(format!(
+                "get topics by cluster failed, code={}, remark={:?}",
+                response.code, response.remark
+            ));
+        }
+        match response.body {
+            Some(body) => {
+                let text = String::from_utf8_lossy(&body);
+                Ok(text
+                    .lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .map(|l| l.to_string())
+                    .collect())
+            }
+            None => Err(format!(
+                "get topics by cluster failed, code={}, remark={:?}",
+                response.code, response.remark
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -344,5 +407,57 @@ mod tests {
         // Q 行字段不足 → 忽略该行（不炸），解析结果为空
         let ok = TopicRouteData::decode_body(b"Q\x01only-two").unwrap();
         assert!(ok.queue_datas.is_empty());
+    }
+
+    /// 协议契约联测：namesrv 的 GET_ALL_TOPIC_LIST / GET_TOPICS_BY_CLUSTER
+    /// 处理器编码的行格式 body 可被客户端侧对称还原（Java: TopicList.decode）。
+    #[test]
+    fn topic_list_body_contract() {
+        let ctx = NamesrvRequestContext {
+            route_info_manager: Arc::new(RouteInfoManager::new()),
+        };
+        let mut reg = RemotingCommand::create_request(RequestCode::RegisterBroker);
+        reg.set_ext_field("clusterName", "DefaultCluster");
+        reg.set_ext_field("brokerName", "broker-a");
+        reg.set_ext_field("brokerAddr", "127.0.0.1:10911");
+        reg.set_ext_field("brokerId", "0");
+        reg.set_ext_field("topicConfigList", "TopicTest:4:4,OrderTopic:2:2");
+        assert_eq!(
+            namesrv_request_processor(&ctx, &reg).code,
+            ResponseCode::Success as i32
+        );
+
+        // 全量列表
+        let all = RemotingCommand::create_request(RequestCode::GetAllTopicList);
+        let resp = namesrv_request_processor(&ctx, &all);
+        let body = resp.body.unwrap();
+        let topics = parse_topic_list_body(&body);
+        assert_eq!(
+            topics,
+            vec!["OrderTopic".to_string(), "TopicTest".to_string()]
+        );
+
+        // 按集群
+        let mut by = RemotingCommand::create_request(RequestCode::GetTopicsByCluster);
+        by.set_ext_field("cluster", "DefaultCluster");
+        let resp2 = namesrv_request_processor(&ctx, &by);
+        let topics2 = parse_topic_list_body(&resp2.body.unwrap());
+        assert_eq!(topics2, vec!["OrderTopic".to_string(), "TopicTest".to_string()]);
+
+        // 未知集群 → 空列表（Java: clusterAddrTable.get(null cluster) NPE 被 catch）
+        let mut none = RemotingCommand::create_request(RequestCode::GetTopicsByCluster);
+        none.set_ext_field("cluster", "NoCluster");
+        let resp3 = namesrv_request_processor(&ctx, &none);
+        assert!(parse_topic_list_body(&resp3.body.unwrap()).is_empty());
+    }
+
+    /// 与 MQClientAPIImpl#get_topic_list_from_name_server 的行解析同构
+    fn parse_topic_list_body(body: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(body)
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .map(|l| l.to_string())
+            .collect()
     }
 }

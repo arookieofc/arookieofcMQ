@@ -376,6 +376,44 @@ impl RouteInfoManager {
             .remove(topic)
             .is_some()
     }
+
+    /// Java: `RouteInfoManager#getAllTopicList` ——
+    /// `TopicList(topicQueueTable.keySet()).encode()`。
+    /// std-only 版返回 topic 名集合（body 编码见 namesrv::processor，
+    /// 客户端对称解码见 MQClientAPIImpl#getTopicListFromNameServer）。
+    pub fn get_all_topic_list(&self) -> Vec<String> {
+        let table = self.topic_queue_table.lock().unwrap();
+        let mut topics: Vec<String> = table.keys().cloned().collect();
+        topics.sort(); // Java JSON 由 fastjson 输出；排序仅为测试确定性
+        topics
+    }
+
+    /// Java: `RouteInfoManager#getTopicsByCluster(cluster)` ——
+    /// clusterAddrTable 取 brokerName 集合，遍历 topicQueueTable
+    /// 收集 QueueData.brokerName 命中的 topic。
+    pub fn get_topics_by_cluster(&self, cluster: &str) -> Vec<String> {
+        // Java: Set<String> brokerNameSet = clusterAddrTable.get(cluster)
+        // （cluster 不存在时 Java NPE 被 catch 吃掉 → 空 TopicList）
+        let broker_names = {
+            let cluster_table = self.cluster_addr_table.lock().unwrap();
+            cluster_table.get(cluster).cloned().unwrap_or_default()
+        };
+        let mut topics = Vec::new();
+        {
+            let table = self.topic_queue_table.lock().unwrap();
+            for (topic, per_broker) in table.iter() {
+                // Java: 任一 QueueData.brokerName 命中即加入并 break
+                if per_broker
+                    .values()
+                    .any(|q| broker_names.contains(&q.broker_name))
+                {
+                    topics.push(topic.clone());
+                }
+            }
+        }
+        topics.sort();
+        topics
+    }
 }
 
 #[cfg(test)]
@@ -523,5 +561,50 @@ mod tests {
         let route = mgr.get_route_info("TopicTest").unwrap();
         assert_eq!(route.queue_datas.len(), 1, "同 broker 重注册不产生重复");
         assert_eq!(route.queue_datas[0].read_queue_nums, 8, "队列数更新为新值");
+    }
+
+    /// Java: getAllTopicList —— topicQueueTable.keySet 全集
+    #[test]
+    fn get_all_topic_list_returns_all_topics() {
+        let mgr = RouteInfoManager::new();
+        mgr.register_broker("DefaultCluster", "broker-a", "127.0.0.1:10911", sample_queues());
+        // 另一 broker 注册自己的 topic
+        mgr.register_broker(
+            "DefaultCluster",
+            "broker-b",
+            "127.0.0.1:10921",
+            vec![("BatchTopic".to_string(), 2, 2)],
+        );
+        let all = mgr.get_all_topic_list();
+        assert_eq!(
+            all,
+            vec!["BatchTopic".to_string(), "OrderTopic".to_string(), "TopicTest".to_string()],
+            "全部 topic 都在列表中"
+        );
+    }
+
+    /// Java: getTopicsByCluster —— clusterAddrTable 命中 broker 的 topic
+    #[test]
+    fn get_topics_by_cluster_filters_by_broker_membership() {
+        let mgr = RouteInfoManager::new();
+        mgr.register_broker("DefaultCluster", "broker-a", "127.0.0.1:10911", sample_queues());
+        mgr.register_broker(
+            "OtherCluster",
+            "broker-b",
+            "127.0.0.1:10921",
+            vec![("BatchTopic".to_string(), 2, 2)],
+        );
+        // DefaultCluster 只有 broker-a → 只含其注册的 topic
+        assert_eq!(
+            mgr.get_topics_by_cluster("DefaultCluster"),
+            vec!["OrderTopic".to_string(), "TopicTest".to_string()]
+        );
+        // OtherCluster 只有 broker-b
+        assert_eq!(
+            mgr.get_topics_by_cluster("OtherCluster"),
+            vec!["BatchTopic".to_string()]
+        );
+        // 未知 cluster：Java NPE 被 catch 吃掉 → 空 TopicList
+        assert!(mgr.get_topics_by_cluster("NoCluster").is_empty());
     }
 }
