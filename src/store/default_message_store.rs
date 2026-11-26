@@ -287,6 +287,13 @@ impl DefaultMessageStore {
         cq.lock().unwrap().max_offset_in_queue()
     }
 
+    /// Java: getMinOffsetInQueue(topic, queueId) —— ConsumerManageProcessor
+    /// 的 queryConsumerOffset 分支依赖（首启 offset=0 判定）
+    pub fn get_min_offset_in_queue(&self, topic: &str, queue_id: i32) -> i64 {
+        let cq = self.find_consume_queue(topic, queue_id);
+        cq.lock().unwrap().min_offset_in_queue()
+    }
+
     /// Java: shutdown()（Java 版还会 flush + 通知清磁盘；std-only 版暂空）
     pub fn shutdown(&self) {}
 

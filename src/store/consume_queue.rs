@@ -212,6 +212,14 @@ impl ConsumeQueue {
         self.mapped_file_queue.get_max_offset() / UNIT_SIZE as i64
     }
 
+    /// Java: ConsumeQueue#getMinOffsetInQueue()（getMinLogicOffset/UNIT_SIZE）
+    ///
+    /// 本版无按 offset 删除索引单元的路径（Java 的 deleteExpiredCommitLog
+    /// 才会推进 minOffset），故恒为 0 —— 对齐无过期删除状态下的 Java 值。
+    pub fn min_offset_in_queue(&self) -> i64 {
+        0
+    }
+
     /// Java: ConsumeQueue#truncateDirty(long phyOffset)
     ///
     /// CommitLog 截断到 phyOffset 后，同步截掉物理偏移越界的索引单元

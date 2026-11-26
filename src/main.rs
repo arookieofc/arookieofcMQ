@@ -19,6 +19,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arookieofcMQ::broker::client_manager::{
+    client_manage_processor, consumer_manage_processor, ClientManageContext,
+};
 use arookieofcMQ::broker::outer_api::BrokerOuterAPI;
 use arookieofcMQ::broker::processor::{
     pull_message_processor, send_message_processor, BrokerRequestContext,
@@ -78,6 +81,50 @@ fn main() {
         broker.register_processor(RequestCode::PullMessage, Arc::new(move |req| {
             pull_message_processor(&pull_ctx, req)
         }));
+        // Java: brokerController 注册 ClientManageProcessor(HEART_BEAT/
+        //       UNREGISTER_CLIENT) 与 ConsumerManageProcessor(
+        //       GET_CONSUMER_LIST_BY_GROUP / UPDATE/QUERY_CONSUMER_OFFSET)
+        let client_ctx = Arc::new(ClientManageContext::new());
+        let cc = client_ctx.clone();
+        broker.register_processor(RequestCode::HeartBeat, Arc::new(move |req| {
+            client_manage_processor(&cc, req)
+        }));
+        let cc2 = client_ctx.clone();
+        broker
+            .register_processor(RequestCode::UnregisterClient, Arc::new(move |req| {
+                client_manage_processor(&cc2, req)
+            }));
+        let cc3 = client_ctx.clone();
+        let store_ctx = ctx.clone();
+        broker
+            .register_processor(RequestCode::GetConsumerListByGroup, Arc::new(move |req| {
+                let min = {
+                    // Java: queryConsumerOffset 的 minOffsetInQueue 来自 messageStore
+                    let s = store_ctx.message_store.clone();
+                    move |topic: &str, qid: i32| s.get_min_offset_in_queue(topic, qid)
+                };
+                consumer_manage_processor(&cc3, req, min)
+            }));
+        let cc4 = client_ctx.clone();
+        let store_ctx2 = ctx.clone();
+        broker
+            .register_processor(RequestCode::UpdateConsumerOffset, Arc::new(move |req| {
+                let min = {
+                    let s = store_ctx2.message_store.clone();
+                    move |topic: &str, qid: i32| s.get_min_offset_in_queue(topic, qid)
+                };
+                consumer_manage_processor(&cc4, req, min)
+            }));
+        let cc5 = client_ctx.clone();
+        let store_ctx3 = ctx.clone();
+        broker
+            .register_processor(RequestCode::QueryConsumerOffset, Arc::new(move |req| {
+                let min = {
+                    let s = store_ctx3.message_store.clone();
+                    move |topic: &str, qid: i32| s.get_min_offset_in_queue(topic, qid)
+                };
+                consumer_manage_processor(&cc5, req, min)
+            }));
     }
     let br = broker.clone();
     std::thread::spawn(move || br.run());
