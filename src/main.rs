@@ -159,6 +159,32 @@ fn main() {
     assert_eq!(results.len(), 1, "注册必须成功");
     println!("📡 Broker → NameServer 注册成功（REGISTER_BROKER → SUCCESS）");
 
+    // Java: BrokerController#start 的定期注册线程 ——
+    //   scheduledExecutorService.scheduleAtFixedRate(
+    //     registerBrokerAll(true, false, forceRegister=true),
+    //     1000*10, max(10000, min(registerNameServerPeriod=30000, 60000)),
+    //     MILLISECONDS)
+    // 即 10s 后首刷、此后每 30s 一刷；forceRegister=true（BrokerConfig 默认）
+    // 直接注册，不走 needRegister 探询。
+    // 演示进程随即跑完收尾，此线程仅体现 Java 启动拓扑完整性（心跳续期）。
+    {
+        let outer = BrokerOuterAPI::new(vec!["127.0.0.1:9876".to_string()]);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10)); // initialDelay = 10s
+            loop {
+                std::thread::sleep(Duration::from_secs(30)); // period = 30s
+                outer.register_broker_all(
+                    "DefaultCluster",
+                    "127.0.0.1:10911",
+                    "broker-a",
+                    0,
+                    "",
+                    &[("TopicTest".to_string(), 4, 4)],
+                );
+            }
+        });
+    }
+
     // ========== 3. Client: 先查路由（Java: MQClientInstance.updateTopicRouteInfoFromNameServer）==========
     let api = MQClientAPIImpl::new("127.0.0.1:9876").expect("连接 namesrv 失败");
     let route = api
