@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use super::commit_log::{CommitLog, MessageStoreConfig};
 use super::consume_queue::ConsumeQueue;
+use super::schedule::ScheduleMessageService;
 use crate::common::message::{MessageDecoder, MessageExt, MessageExtBrokerInner};
 
 // ---------------------------------------------------------------------------
@@ -65,17 +66,23 @@ pub struct DefaultMessageStore {
     consume_queue_table: Mutex<HashMap<String, HashMap<i32, Arc<Mutex<ConsumeQueue>>>>>,
     /// 分发游标（Java: ReputMessageService#reputFromOffset）
     reput_from_offset: Mutex<i64>,
+    /// Java: scheduleMessageService —— dispatch 的延迟消息 tagsCode
+    /// 改写与投递线程共用同一延迟级别表。
+    pub schedule_message_service: ScheduleMessageService,
 }
 
 impl DefaultMessageStore {
     /// Java: new DefaultMessageStore(config, ...)
     pub fn new(config: MessageStoreConfig) -> Self {
         let commit_log = CommitLog::new(config.clone());
+        let schedule_message_service =
+            ScheduleMessageService::new(crate::store::schedule::DEFAULT_MESSAGE_DELAY_LEVEL);
         Self {
             config,
             commit_log,
             consume_queue_table: Mutex::new(HashMap::new()),
             reput_from_offset: Mutex::new(0),
+            schedule_message_service,
         }
     }
 
@@ -192,11 +199,40 @@ impl DefaultMessageStore {
                     // Java: DispatchRequest#tagsCode —— tag 字符串哈希
                     // （与 MessageExtBrokerInner#tagsCode 同源；无 TAGS 属性时为 0）。
                     // 索引单元第 3 个字段是 TAGSCODE_HASH，不是 queueOffset。
-                    let tags_code = msg
+                    let mut tags_code = msg
                         .properties
                         .get(crate::common::message::message_const::PROPERTY_TAGS)
                         .map(|t| crate::common::message::tags_string_to_tags_code(t))
                         .unwrap_or(0);
+
+                    // Java: Timing message processing（CommitLog 4.9.2
+                    // checkMessageAndReturnSize 内，构造 DispatchRequest 前）：
+                    //   if (RMQ_SYS_SCHEDULE_TOPIC.equals(topic) && t != null) {
+                    //     int delayLevel = Integer.parseInt(t);
+                    //     if (delayLevel > maxDelayLevel) delayLevel = maxDelayLevel;
+                    //     if (delayLevel > 0)
+                    //       tagsCode = computeDeliverTimestamp(delayLevel, storeTimestamp);
+                    //   }
+                    // —— SCHEDULE topic 的 ConsumeQueue 单元第 3 槽写的不是
+                    //    tag 哈希而是投递时间戳，ScheduleMessageService 依此判断到期。
+                    if msg.topic == crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC {
+                        if let Some(t) = msg
+                            .properties
+                            .get(crate::common::message::message_const::PROPERTY_DELAY_TIME_LEVEL)
+                        {
+                            if let Ok(mut level) = t.parse::<i32>() {
+                                let max_level = self.schedule_message_service.max_delay_level();
+                                if level > max_level {
+                                    level = max_level;
+                                }
+                                if level > 0 {
+                                    tags_code = self
+                                        .schedule_message_service
+                                        .compute_deliver_timestamp(level, msg.store_timestamp);
+                                }
+                            }
+                        }
+                    }
                     let cq = self.find_consume_queue(&msg.topic, msg.queue_id);
                     // Java: 重启后 reputFromOffset 恢复为 maxOffset，不重复分发；
                     // 等效检查——queueOffset < 已有单元数的消息已在盘上，跳过。
@@ -359,6 +395,82 @@ mod tests {
         for (i, m) in result.msg_found_list.iter().enumerate() {
             assert_eq!(m.message.body, format!("body-{}", i).as_bytes());
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 延迟消息全链路（Java: 写侧改写 + dispatch tagsCode 改写 +
+    /// ScheduleMessageService 投递）：
+    /// 1. delayTimeLevel=1 的 RealTopic 消息 → put_message 改写进
+    ///    SCHEDULE_TOPIC_XXXX/queueId=0；
+    /// 2. dispatch 后 SCHEDULE ConsumeQueue 单元的 tagsCode 槽 =
+    ///    storeTimestamp + 1s（投递时间戳，非 tag 哈希）；
+    /// 3. deliver_once 以"到期"时刻驱动 → messageTimeup 还原 RealTopic/3
+    ///    写回 store → dispatch 后 RealTopic 的 ConsumeQueue 可拉取。
+    #[test]
+    fn delayed_message_full_lifecycle() {
+        let (store, dir) = store("delay_e2e");
+        // 1> 写入：改写进 SCHEDULE topic
+        let mut m = inner_msg("RealTopic", 3, b"delayed-body");
+        m.message_ext.message.set_delay_time_level(1); // 1s 级
+        let put = store.put_message(&mut m);
+        assert_eq!(put.status, crate::store::commit_log::PutMessageStatus::Ok);
+
+        // 2> dispatch：SCHEDULE ConsumeQueue 的 tagsCode 槽 = 投递时间戳
+        store.dispatch_commit_log();
+        let schedule_cq = store.find_consume_queue(
+            crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC,
+            0,
+        );
+        let (unit_offset, _unit_size, unit_tags_code) = {
+            let g = schedule_cq.lock().unwrap();
+            g.get_index_buffer(0).expect("SCHEDULE 索引必须存在")
+        };
+        assert_eq!(unit_offset, 0, "SCHEDULE 队列首个索引指向 CommitLog 0");
+        // 投递时间戳 = storeTimestamp + 1000（level 1）；storeTimestamp
+        // 非零且时间戳量级（> 1.7e12，毫秒纪元）
+        assert!(
+            unit_tags_code > 1_700_000_000_000,
+            "tagsCode 槽须为投递时间戳（毫秒纪元），实得 {}",
+            unit_tags_code
+        );
+        let deliver_ts = unit_tags_code;
+
+        // 3> 投递：以 deliver_ts 时刻驱动 deliver_once（countdown<=0）
+        let msg_ext = store
+            .commit_log
+            .get_message(0)
+            .expect("SCHEDULE 消息必须可从 CommitLog 读回");
+        let mut svc = crate::store::schedule::ScheduleMessageService::new(
+            crate::store::schedule::DEFAULT_MESSAGE_DELAY_LEVEL,
+        );
+        let entries = vec![Some((0i64, deliver_ts, Some(msg_ext.clone()))), None];
+        let mut it = entries.into_iter();
+        let mut written = Vec::new();
+        let next = svc.deliver_once(
+            1,
+            deliver_ts, // now = deliverTimestamp → countdown = 0 到期
+            |_off| it.next().flatten(),
+            |inner| {
+                written.push((
+                    inner.message_ext.message.topic.clone(),
+                    inner.message_ext.queue_id,
+                ));
+                // Java: writeMessageStore.putMessage(msgInner) —— 投递回真 store
+                let mut restored = inner.clone();
+                store.put_message(&mut restored).status
+                    == crate::store::commit_log::PutMessageStatus::Ok
+            },
+        );
+        assert_eq!(next, 1, "投递一条推进 offset");
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0], ("RealTopic".to_string(), 3), "还原真实 topic/queueId");
+
+        // 4> dispatch 后真实 topic 可拉取（且 SCHEDULE 单元的消息不再重复投递）
+        store.dispatch_commit_log();
+        let result = store.get_message("RealTopic", 3, 0, 10);
+        assert_eq!(result.status, GetMessageStatus::Found);
+        assert_eq!(result.msg_found_list.len(), 1, "投递回写的一条");
+        assert_eq!(result.msg_found_list[0].message.body, b"delayed-body");
         let _ = std::fs::remove_dir_all(dir);
     }
 

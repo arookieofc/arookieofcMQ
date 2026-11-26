@@ -7,7 +7,9 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use crate::common::message::{MessageDecoder, MessageExt, MessageExtBrokerInner};
+use crate::common::message::{
+    message_const, MessageDecoder, MessageExt, MessageExtBrokerInner,
+};
 use super::mapped_file::AppendMessageStatus;
 use super::mapped_file_queue::MappedFileQueue;
 
@@ -81,6 +83,10 @@ pub struct CommitLog {
     /// Java: TopicQueueTable —— 每个 topic+queue 的下一个逻辑偏移
     /// (topic => vec![queue_offset per queue])
     topic_queue_table: Mutex<std::collections::HashMap<String, Vec<i64>>>,
+    /// Java: defaultMessageStore.getScheduleMessageService() ——
+    /// putMessage 的延迟改写需查 maxDelayLevel（钳位）。Java 版由
+    /// DefaultMessageStore 注入；此处持有同一配置的实例。
+    schedule_service: super::schedule::ScheduleMessageService,
 }
 
 impl CommitLog {
@@ -89,10 +95,14 @@ impl CommitLog {
             config.commit_log_store_path(),
             config.mapped_file_size_commit_log,
         );
+        let schedule_service = super::schedule::ScheduleMessageService::new(
+            super::schedule::DEFAULT_MESSAGE_DELAY_LEVEL,
+        );
         Self {
             config,
             mapped_file_queue,
             topic_queue_table: Mutex::new(std::collections::HashMap::new()),
+            schedule_service,
         }
     }
 
@@ -178,6 +188,41 @@ impl CommitLog {
 
     /// Java: CommitLog#putMessage(MessageExtBrokerInner)
     pub fn put_message(&self, inner: &mut MessageExtBrokerInner) -> PutMessageResult {
+        // Java: asyncPutMessage 的 Delay Delivery 改写（4.9.2 原文 605-620 行）：
+        //   if (msg.getDelayTimeLevel() > 0) {
+        //     if (level > maxDelayLevel) level = maxDelayLevel;   // 钳位
+        //     topic = RMQ_SYS_SCHEDULE_TOPIC; queueId = level - 1;
+        //     putProperty(REAL_TOPIC, 原 topic);
+        //     putProperty(REAL_QID, 原 queueId);
+        //     setPropertiesString(...);   // 属性串须重新预编码
+        //   }
+        // （Java 语义上包在 TRANSACTION_NOT_TYPE/COMMIT_TYPE 判定内；
+        //  本版尚无事务消息，sysFlag 恒 NOT_TYPE，判定恒真。）
+        if inner.message_ext.message.get_delay_time_level() > 0 {
+            let mut level = inner.message_ext.message.get_delay_time_level();
+            if level > self.schedule_service.max_delay_level() {
+                level = self.schedule_service.max_delay_level();
+                inner.message_ext.message.set_delay_time_level(level);
+            }
+            // Backup real topic, queueId
+            inner.message_ext.message.set_property(
+                message_const::PROPERTY_REAL_TOPIC,
+                &inner.message_ext.message.topic.clone(),
+            );
+            inner.message_ext.message.set_property(
+                message_const::PROPERTY_REAL_QUEUE_ID,
+                &inner.message_ext.queue_id.to_string(),
+            );
+            // Java: setPropertiesString —— 属性变更后重编码属性串
+            inner.bytes_props =
+                crate::common::message::encode_properties(&inner.message_ext.message.properties);
+            // 改写 topic / queueId 走 SCHEDULE topic
+            inner.message_ext.message.topic =
+                crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC.to_string();
+            inner.message_ext.queue_id =
+                super::schedule::delay_level_to_queue_id(level);
+        }
+
         let topic = inner.message_ext.message.topic.clone();
         let queue_id = inner.message_ext.queue_id;
 
@@ -367,6 +412,85 @@ mod tests {
         assert_eq!(ext.message.body, b"payload-1");
         assert_eq!(ext.queue_offset, 0);
         assert_eq!(ext.message.topic, "TopicA");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java: asyncPutMessage 的 Delay Delivery 改写 ——
+    /// delayTimeLevel>0 的消息落盘后 topic=SCHEDULE_TOPIC_XXXX、
+    /// queueId=level-1，REAL_TOPIC/REAL_QID 备份在属性里。
+    /// 级别越界钳位到 maxDelayLevel(18)。
+    #[test]
+    fn delayed_message_rewritten_to_schedule_topic() {
+        let (cl, dir) = commit_log("delay_rewrite");
+        let mut m = inner_msg("RealTopic", 3, b"delayed");
+        m.message_ext.message.set_delay_time_level(2); // 5s 级
+        let result = cl.put_message(&mut m);
+        assert_eq!(result.status, PutMessageStatus::Ok);
+
+        let ext = cl.get_message(0).expect("消息必须落盘");
+        assert_eq!(
+            ext.message.topic,
+            crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC,
+            "topic 改写为 SCHEDULE_TOPIC_XXXX"
+        );
+        assert_eq!(ext.queue_id, 1, "queueId = delayLevel2QueueId(2) = 1");
+        // 备份属性
+        assert_eq!(
+            ext.message
+                .properties
+                .get(message_const::PROPERTY_REAL_TOPIC),
+            Some(&"RealTopic".to_string())
+        );
+        assert_eq!(
+            ext.message
+                .properties
+                .get(message_const::PROPERTY_REAL_QUEUE_ID),
+            Some(&"3".to_string())
+        );
+        assert_eq!(
+            ext.message
+                .properties
+                .get(message_const::PROPERTY_DELAY_TIME_LEVEL),
+            Some(&"2".to_string()),
+            "DELAY 属性保留（投递侧据此识别）"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java: `if (msg.getDelayTimeLevel() > maxDelayLevel) 钳位`
+    #[test]
+    fn delayed_message_level_clamped_to_max() {
+        let (cl, dir) = commit_log("delay_clamp");
+        let mut m = inner_msg("RealTopic", 0, b"x");
+        m.message_ext.message.set_delay_time_level(99); // 越界
+        assert_eq!(cl.put_message(&mut m).status, PutMessageStatus::Ok);
+        let ext = cl.get_message(0).expect("消息必须落盘");
+        assert_eq!(
+            ext.queue_id, 17,
+            "钳位到 maxDelayLevel=18 → queueId=17"
+        );
+        assert_eq!(
+            ext.message
+                .properties
+                .get(message_const::PROPERTY_DELAY_TIME_LEVEL),
+            Some(&"18".to_string()),
+            "钳位后 DELAY 属性同步更新"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// delayTimeLevel=0（普通消息）不走改写路径
+    #[test]
+    fn normal_message_not_rewritten() {
+        let (cl, dir) = commit_log("no_delay");
+        let mut m = inner_msg("TopicA", 0, b"plain");
+        assert_eq!(cl.put_message(&mut m).status, PutMessageStatus::Ok);
+        let ext = cl.get_message(0).expect("消息必须落盘");
+        assert_eq!(ext.message.topic, "TopicA");
+        assert!(!ext
+            .message
+            .properties
+            .contains_key(message_const::PROPERTY_REAL_TOPIC));
         let _ = std::fs::remove_dir_all(dir);
     }
 
