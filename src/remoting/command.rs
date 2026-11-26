@@ -19,24 +19,87 @@ pub enum RemotingCommandType {
 // LanguageCode —— 对齐 org.apache.rocketmq.remoting.protocol.LanguageCode
 // ---------------------------------------------------------------------------
 
+/// Java 4.9.2 全 12 码：JAVA=0, CPP=1, DOTNET=2, PYTHON=3, DELPHI=4,
+/// ERLANG=5, RUBY=6, OTHER=7, HTTP=8, GO=9, PHP=10, OMS=11。
+/// `LanguageCode#valueOf(byte)` 对未知码返回 null（字段为 null，后续
+/// encode 直接 NPE）；Rust 侧以 `Unknown(原字节)` 保留线上字节，
+/// decode→re-encode 全程透传。字节映射以 `to_byte`/`from_byte` 为准。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LanguageCode {
     Java,
+    Cpp,
+    DotNet,
+    Python,
+    Delphi,
+    Erlang,
+    Ruby,
     Other,
+    Http,
+    Go,
+    Php,
+    Oms,
+    /// Java: valueOf 未知码 → null；此处保留原始字节以便透传
+    Unknown(u8),
 }
 
 impl LanguageCode {
-    /// Java: LanguageCode#toByte（JAVA=0, OTHER=1, ...）
+    /// Java: LanguageCode#toByte
     pub fn to_byte(self) -> u8 {
         match self {
             LanguageCode::Java => 0,
-            LanguageCode::Other => 1,
+            LanguageCode::Cpp => 1,
+            LanguageCode::DotNet => 2,
+            LanguageCode::Python => 3,
+            LanguageCode::Delphi => 4,
+            LanguageCode::Erlang => 5,
+            LanguageCode::Ruby => 6,
+            LanguageCode::Other => 7,
+            LanguageCode::Http => 8,
+            LanguageCode::Go => 9,
+            LanguageCode::Php => 10,
+            LanguageCode::Oms => 11,
+            // 未知码原样保留（Java 此处为 null，无法再编码）
+            LanguageCode::Unknown(b) => b,
         }
     }
+
+    /// Java: LanguageCode#valueOf(byte) —— 未知码 Java 返回 null，
+    /// Rust 折叠为 `Unknown(原字节)` 保留线上字节（如 9=GO 不得折叠为 1=CPP）
     pub fn from_byte(b: u8) -> Self {
         match b {
             0 => LanguageCode::Java,
-            _ => LanguageCode::Other,
+            1 => LanguageCode::Cpp,
+            2 => LanguageCode::DotNet,
+            3 => LanguageCode::Python,
+            4 => LanguageCode::Delphi,
+            5 => LanguageCode::Erlang,
+            6 => LanguageCode::Ruby,
+            7 => LanguageCode::Other,
+            8 => LanguageCode::Http,
+            9 => LanguageCode::Go,
+            10 => LanguageCode::Php,
+            11 => LanguageCode::Oms,
+            _ => LanguageCode::Unknown(b),
+        }
+    }
+
+    /// JSON 头（Java: fastjson）按枚举名序列化 language ——
+    /// "JAVA"/"CPP"/"DOTNET"/.../"OMS"；未知名 fastjson 抛 JSONException
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "JAVA" => Some(LanguageCode::Java),
+            "CPP" => Some(LanguageCode::Cpp),
+            "DOTNET" => Some(LanguageCode::DotNet),
+            "PYTHON" => Some(LanguageCode::Python),
+            "DELPHI" => Some(LanguageCode::Delphi),
+            "ERLANG" => Some(LanguageCode::Erlang),
+            "RUBY" => Some(LanguageCode::Ruby),
+            "OTHER" => Some(LanguageCode::Other),
+            "HTTP" => Some(LanguageCode::Http),
+            "GO" => Some(LanguageCode::Go),
+            "PHP" => Some(LanguageCode::Php),
+            "OMS" => Some(LanguageCode::Oms),
+            _ => None,
         }
     }
 }
@@ -60,6 +123,12 @@ pub enum RequestCode {
     RegisterBroker = 103,
     UnregisterBroker = 104,
     GetTopicRouteInfo = 105,
+    /// Java: GET_ALL_TOPIC_LIST_FROM_NAMESERVER —— 管理接口
+    GetAllTopicList = 206,
+    /// Java: DELETE_TOPIC_IN_NAMESRV —— Namesrv 管理：删 topic 路由
+    DeleteTopicInNamesrv = 216,
+    /// Java: GET_TOPICS_BY_CLUSTER —— 按集群查 topic 列表
+    GetTopicsByCluster = 224,
 }
 
 impl RequestCode {
@@ -75,6 +144,9 @@ impl RequestCode {
             103 => Some(RequestCode::RegisterBroker),
             104 => Some(RequestCode::UnregisterBroker),
             105 => Some(RequestCode::GetTopicRouteInfo),
+            206 => Some(RequestCode::GetAllTopicList),
+            216 => Some(RequestCode::DeleteTopicInNamesrv),
+            224 => Some(RequestCode::GetTopicsByCluster),
             _ => None,
         }
     }
@@ -87,6 +159,9 @@ pub enum ResponseCode {
     Success = 0,
     SystemError = 1,
     SystemBusy = 2,
+    /// Java: REQUEST_CODE_NOT_SUPPORTED —— 无 processor 时的兜底响应码
+    ///（SYSTEM_ERROR 仅用于处理器异常路径，SYSTEM_BUSY 用于过载）
+    RequestCodeNotSupported = 3,
     FlushDiskTimeout = 10,
     SlaveNotAvailable = 11,
     MessageIllegal = 13,
@@ -227,5 +302,46 @@ mod tests {
         assert_eq!(ResponseCode::TopicNotExist as i32, 17);
         assert_eq!(ResponseCode::NoMessage as i32, 208, "Java 原文 NO_MESSAGE=208（旧值 19 是偏差）");
         assert_eq!(ResponseCode::MessageIllegal as i32, 13, "Java 原文 MESSAGE_ILLEGAL=13（旧值 12 是偏差）");
+        // RemotingSysResponseCode 4.9.2: SUCCESS=0, SYSTEM_ERROR=1, SYSTEM_BUSY=2,
+        // REQUEST_CODE_NOT_SUPPORTED=3
+        assert_eq!(ResponseCode::SystemError as i32, 1);
+        assert_eq!(ResponseCode::SystemBusy as i32, 2);
+        assert_eq!(
+            ResponseCode::RequestCodeNotSupported as i32,
+            3,
+            "无 processor 兜底必须是 REQUEST_CODE_NOT_SUPPORTED(3)，非 SYSTEM_ERROR(1)"
+        );
+    }
+
+    /// Java: LanguageCode 4.9.2 全 12 码；valueOf 未知码返回 null。
+    /// Rust 侧 Unknown(原字节) 必须原样透传 —— 9(GO) 再编码不得变成 1(CPP)。
+    #[test]
+    fn language_codes_match_java_values() {
+        let all = [
+            (LanguageCode::Java, 0u8),
+            (LanguageCode::Cpp, 1),
+            (LanguageCode::DotNet, 2),
+            (LanguageCode::Python, 3),
+            (LanguageCode::Delphi, 4),
+            (LanguageCode::Erlang, 5),
+            (LanguageCode::Ruby, 6),
+            (LanguageCode::Other, 7),
+            (LanguageCode::Http, 8),
+            (LanguageCode::Go, 9),
+            (LanguageCode::Php, 10),
+            (LanguageCode::Oms, 11),
+        ];
+        for (code, b) in all {
+            assert_eq!(code.to_byte(), b, "LanguageCode 字节值对齐 Java");
+            assert_eq!(LanguageCode::from_byte(b), code, "from_byte/to_byte 互逆");
+        }
+        // 未知码：Java valueOf → null；Rust 保留原始字节
+        assert_eq!(LanguageCode::from_byte(9), LanguageCode::Go, "9 是 GO 而非折叠值");
+        assert_eq!(LanguageCode::from_byte(200).to_byte(), 200, "未知语言字节必须原样透传");
+        assert_ne!(
+            LanguageCode::from_byte(9).to_byte(),
+            LanguageCode::Cpp.to_byte(),
+            "GO(9) 再编码不得错标为 CPP(1)"
+        );
     }
 }
