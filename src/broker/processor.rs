@@ -274,4 +274,50 @@ mod tests {
         assert_eq!(resp.code, ResponseCode::NoMessage as i32);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// Java: SendMessageProcessor#sendMessage —— producer 在 properties 串里带
+    /// DELAY=n（MessageClientExt.setDelayTimeLevel），broker 解析进消息属性，
+    /// CommitLog putMessage 的 Delay Delivery 改写接管：
+    /// 消息落盘进 SCHEDULE_TOPIC_XXXX/queueId=n-1，而非原 topic。
+    #[test]
+    fn send_delayed_message_lands_in_schedule_topic() {
+        let (ctx, dir) = ctx("delay");
+        let mut req = send_request("RealTopic", 3, b"delayed-via-network");
+        // Java: properties 串格式 "DELAY\u00013\u0002"（messageProperties2String）
+        req.set_ext_field("properties", "DELAY\u{0001}2");
+
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+
+        // 原 topic 不可拉（消息在 SCHEDULE topic 里）
+        let mut pull = RemotingCommand::create_request(RequestCode::PullMessage);
+        pull.set_ext_field("topic", "RealTopic");
+        pull.set_ext_field("queueId", "3");
+        pull.set_ext_field("queueOffset", "0");
+        let resp2 = pull_message_processor(&ctx, &pull);
+        assert_eq!(resp2.code, ResponseCode::NoMessage as i32, "原 topic 空");
+
+        // SCHEDULE topic 对应 level 队列可拉（delayLevel2QueueId(2)=1）
+        let mut spull = RemotingCommand::create_request(RequestCode::PullMessage);
+        spull.set_ext_field("topic", "SCHEDULE_TOPIC_XXXX");
+        spull.set_ext_field("queueId", "1");
+        spull.set_ext_field("queueOffset", "0");
+        let sresp = pull_message_processor(&ctx, &spull);
+        assert_eq!(sresp.code, ResponseCode::Success as i32);
+        let body = sresp.body.expect("SCHEDULE 消息体必须存在");
+        let len = i32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+        let dm = crate::common::message::MessageDecoder::decode(&body[..len]).unwrap();
+        assert_eq!(dm.topic, "SCHEDULE_TOPIC_XXXX");
+        assert_eq!(dm.queue_id, 1);
+        // REAL_TOPIC/REAL_QID 备份属性随消息落盘
+        assert_eq!(
+            dm.properties.get(crate::common::message::message_const::PROPERTY_REAL_TOPIC),
+            Some(&"RealTopic".to_string())
+        );
+        assert_eq!(
+            dm.properties.get(crate::common::message::message_const::PROPERTY_REAL_QUEUE_ID),
+            Some(&"3".to_string())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
