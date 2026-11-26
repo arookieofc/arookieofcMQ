@@ -189,12 +189,55 @@ impl MQClientAPIImpl {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0),
         );
+        // Java: processPullResponse —— new PullResultExt(..., response.getBody())；
+        // body 是逐条 MessageDecoder.encode 串接的消息流（broker 侧
+        // PullMessageProcessor 的编码约定，与本项目一致）
+        let msg_found_list = match response.body {
+            Some(body) if !body.is_empty() => {
+                let mut msgs = Vec::new();
+                let mut pos = 0usize;
+                while pos + 4 <= body.len() {
+                    let len =
+                        i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+                    if len == 0 || pos + len > body.len() {
+                        break; // 截断防御
+                    }
+                    if let Some(dm) =
+                        crate::common::message::MessageDecoder::decode(&body[pos..pos + len])
+                    {
+                        // DecodedMessage → MessageExt（Java: PullResult 的
+                        // List<MessageExt> 携带的正是这些解码字段）
+                        let mut message =
+                            crate::common::message::Message::new(&dm.topic, None, None, dm.body.clone());
+                        // Java: decode 还原的 properties 直接可用（含 UNIQ_KEY 等）
+                        message.properties = dm.properties.clone();
+                        message.flag = dm.flag;
+                        msgs.push(crate::common::message::MessageExt {
+                            message,
+                            queue_id: dm.queue_id,
+                            queue_offset: dm.queue_offset,
+                            commit_log_offset: dm.physical_offset,
+                            sys_flag: dm.sys_flag,
+                            born_timestamp: dm.born_timestamp,
+                            born_host: dm.born_host,
+                            store_timestamp: dm.store_timestamp,
+                            store_host: dm.store_host,
+                            reconsume_times: dm.reconsume_times,
+                            prepared_transaction_offset: dm.prepared_transaction_offset,
+                        });
+                    }
+                    pos += len;
+                }
+                msgs
+            }
+            _ => Vec::new(),
+        };
         Ok(PullResult {
             pull_status,
             next_begin_offset: next,
             min_offset: min,
             max_offset: max,
-            msg_found_list: Vec::new(), // body 解码见 pull_message_body
+            msg_found_list,
         })
     }
 
