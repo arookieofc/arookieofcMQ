@@ -197,11 +197,11 @@ impl CommitLog {
         };
         inner.message_ext.queue_offset = queue_offset;
 
-        // 定位写入文件（Java: checkMessageAndReturnSize + getLastMappedFile）。
-        // EndOfFile 时 Java 版回到 doAppend 外层循环 → 创建新文件重试一次。
-        // Java: putMessage 的 do-while —— EndOfFile 在同一次调用内滚动新文件重试，
-        // 因此对调用方而言结果几乎总是 Ok（无限循环由磁盘空间耗尽兜底）。
-        for _ in 0..100 {
+        // 定位写入文件（Java: putMessage 的 do-while）。
+        // Java 原文：END_OF_FILE 时 `getLastMappedFile(0)` 创建新文件后
+        // `break` 回循环体**重试一次**；第二次仍 END_OF_FILE（消息大于
+        // 整个空文件，前置尺寸检查已排除）即异常路径。对齐为 2 次尝试。
+        for _ in 0..2 {
             let max_offset = self.mapped_file_queue.get_max_offset();
             let mf = match self
                 .mapped_file_queue
@@ -242,15 +242,10 @@ impl CommitLog {
                     };
                 }
                 AppendMessageStatus::EndOfFile => {
-                    // Java: 返回 END_OF_FILE 后由外层循环创建新文件。
-                    // 此时末文件未满，max_offset 仍在旧文件内 → 必须按
-                    // "末文件起始 + 单文件大小" 定位下一个文件
-                    let next = match self.mapped_file_queue.get_last_mapped_file() {
-                        Some(f) => f.file_from_offset + f.file_size() as i64,
-                        None => max_offset + 1,
-                    };
-                    self.mapped_file_queue
-                        .get_last_mapped_file_by_offset(next, true);
+                    // Java: unlockMappedFile → getLastMappedFile(0) 创建新文件
+                    // → 重试。上一文件已由 append_message 写入 8 字节 BLANK
+                    // 记录并把 wrotePosition 推满（is_full=true）→
+                    // get_last_mapped_file_by_offset 依据 max_offset 定位到新文件
                     continue;
                 }
                 other => {
