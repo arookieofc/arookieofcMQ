@@ -51,6 +51,8 @@ impl LanguageCode {
 pub enum RequestCode {
     SendMessage = 10,
     PullMessage = 11,
+    /// Java: QUERY_CONSUMER_OFFSET —— ConsumerManageProcessor 分支
+    QueryConsumerOffset = 14,
     UpdateConsumerOffset = 15,
     HeartBeat = 34,
     UnregisterClient = 35,
@@ -65,6 +67,7 @@ impl RequestCode {
         match v {
             10 => Some(RequestCode::SendMessage),
             11 => Some(RequestCode::PullMessage),
+            14 => Some(RequestCode::QueryConsumerOffset),
             15 => Some(RequestCode::UpdateConsumerOffset),
             34 => Some(RequestCode::HeartBeat),
             35 => Some(RequestCode::UnregisterClient),
@@ -96,6 +99,8 @@ pub enum ResponseCode {
     /// Java: PULL_OFFSET_MOVED —— offset 非法 → PullStatus.OFFSET_ILLEGAL
     PullOffsetMoved = 21,
     SubscriptionNotExist = 24,
+    /// Java: QUERY_NOT_FOUND —— QUERY_CONSUMER_OFFSET 无记录
+    QueryNotFound = 22,
     NoMessage = 208,
 }
 
