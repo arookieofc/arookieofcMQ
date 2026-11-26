@@ -251,12 +251,12 @@ mod tests {
     #[test]
     fn send_message_rejects_invalid_topic() {
         let (ctx, dir) = ctx("topic_reject");
-        let mut req = send_request("bad$topic", 0, b"x");
+        let req = send_request("bad$topic", 0, b"x");
         let resp = send_message_processor(&ctx, &req);
         assert_eq!(resp.code, ResponseCode::SystemError as i32);
         assert!(resp.remark.unwrap().contains("illegal characters"));
 
-        let mut sched = send_request("SCHEDULE_TOPIC_XXXX", 0, b"x");
+        let sched = send_request("SCHEDULE_TOPIC_XXXX", 0, b"x");
         let resp2 = send_message_processor(&ctx, &sched);
         assert_eq!(resp2.code, ResponseCode::NoPermission as i32);
         assert!(resp2.remark.unwrap().contains("is forbidden"));
