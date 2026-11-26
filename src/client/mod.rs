@@ -12,9 +12,11 @@
 //! 这里由 `InProcessBroker` 桥接），保证接口签名与调用语义先行稳定。
 
 pub mod consumer;
+pub mod mq_client_api;
 pub mod producer;
 pub mod rebalance;
 
 pub use consumer::*;
+pub use mq_client_api::*;
 pub use producer::*;
 pub use rebalance::*;

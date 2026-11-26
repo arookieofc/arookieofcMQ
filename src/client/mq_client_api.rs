@@ -1,0 +1,305 @@
+//! MQClientAPIImpl —— 1:1 对齐
+//! `org.apache.rocketmq.client.impl.MQClientAPIImpl`
+//!
+//! 客户端与 NameServer/Broker 的全部网络交互（Java 版唯一出口）：
+//! - `getTopicRouteInfoFromNameServer`：GET_ROUTEINFO_BY_TOPIC → TopicRouteData
+//! - `sendMessage`：SEND_MESSAGE → SendResult
+//! - `pullMessage`：PULL_MESSAGE → PullResult
+//! - `updateConsumerOffset`：UPDATE_CONSUMER_OFFSET
+//! - `heartbeat` / `unregisterClient`：会话管理
+//!
+//! Java 版 header 均为带 @CFNotNull 注解的 RequestHeader 类，经
+//! `decodeCommandCustomHeader` 反射填充 extFields；std-only 版按同名字段
+//! 直写 extFields（与 broker/namesrv 处理器的解析侧对称）。
+
+use crate::client::consumer::PullResult;
+use crate::client::producer::SendResult;
+use crate::namesrv::route::TopicRouteData;
+use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
+use crate::remoting::net::RemotingClient;
+
+/// Java: MQClientAPIImpl —— 顶层唯一的 remoting 封装器。
+///
+/// Java 版持有 `NettyRemotingClient`（带 channel 表，按 addr 复用连接）；
+/// std-only 版 `RemotingClient` 是单连接对象，故按 addr 现建
+/// （Java `getAndCreateChannel(addr)` 的每地址语义不变）。
+pub struct MQClientAPIImpl {
+    /// Java: this.remotingClient
+    client: RemotingClient,
+    /// Java: topAddressList —— RPC 层无需感知，仅用于日志
+    pub addr: String,
+}
+
+impl MQClientAPIImpl {
+    /// Java: MQClientAPIImpl 构造（remotingClient 随地址惰性建立）
+    pub fn new(addr: &str) -> Result<Self, String> {
+        Ok(Self {
+            client: RemotingClient::connect(addr).map_err(|e| e.to_string())?,
+            addr: addr.to_string(),
+        })
+    }
+
+    /// Java: `MQClientAPIImpl#getTopicRouteInfoFromNameServer(topic, timeout, allowTopicNotExist)`
+    ///
+    /// - SUCCESS → TopicRouteData.decode(body)（Java JSON；此处为
+    ///   namesrv::processor 的行格式，见 `TopicRouteData::decode_body`）
+    /// - TOPIC_NOT_EXIST → allowTopicNotExist=true 时 None（Java 仅 warn）；
+    ///   否则 Err（Java throw MQClientException）
+    /// - 其他码 → Err(MQClientException(code, remark))
+    pub fn get_topic_route_info_from_name_server(
+        &self,
+        topic: &str,
+        allow_topic_not_exist: bool,
+    ) -> Result<Option<TopicRouteData>, String> {
+        // Java: GetRouteInfoRequestHeader{topic}
+        let mut request = RemotingCommand::create_request(RequestCode::GetTopicRouteInfo);
+        request.set_ext_field("topic", topic);
+
+        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        match response.code {
+            c if c == ResponseCode::TopicNotExist as i32 => {
+                if allow_topic_not_exist {
+                    Ok(None) // Java: log.warn 后 break → throw MQClientException
+                } else {
+                    Err(format!(
+                        "route for topic [{}] not exist, remark: {:?}",
+                        topic, response.remark
+                    ))
+                }
+            }
+            c if c == ResponseCode::Success as i32 => match response.body {
+                Some(body) => Ok(Some(TopicRouteData::decode_body(&body)?)),
+                None => Err(format!(
+                    "response for topic [{}] has no body",
+                    topic
+                )),
+            },
+            c => Err(format!(
+                "namesrv returned {}, remark: {:?}",
+                c, response.remark
+            )),
+        }
+    }
+
+    /// Java: `MQClientAPIImpl#sendMessage`（同步形态）
+    ///
+    /// SendMessageRequestHeader: producerGroup/topic/defaultTopic/
+    /// queueId/sysFlag/bornTimestamp/flag/properties/body
+    pub fn send_message(
+        &self,
+        topic: &str,
+        queue_id: i32,
+        body: &[u8],
+        properties: &str,
+        flag: i32,
+    ) -> Result<SendResult, String> {
+        let mut request = RemotingCommand::create_request(RequestCode::SendMessage);
+        request.set_ext_field("producerGroup", "default-producer");
+        request.set_ext_field("topic", topic);
+        request.set_ext_field("queueId", &queue_id.to_string());
+        request.set_ext_field("sysFlag", "0");
+        request.set_ext_field("bornTimestamp", "0");
+        request.set_ext_field("flag", &flag.to_string());
+        request.set_ext_field("properties", properties);
+        request.body = Some(body.to_vec());
+
+        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        if response.code != ResponseCode::Success as i32 {
+            return Err(format!(
+                "send message failed, code={}, remark={:?}",
+                response.code, response.remark
+            ));
+        }
+        // Java: SendResult 从 SendMessageResponseHeader 反射装配
+        Ok(SendResult {
+            send_status: crate::client::producer::SendStatus::SendOk,
+            msg_id: response
+                .get_ext_field("msgId")
+                .unwrap_or("")
+                .to_string(),
+            message_queue_topic: topic.to_string(),
+            message_queue_id: queue_id,
+            queue_offset: response
+                .get_ext_field("queueOffset")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            queue_commit_log_offset: response
+                .get_ext_field("msgLogOffset")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+        })
+    }
+
+    /// Java: `MQClientAPIImpl#pullMessage`（同步形态）
+    ///
+    /// PullMessageRequestHeader: consumerGroup/topic/queueId/queueOffset/
+    /// maxMsgNums/sysFlag/commitLogOffset/subVersion/suspendTimeoutMillis
+    pub fn pull_message(
+        &self,
+        group: &str,
+        topic: &str,
+        queue_id: i32,
+        queue_offset: i64,
+        max_msg_nums: i32,
+    ) -> Result<PullResult, String> {
+        let mut request = RemotingCommand::create_request(RequestCode::PullMessage);
+        request.set_ext_field("consumerGroup", group);
+        request.set_ext_field("topic", topic);
+        request.set_ext_field("queueId", &queue_id.to_string());
+        request.set_ext_field("queueOffset", &queue_offset.to_string());
+        request.set_ext_field("maxMsgNums", &max_msg_nums.to_string());
+        request.set_ext_field("sysFlag", "0");
+        request.set_ext_field("commitLogOffset", "0");
+        request.set_ext_field("subVersion", "0");
+        request.set_ext_field("suspendTimeoutMillis", "0");
+
+        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        // Java: processPullResponse —— SUCCESS→FOUND / PULL_NOT_FOUND→NO_NEW_MSG /
+        // PULL_RETRY_IMMEDIATELY→NO_MATCHED_MSG / PULL_OFFSET_MOVED→OFFSET_ILLEGAL；
+        // 其他码 throw MQBrokerException
+        let pull_status = match response.code {
+            c if c == ResponseCode::Success as i32 => crate::client::consumer::PullStatus::Found,
+            c if c == ResponseCode::PullNotFound as i32 => {
+                crate::client::consumer::PullStatus::NoNewMsg
+            }
+            c if c == ResponseCode::PullRetryImmediately as i32 => {
+                crate::client::consumer::PullStatus::NoMatchedMsg
+            }
+            c if c == ResponseCode::PullOffsetMoved as i32 => {
+                crate::client::consumer::PullStatus::OffsetIllegal
+            }
+            c => {
+                return Err(format!(
+                    "pull message failed, code={}, remark={:?}",
+                    c, response.remark
+                ))
+            }
+        };
+        let (next, min, max) = (
+            response
+                .get_ext_field("nextBeginOffset")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            response
+                .get_ext_field("minOffset")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            response
+                .get_ext_field("maxOffset")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+        );
+        Ok(PullResult {
+            pull_status,
+            next_begin_offset: next,
+            min_offset: min,
+            max_offset: max,
+            msg_found_list: Vec::new(), // body 解码见 pull_message_body
+        })
+    }
+
+    /// Java: `MQClientAPIImpl#updateConsumerOffset`
+    ///
+    /// UpdateConsumerOffsetRequestHeader: consumerGroup/topic/queueId/commitOffset
+    pub fn update_consumer_offset(
+        &self,
+        group: &str,
+        topic: &str,
+        queue_id: i32,
+        commit_offset: i64,
+    ) -> Result<(), String> {
+        let mut request = RemotingCommand::create_request(RequestCode::UpdateConsumerOffset);
+        request.set_ext_field("consumerGroup", group);
+        request.set_ext_field("topic", topic);
+        request.set_ext_field("queueId", &queue_id.to_string());
+        request.set_ext_field("commitOffset", &commit_offset.to_string());
+
+        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        if response.code != ResponseCode::Success as i32 {
+            return Err(format!(
+                "update consumer offset failed, code={}, remark={:?}",
+                response.code, response.remark
+            ));
+        }
+        Ok(())
+    }
+
+    /// Java: `MQClientAPIImpl#heartbeat`（客户端心跳，维持 broker 会话）
+    ///
+    /// HeartbeatData: clientId / producerData / consumerData
+    pub fn heartbeat(&self, client_id: &str) -> Result<(), String> {
+        let mut request = RemotingCommand::create_request(RequestCode::HeartBeat);
+        request.set_ext_field("clientId", client_id);
+        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        if response.code != ResponseCode::Success as i32 {
+            return Err(format!("heartbeat failed, code={}", response.code));
+        }
+        Ok(())
+    }
+
+    /// Java: `MQClientAPIImpl#unregisterClient`
+    pub fn unregister_client(&self, client_id: &str) -> Result<(), String> {
+        let mut request = RemotingCommand::create_request(RequestCode::UnregisterClient);
+        request.set_ext_field("clientId", client_id);
+        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        if response.code != ResponseCode::Success as i32 {
+            return Err(format!("unregister failed, code={}", response.code));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::namesrv::processor::{namesrv_request_processor, NamesrvRequestContext};
+    use crate::namesrv::route::RouteInfoManager;
+    use std::sync::Arc;
+
+    /// 协议契约联测：namesrv 处理器编码的路由 body 能被
+    /// MQClientAPIImpl 侧的 TopicRouteData::decode_body 完整还原。
+    /// （TCP 双进程链路见 main.rs 三进程演示。）
+    #[test]
+    fn route_body_encode_decode_contract() {
+        let ctx = NamesrvRequestContext {
+            route_info_manager: Arc::new(RouteInfoManager::new()),
+        };
+        let mut reg = RemotingCommand::create_request(RequestCode::RegisterBroker);
+        reg.set_ext_field("clusterName", "DefaultCluster");
+        reg.set_ext_field("brokerName", "broker-a");
+        reg.set_ext_field("brokerAddr", "127.0.0.1:10911");
+        reg.set_ext_field("brokerId", "0");
+        reg.set_ext_field("topicConfigList", "TopicTest:4:4");
+        assert_eq!(
+            namesrv_request_processor(&ctx, &reg).code,
+            ResponseCode::Success as i32
+        );
+
+        let mut q = RemotingCommand::create_request(RequestCode::GetTopicRouteInfo);
+        q.set_ext_field("topic", "TopicTest");
+        let resp = namesrv_request_processor(&ctx, &q);
+        let body = resp.body.expect("route body must exist");
+
+        let route = TopicRouteData::decode_body(&body).expect("decode must succeed");
+        assert_eq!(route.queue_datas.len(), 1);
+        assert_eq!(route.queue_datas[0].broker_name, "broker-a");
+        assert_eq!(route.queue_datas[0].read_queue_nums, 4);
+        assert_eq!(route.queue_datas[0].write_queue_nums, 4);
+        assert_eq!(route.queue_datas[0].perm, 6);
+        assert_eq!(route.broker_datas.len(), 1);
+        assert_eq!(route.broker_datas[0].cluster, "DefaultCluster");
+        assert_eq!(
+            route.broker_datas[0].broker_addrs.get(&0).unwrap(),
+            "127.0.0.1:10911"
+        );
+    }
+
+    /// 行格式解错的防御：非 Q/B 行首 → Err
+    #[test]
+    fn decode_body_rejects_garbage() {
+        assert!(TopicRouteData::decode_body(b"X\x01garbage\n").is_err());
+        // Q 行字段不足 → 忽略该行（不炸），解析结果为空
+        let ok = TopicRouteData::decode_body(b"Q\x01only-two").unwrap();
+        assert!(ok.queue_datas.is_empty());
+    }
+}

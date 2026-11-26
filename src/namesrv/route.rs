@@ -74,6 +74,63 @@ pub struct TopicRouteData {
     pub broker_datas: Vec<BrokerData>,
 }
 
+impl TopicRouteData {
+    /// Java: `TopicRouteData.decode(body, TopicRouteData.class)` ——
+    /// JSON 反序列化。std-only 版解 `namesrv::processor` 的行格式
+    /// （`"Q\u{1}..." / "B\u{1}..."` 行，\u{1} 分隔字段），与编码侧对称。
+    pub fn decode_body(body: &[u8]) -> Result<Self, String> {
+        let text = String::from_utf8_lossy(body);
+        let mut data = TopicRouteData::default();
+        for line in text.lines() {
+            let line = line.trim_end_matches('\n');
+            if line.is_empty() {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\u{1}').collect();
+            match f.first() {
+                Some(&"Q") => {
+                    // brokerName / readQueueNums / writeQueueNums / perm /
+                    // topicSysFlag / queueId（编码侧顺序）
+                    if f.len() >= 7 {
+                        data.queue_datas.push(QueueData {
+                            broker_name: f[1].to_string(),
+                            read_queue_nums: f[2].parse().map_err(|_| "bad readQueueNums")?,
+                            write_queue_nums: f[3].parse().map_err(|_| "bad writeQueueNums")?,
+                            perm: f[4].parse().map_err(|_| "bad perm")?,
+                            topic_sys_flag: f[5].parse().map_err(|_| "bad topicSysFlag")?,
+                            queue_id: f[6].parse().map_err(|_| "bad queueId")?,
+                        });
+                    }
+                }
+                Some(&"B") => {
+                    // cluster / brokerName / brokerAddrs（"id=addr,..."）
+                    if f.len() >= 4 {
+                        let mut broker_addrs = HashMap::new();
+                        for pair in f[3].split(',') {
+                            if pair.is_empty() {
+                                continue;
+                            }
+                            let mut it = pair.splitn(2, '=');
+                            if let (Some(id), Some(addr)) = (it.next(), it.next()) {
+                                if let Ok(id) = id.parse::<i64>() {
+                                    broker_addrs.insert(id, addr.to_string());
+                                }
+                            }
+                        }
+                        data.broker_datas.push(BrokerData {
+                            cluster: f[1].to_string(),
+                            broker_name: f[2].to_string(),
+                            broker_addrs,
+                        });
+                    }
+                }
+                _ => return Err(format!("bad route body line: {:?}", line)),
+            }
+        }
+        Ok(data)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RouteInfoManager —— 对齐 org.apache.rocketmq.namesrv.routeinfo.RouteInfoManager
 // ---------------------------------------------------------------------------
