@@ -285,11 +285,20 @@ impl RouteInfoManager {
         let mut queue_datas: Vec<QueueData> = per_broker.values().cloned().collect();
         queue_datas.sort_by(|a, b| a.broker_name.cmp(&b.broker_name));
 
+        // Java: brokerNameSet 逐个查 brokerAddrTable，命中才 foundBrokerData=true
         let mut broker_datas = Vec::new();
+        let mut found_broker_data = false;
         for q in &queue_datas {
             if let Some(b) = addr_table.get(&q.broker_name) {
                 broker_datas.push(b.clone());
+                found_broker_data = true;
             }
+        }
+        // Java: `if (foundBrokerData && foundQueueData) return topicRouteData;
+        //        return null;` —— QueueData 指向的 broker 全部不在
+        // brokerAddrTable 时返回 null（→ TOPIC_NOT_EXIST），而非空 broker 列表
+        if !found_broker_data {
+            return None;
         }
         Some(TopicRouteData {
             queue_datas,
@@ -452,6 +461,37 @@ mod tests {
         // broker-a 同地址只剩一个条目: 通过再次注册 slave 验证 master 可见
         let (_, r2) = mgr.register_broker_with_id("C1", "broker-a", 1, "10.0.0.1:10922", "", vec![]);
         assert_eq!(r2.master_addr, "10.0.0.1:10911", "升主后旧 slave ID 已被摘除, master 在位");
+    }
+
+    /// Java: pickupTopicRouteData —— foundBrokerData=false（QueueData 指向的
+    /// brokerName 不在 brokerAddrTable）→ 返回 null（TOPIC_NOT_EXIST）
+    #[test]
+    fn orphan_queue_data_without_broker_entry_returns_none() {
+        // tests 是 route.rs 内模块 → 可访问私有字段，直接注入
+        // 孤儿 QueueData（模拟 Java 里 brokerAddrTable 丢失但
+        // topicQueueTable 残留的异常态）
+        let mgr = RouteInfoManager::new();
+        {
+            let mut table = mgr.topic_queue_table.lock().unwrap();
+            table
+                .entry("OrphanTopic".to_string())
+                .or_default()
+                .insert(
+                    "ghost-broker".to_string(),
+                    QueueData {
+                        queue_id: 0,
+                        broker_name: "ghost-broker".to_string(),
+                        read_queue_nums: 4,
+                        write_queue_nums: 4,
+                        perm: 6,
+                        topic_sys_flag: 0,
+                    },
+                );
+        }
+        assert!(
+            mgr.get_route_info("OrphanTopic").is_none(),
+            "Java 原文: foundBrokerData=false → return null"
+        );
     }
 
     #[test]
