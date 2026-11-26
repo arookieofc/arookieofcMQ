@@ -8,8 +8,10 @@
 
 pub mod message;
 pub mod mix_all;
+pub mod perm_name;
 pub mod topic_validator;
 
 pub use message::*;
 pub use mix_all::*;
+pub use perm_name::*;
 pub use topic_validator::*;
