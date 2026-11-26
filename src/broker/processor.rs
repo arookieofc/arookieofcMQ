@@ -44,6 +44,20 @@ pub fn send_message_processor(
         return RemotingCommand::create_response(ResponseCode::MessageIllegal, request.opaque);
     }
 
+    // Java: msgCheck —— TopicValidator.validateTopic / isNotAllowedSendTopic
+    // （SendMessageProcessor#msgCheck 原文顺序：validateTopic 先于系统 topic 判定）
+    {
+        let mut check = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+        if !crate::common::topic_validator::validate_topic(&topic, &mut check)
+            || crate::common::topic_validator::is_not_allowed_send_topic_with_response(
+                &topic, &mut check,
+            )
+        {
+            check.opaque = request.opaque;
+            return check;
+        }
+    }
+
     // Java: 构造 MessageExtBrokerInner 交 store
     let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
     let mut ext = MessageExt::new(&topic, body, host);
@@ -229,6 +243,23 @@ mod tests {
         let req = send_request("", 0, b"x"); // 空 topic
         let resp = send_message_processor(&ctx, &req);
         assert_eq!(resp.code, ResponseCode::MessageIllegal as i32);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java: msgCheck —— TopicValidator 校验拒绝（非法字符 SYSTEM_ERROR /
+    /// SCHEDULE_TOPIC_XXXX NO_PERMISSION）
+    #[test]
+    fn send_message_rejects_invalid_topic() {
+        let (ctx, dir) = ctx("topic_reject");
+        let mut req = send_request("bad$topic", 0, b"x");
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert!(resp.remark.unwrap().contains("illegal characters"));
+
+        let mut sched = send_request("SCHEDULE_TOPIC_XXXX", 0, b"x");
+        let resp2 = send_message_processor(&ctx, &sched);
+        assert_eq!(resp2.code, ResponseCode::NoPermission as i32);
+        assert!(resp2.remark.unwrap().contains("is forbidden"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
