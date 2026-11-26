@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::commit_log::{CommitLog, MessageStoreConfig, PutMessageResult};
+use super::commit_log::{CommitLog, MessageStoreConfig};
 use super::consume_queue::ConsumeQueue;
 use crate::common::message::{MessageDecoder, MessageExt, MessageExtBrokerInner};
 
