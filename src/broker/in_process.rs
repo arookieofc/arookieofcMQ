@@ -66,6 +66,12 @@ impl InProcessBroker {
             crate::store::commit_log::PutMessageStatus::MessageSizeExceeded => {
                 Err("MESSAGE_SIZE_EXCEEDED".to_string())
             }
+            crate::store::commit_log::PutMessageStatus::MessageIllegal => {
+                Err("MESSAGE_ILLEGAL".to_string())
+            }
+            crate::store::commit_log::PutMessageStatus::PropertiesSizeExceeded => {
+                Err("PROPERTIES_SIZE_EXCEEDED".to_string())
+            }
             crate::store::commit_log::PutMessageStatus::EndOfFile => Err("END_OF_FILE".to_string()),
             crate::store::commit_log::PutMessageStatus::UnknownError => Err("UNKNOWN".to_string()),
         }

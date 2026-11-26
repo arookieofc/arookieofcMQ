@@ -319,6 +319,7 @@ mod tests {
             mapped_file_size_commit_log: 1024 * 64,
             mapped_file_size_consume_queue: 8,
             store_path_root_dir: dir.clone(),
+            ..Default::default()
         };
         let mut store = DefaultMessageStore::new(config);
         store.load().unwrap();
@@ -436,6 +437,7 @@ mod tests {
             mapped_file_size_commit_log: 1024 * 64,
             mapped_file_size_consume_queue: 8,
             store_path_root_dir: dir.clone(),
+            ..Default::default()
         };
         {
             let mut store = DefaultMessageStore::new(config.clone());

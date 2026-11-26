@@ -178,6 +178,7 @@ mod tests {
             mapped_file_size_commit_log: 1024 * 64,
             mapped_file_size_consume_queue: 8,
             store_path_root_dir: dir.clone(),
+            max_message_size: 1024 * 1024 * 4,
         };
         let mut store = DefaultMessageStore::new(config);
         store.load().unwrap();
