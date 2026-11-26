@@ -105,7 +105,7 @@ impl DefaultMessageStore {
                         .and_then(|n| n.to_str())
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0);
-                    let mut cq = ConsumeQueue::new(
+                    let cq = ConsumeQueue::new(
                         &topic,
                         queue_id,
                         &self.config.store_path_root_dir,
@@ -189,12 +189,20 @@ impl DefaultMessageStore {
                     Err(_) => break,
                 };
                 if let Some(msg) = MessageDecoder::decode(&raw) {
+                    // Java: DispatchRequest#tagsCode —— tag 字符串哈希
+                    // （与 MessageExtBrokerInner#tagsCode 同源；无 TAGS 属性时为 0）。
+                    // 索引单元第 3 个字段是 TAGSCODE_HASH，不是 queueOffset。
+                    let tags_code = msg
+                        .properties
+                        .get(crate::common::message::message_const::PROPERTY_TAGS)
+                        .map(|t| crate::common::message::tags_string_to_tags_code(t))
+                        .unwrap_or(0);
                     let cq = self.find_consume_queue(&msg.topic, msg.queue_id);
                     // Java: 重启后 reputFromOffset 恢复为 maxOffset，不重复分发；
                     // 等效检查——queueOffset < 已有单元数的消息已在盘上，跳过。
-                    let (already, tags_code) = {
+                    let already = {
                         let g = cq.lock().unwrap();
-                        (msg.queue_offset < g.max_offset_in_queue(), msg.queue_offset)
+                        msg.queue_offset < g.max_offset_in_queue()
                     };
                     if !already {
                         cq.lock()
@@ -281,6 +289,21 @@ impl DefaultMessageStore {
 
     /// Java: shutdown()（Java 版还会 flush + 通知清磁盘；std-only 版暂空）
     pub fn shutdown(&self) {}
+
+    /// Java: destroy() —— destroyLogics()（逐队列 ConsumeQueue#destroy()）
+    /// + commitLog.destroy()。从 consume_queue_table 取已建队列；
+    /// CommitLog 未暴露 destroy()（不改动既有文件），
+    /// 等价操作为删除 commitlog 目录。
+    pub fn destroy(&self) {
+        let table = self.consume_queue_table.lock().unwrap();
+        for queues in table.values() {
+            for cq in queues.values() {
+                cq.lock().unwrap().destroy();
+            }
+        }
+        drop(table);
+        let _ = std::fs::remove_dir_all(self.config.commit_log_store_path());
+    }
 }
 
 #[cfg(test)]
@@ -430,6 +453,56 @@ mod tests {
         assert_eq!(result.status, GetMessageStatus::Found);
         assert_eq!(result.msg_found_list.len(), 1);
         assert_eq!(result.msg_found_list[0].message.body, b"persist");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (g) 索引单元的 TAGSCODE_HASH 字段必须是 tag 字符串哈希
+    /// （Java: DispatchRequest#tagsCode → ConsumeQueue 单元第 3 字段），
+    /// 不得误写入 queueOffset。
+    #[test]
+    fn dispatch_writes_tag_hash_into_index_unit() {
+        let (store, dir) = store("tagscode");
+        for i in 0..2 {
+            let mut m = inner_msg("TopicG", 0, format!("tagged-{}", i).as_bytes());
+            store.put_message(&mut m);
+        }
+        store.dispatch_commit_log();
+
+        let cq = store.find_consume_queue("TopicG", 0);
+        let cq = cq.lock().unwrap();
+        let unit0 = cq.get_index_buffer(0).expect("索引单元 0 必须存在");
+        let unit1 = cq.get_index_buffer(1).expect("索引单元 1 必须存在");
+        // COMMITLOG_OFFSET 递增；SIZE 为消息字节数
+        assert_eq!(unit0.0, 0, "首条消息物理偏移为 0");
+        assert!(unit1.0 > unit0.0, "物理偏移必须递增");
+        assert!(unit0.1 > 0 && unit1.1 > 0, "SIZE 应为消息字节数");
+        // TAGSCODE_HASH：必须等于 "TagA" 的哈希，而非 queueOffset
+        // （回归：曾把 queueOffset 误写进 TAGSCODE 槽位）
+        let expected = crate::common::message::tags_string_to_tags_code("TagA");
+        assert_eq!(unit0.2, expected, "unit0 TAGSCODE_HASH 应为 tag 哈希");
+        assert_eq!(unit1.2, expected, "unit1 TAGSCODE_HASH 应为 tag 哈希");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (h) destroy() 删除索引文件与 commitlog 目录（Java: destroyLogics + commitLog.destroy）
+    #[test]
+    fn destroy_removes_store_files() {
+        let (store, dir) = store("destroy");
+        let mut m = inner_msg("TopicH", 0, b"gone");
+        store.put_message(&mut m);
+        store.dispatch_commit_log();
+
+        let unit_file = dir
+            .join("consumequeue")
+            .join("TopicH")
+            .join("0")
+            .join("00000000000000000000");
+        assert!(unit_file.exists());
+        assert!(dir.join("commitlog").exists());
+
+        store.destroy();
+        assert!(!unit_file.exists(), "索引文件应被删除");
+        assert!(!dir.join("commitlog").exists(), "commitlog 目录应被删除");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
