@@ -7,7 +7,9 @@
 //!   保持 client → broker → store 的调用链形状与 Java 一致。
 
 pub mod in_process;
+pub mod outer_api;
 pub mod processor;
 
 pub use in_process::*;
+pub use outer_api::*;
 pub use processor::*;
