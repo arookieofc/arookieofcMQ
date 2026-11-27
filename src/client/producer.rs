@@ -19,8 +19,14 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::hook::{
+    CheckForbiddenContext, CheckForbiddenHook, CommunicationMode, EndTransactionContext,
+    EndTransactionHook, SendMessageContext, SendMessageHook,
+};
 use super::mq_client_api::{EndTransactionSender, MQClientAPIImpl};
 use super::rebalance::MessageQueue;
+use super::trace::{AsyncTraceDispatcher, DispatcherType, EndTransactionTraceHookImpl,
+    SendMessageTraceHookImpl};
 use super::transaction::{
     LocalTransactionExecuter, LocalTransactionState, TransactionListener, TransactionSendResult,
 };
@@ -112,6 +118,15 @@ pub struct SendResult {
     pub queue_offset: i64,
     /// CommitLog 全局物理偏移
     pub queue_commit_log_offset: i64,
+    /// Java: `SendResult#regionId`（`SendMessageTraceHookImpl:76-80`
+    /// 双门之一；`None` = 未回填即跳过 trace，缺省 OFF 语义）。
+    pub region_id: Option<String>,
+    /// Java: `SendResult#traceOn`（`MessageClientIDSetter#getTraceOn` 解析口径；
+    /// `trace.rs::SendMessageTraceHookImpl` 双门之二）。
+    pub trace_on: bool,
+    /// Java: `SendResult#offsetMsgId`（`processSendResponse:684` 回填；
+    /// trace Pub 编码 `offset_msg_id` 槽位）。
+    pub offset_msg_id: String,
 }
 
 // SendKernelError —— sendKernelImpl 层异常分类
@@ -577,6 +592,15 @@ pub struct DefaultMQProducer {
     /// 存量；`:1251` 双空检查与 `:1286-1289` executer 为空回落均取自此处）。
     /// `TransactionMQProducer` 存量 listener 经此注入发送入口（见 `set_check_listener`）。
     check_listener: Mutex<Option<Arc<dyn TransactionListener>>>,
+    /// Java: `DefaultMQProducerImpl#checkForbiddenHookList`。
+    check_forbidden_hooks: Mutex<Vec<Arc<dyn CheckForbiddenHook>>>,
+    /// Java: `DefaultMQProducerImpl#sendMessageHookList`。
+    send_message_hooks: Mutex<Vec<Arc<dyn SendMessageHook>>>,
+    /// Java: `DefaultMQProducerImpl#endTransactionHookList`。
+    end_transaction_hooks: Mutex<Vec<Arc<dyn EndTransactionHook>>>,
+    /// Java: `DefaultMQProducer#traceDispatcher`（`enableMsgTrace=true` 时装配；
+    /// 缺省 `None` = trace OFF，`SendMessageTraceHookImpl` 未注册即零记录）。
+    trace_dispatcher: Mutex<Option<Arc<AsyncTraceDispatcher>>>,
     /// 进程内 broker 桥（remoting 层落地前的过渡形态）
     broker: Arc<crate::broker::in_process::InProcessBroker>,
 }
@@ -613,6 +637,10 @@ impl DefaultMQProducer {
             )),
             started: AtomicBool::new(false),
             check_listener: Mutex::new(None),
+            check_forbidden_hooks: Mutex::new(Vec::new()),
+            send_message_hooks: Mutex::new(Vec::new()),
+            end_transaction_hooks: Mutex::new(Vec::new()),
+            trace_dispatcher: Mutex::new(None),
             broker,
         }
     }
@@ -733,6 +761,168 @@ impl DefaultMQProducer {
         *self.check_listener.lock().unwrap() = Some(listener);
     }
 
+    // Wave D3 —— hook 注册与分发 + trace 门面
+    //
+    // 对齐 `DefaultMQProducerImpl#registerCheckForbiddenHook / hasCheckForbiddenHook /
+    // executeCheckForbiddenHook(:950-956)`、`registerSendMessageHook / hasSendMessageHook /
+    // executeSendMessageHookBefore(:962-972) / executeSendMessageHookAfter(:974-984)`、
+    // `registerEndTransactionHook / hasEndTransactionHook / executeEndTransactionHook(:990-1000) /
+    // doExecuteEndTransactionHook(:1002-1015)`（行号均为 tag 42df791
+    // `DefaultMQProducerImpl.java` 原文）。
+    //
+    // - checkForbidden 无 try/catch（首错直抛，调用方按 `MQClientException` 口径
+    //   进隔离重试，见 `send_kernel_impl` 注记）；send/end 逐钩子
+    //   `catch (Throwable)` 后继续（此处 `catch_unwind` 等价）；
+    // - `enableMsgTrace` 对齐 `DefaultMQProducer.java:243-261` 构造块
+    //   （`enableMsgTrace=true` 才建 dispatcher + 注册两个 trace 钩子，
+    //   初始化失败吞错；缺省 OFF）。
+
+    /// Java: `registerCheckForbiddenHook`（`DefaultMQProducerImpl.java:registerCheckForbiddenHook`）
+    pub fn register_check_forbidden_hook(&self, hook: Arc<dyn CheckForbiddenHook>) {
+        self.check_forbidden_hooks.lock().unwrap().push(hook);
+    }
+
+    /// Java: `hasCheckForbiddenHook`（`:946-948`）
+    pub fn has_check_forbidden_hook(&self) -> bool {
+        !self.check_forbidden_hooks.lock().unwrap().is_empty()
+    }
+
+    /// Java: `executeCheckForbiddenHook`（`:950-956`；无 try/catch，首 `Err` 直返）。
+    pub fn execute_check_forbidden_hook(&self, ctx: &CheckForbiddenContext) -> Result<(), String> {
+        for hook in self.check_forbidden_hooks.lock().unwrap().iter() {
+            hook.check_forbidden(ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Java: `registerSendMessageHook`
+    pub fn register_send_message_hook(&self, hook: Arc<dyn SendMessageHook>) {
+        self.send_message_hooks.lock().unwrap().push(hook);
+    }
+
+    /// Java: `hasSendMessageHook`
+    pub fn has_send_message_hook(&self) -> bool {
+        !self.send_message_hooks.lock().unwrap().is_empty()
+    }
+
+    /// Java: `executeSendMessageHookBefore`（`:962-972`；逐钩子吞错继续）。
+    pub fn execute_send_message_hook_before(&self, ctx: &mut SendMessageContext) {
+        for hook in self.send_message_hooks.lock().unwrap().iter() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.send_message_before(ctx);
+            }));
+        }
+    }
+
+    /// Java: `executeSendMessageHookAfter`（`:974-984`；逐钩子吞错继续）。
+    pub fn execute_send_message_hook_after(&self, ctx: &mut SendMessageContext) {
+        for hook in self.send_message_hooks.lock().unwrap().iter() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.send_message_after(ctx);
+            }));
+        }
+    }
+
+    /// Java: `registerEndTransactionHook`
+    pub fn register_end_transaction_hook(&self, hook: Arc<dyn EndTransactionHook>) {
+        self.end_transaction_hooks.lock().unwrap().push(hook);
+    }
+
+    /// Java: `hasEndTransactionHook`
+    pub fn has_end_transaction_hook(&self) -> bool {
+        !self.end_transaction_hooks.lock().unwrap().is_empty()
+    }
+
+    /// Java: `executeEndTransactionHook`（`:990-1000`；逐钩子吞错继续）。
+    pub fn execute_end_transaction_hook(&self, ctx: &EndTransactionContext) {
+        for hook in self.end_transaction_hooks.lock().unwrap().iter() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.end_transaction(ctx);
+            }));
+        }
+    }
+
+    /// Java: `doExecuteEndTransactionHook(msg, msgId, brokerAddr, state, fromCheck)`
+    /// （`:1002-1015`；`hasEndTransactionHook` 为空跳过）。
+    /// 偏差：`brokerAddr`（Java 为 `findBrokerAddressInPublish` 查到的地址）
+    /// 进程内无地址表，传逻辑 broker 名（`send_result.message_queue_broker_name`）。
+    pub fn do_execute_end_transaction_hook(
+        &self,
+        msg: &Message,
+        msg_id: &str,
+        broker_name: &str,
+        state: LocalTransactionState,
+        from_transaction_check: bool,
+    ) {
+        if !self.has_end_transaction_hook() {
+            return;
+        }
+        let ctx = EndTransactionContext {
+            producer_group: self.producer_group.clone(),
+            message: msg.clone(),
+            broker_addr: broker_name.to_string(),
+            msg_id: msg_id.to_string(),
+            transaction_id: msg
+                .get_property(message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default(),
+            transaction_state: state,
+            from_transaction_check,
+        };
+        self.execute_end_transaction_hook(&ctx);
+    }
+
+    /// Java: `DefaultMQProducer(namespace, group, rpcHook, enableMsgTrace,
+    /// customizedTraceTopic)` 构造块（`DefaultMQProducer.java:243-261`）的
+    /// trace 半段：建 `AsyncTraceDispatcher(PRODUCE)` + 注册
+    /// `SendMessageTraceHookImpl` / `EndTransactionTraceHookImpl`。
+    /// `setHostProducer(clientId)` 收敛为 `set_host_client_id(get_client_id())`
+    /// （`EndTransactionTraceHookImpl` 唯一用途，见该钩子注记）。
+    /// Java 外层 `try/catch (Throwable)` + error 日志：此处装配无 fallible 点，
+    /// 直接完成（`traceDispatcher` 即本字段）。
+    pub fn enable_msg_trace(&self, customized_trace_topic: Option<&str>) {
+        let dispatcher = Arc::new(AsyncTraceDispatcher::new(
+            &self.producer_group,
+            DispatcherType::Produce,
+            customized_trace_topic,
+        ));
+        dispatcher.set_host_client_id(&self.get_client_id());
+        self.register_send_message_hook(Arc::new(SendMessageTraceHookImpl::new(
+            Arc::clone(&dispatcher),
+        )));
+        self.register_end_transaction_hook(Arc::new(EndTransactionTraceHookImpl::new(
+            Arc::clone(&dispatcher),
+        )));
+        *self.trace_dispatcher.lock().unwrap() = Some(dispatcher);
+    }
+
+    /// trace dispatcher 投影（`flush`/`shutdown`/断言门用；`None` = OFF）。
+    pub fn trace_dispatcher(&self) -> Option<Arc<AsyncTraceDispatcher>> {
+        self.trace_dispatcher.lock().unwrap().clone()
+    }
+
+    /// trace 上报排空（`AsyncTraceDispatcher#flush` 调用方驱动口径；OFF 时 no-op）。
+    pub fn flush_trace(&self) -> Result<(), String> {
+        if let Some(d) = self.trace_dispatcher() {
+            return d.flush();
+        }
+        Ok(())
+    }
+
+    /// 当前线程可跨线程快照（async/batch 线程用；`Vec<Arc<..>>` 克隆廉价）。
+    /// 偏差：快照时复制列表（Java 持 live `ArrayList` 引用；发送中途注册的钩子
+    /// 对已快照发送不可见，文档至此）。
+    fn hook_snapshot(&self) -> SendHookSnapshot {
+        SendHookSnapshot {
+            producer_group: self.producer_group.clone(),
+            born_host: self.get_client_id(),
+            namespace: self.get_namespace(),
+            check_forbidden: self.check_forbidden_hooks.lock().unwrap().clone(),
+            send_hooks: self.send_message_hooks.lock().unwrap().clone(),
+        }
+    }
+
     /// Java: `DefaultMQProducer#setNamespace`（selector 面剥离/重挂用）。
     pub fn set_namespace(&self, namespace: &str) {
         *self.namespace.lock().unwrap() = namespace.to_string();
@@ -816,7 +1006,7 @@ impl DefaultMQProducer {
         // （L1162 `queueWithNamespace`；msg 前缀重挂从未发生，
         // finally L909-912 只做 `setTopic(withoutNamespace(...))` 剥离还原）。
         msg.topic = user_topic.clone();
-        let result = self.send_kernel_impl(msg, &namespaced_mq, remain);
+        let result = self.send_kernel_impl(msg, &namespaced_mq, remain, CommunicationMode::Sync);
         msg.topic = user_topic;
         // 偏差：Java `sendSelectImpl` 成功/失败后均不碰 `MQFaultStrategy`
         // （队列由用户选择器指定，不走故障规避）；此处同样不更新 fault 表。
@@ -898,7 +1088,9 @@ impl DefaultMQProducer {
         }
         // 线程只带快照（替换内核 + 桥引用 + 消息克隆），不借用 `self`
         //（Java `getAsyncSenderExecutor().submit(...)` 同为快照语义，L1204-1234）。
+        // Wave D3：钩子快照同行，线程内跑 `kernel_with_hooks`（ASYNC 口径）。
         let kernel_override = self.send_kernel_override.lock().unwrap().clone();
+        let hooks = self.hook_snapshot();
         let broker = self.broker.clone();
         std::thread::Builder::new()
             .name("rmq-select-async".to_string())
@@ -926,12 +1118,14 @@ impl DefaultMQProducer {
                 // 仅 mq 重挂（L1162）。选择器看到的永远是无 UNIQ 的用户态消息。
                 crate::common::message::set_uniq_id(&mut owned);
                 owned.topic = user_topic;
-                let result = Self::kernel_send_once(
+                let result = Self::kernel_with_hooks(
+                    &hooks,
                     &kernel_override,
                     &broker,
                     &mut owned,
                     &namespaced_mq,
                     remain,
+                    CommunicationMode::Async,
                 );
                 let mapped = result
                     .map_err(|e| Self::select_kernel_error(e, &namespaced_mq, begin))
@@ -1095,7 +1289,7 @@ impl DefaultMQProducer {
             }
             let remain = timeout_ms.saturating_sub(cost);
             let attempt_begin = now_ms();
-            match self.send_kernel_impl(msg, &mq, remain) {
+            match self.send_kernel_impl(msg, &mq, remain, CommunicationMode::Sync) {
                 Ok(result) => {
                     let rt = now_ms().saturating_sub(attempt_begin);
                     self.update_fault_item(&mq.broker_name, rt, false);
@@ -1175,15 +1369,78 @@ impl DefaultMQProducer {
     /// （`DefaultMQProducerImpl:864-878`）。
     /// - `timeout < costTimeSync` 即抛 `RemotingTooMuchRequestException("sendKernelImpl call timeout")`（L866-869）；
     /// - 偏差：进程内直连无 broker 地址表查找，`The broker[...] not exist` 分支（L914-916）不可达；
-    ///   无压缩/钩子/命名空间逻辑（remoting 落地后补齐），超时仅做前置熔断（无网络等待可掐）。
+    ///   无压缩逻辑（remoting 落地后补齐），超时仅做前置熔断（无网络等待可掐）。
+    /// - Wave D3：`mode` 区分 SYNC/ASYNC/ONEWAY（Java `communicationMode` 参数）；
+    ///   入口跑 `executeCheckForbiddenHook(:764-774)` + `executeSendMessageHookBefore(:776-794)`，
+    ///   出口（成功 + 三类异常各一处，`:885-907`）跑 `executeSendMessageHookAfter`。
+    ///   checkForbidden 否决（Java 抛 `MQClientException` 进 `sendDefaultImpl` 隔离重试，
+    ///   见 L625-630）收敛为 `SendKernelError::Remoting{kind: Other}`（同为隔离重试 +
+    ///   继续下一队列；`kind` 映射 `BROKER_NOT_EXIST_EXCEPTION`，与 `MQClientException`
+    ///   分支的 `check Forbidden / BROKER_NOT_EXIST` 口径同构）。
     fn send_kernel_impl(
         &self,
         msg: &mut Message,
         mq: &MessageQueue,
         timeout_remain_ms: u64,
+        mode: CommunicationMode,
     ) -> Result<SendResult, SendKernelError> {
+        let snapshot = self.hook_snapshot();
         let kernel = self.send_kernel_override.lock().unwrap().clone();
-        Self::kernel_send_once(&kernel, &self.broker, msg, mq, timeout_remain_ms)
+        Self::kernel_with_hooks(
+            &snapshot,
+            &kernel,
+            &self.broker,
+            msg,
+            mq,
+            timeout_remain_ms,
+            mode,
+        )
+    }
+
+    /// hook 包裹的单次内核发送（`send_kernel_impl` 的线程无关部；
+    /// async/batch 线程经 `SendHookSnapshot` 调用同一入口）。
+    ///
+    /// Java: `sendKernelImpl:764-774`（check，无吞错）/ `:776-794`（before）/
+    /// `:885-907`（after，成功 + 三类异常各一处）——此处三段一次装配。
+    fn kernel_with_hooks(
+        snapshot: &SendHookSnapshot,
+        kernel_override: &Option<SendKernel>,
+        broker: &Arc<crate::broker::in_process::InProcessBroker>,
+        msg: &mut Message,
+        mq: &MessageQueue,
+        timeout_remain_ms: u64,
+        mode: CommunicationMode,
+    ) -> Result<SendResult, SendKernelError> {
+        if snapshot.has_check_forbidden() {
+            let ctx = snapshot.check_context(msg, mq, mode);
+            if let Err(reason) = snapshot.execute_check_forbidden(&ctx) {
+                return Err(SendKernelError::Remoting {
+                    kind: RemotingKind::Other,
+                    reason,
+                });
+            }
+        }
+        let mut ctx_opt = snapshot
+            .has_send_hooks()
+            .then(|| snapshot.send_context(msg, mq, mode));
+        if let Some(ctx) = ctx_opt.as_mut() {
+            snapshot.execute_send_before(ctx);
+        }
+        let result = Self::kernel_send_once(
+            kernel_override,
+            broker,
+            msg,
+            mq,
+            timeout_remain_ms,
+        );
+        if let Some(ctx) = ctx_opt.as_mut() {
+            match &result {
+                Ok(send_result) => ctx.send_result = Some(send_result.clone()),
+                Err(e) => ctx.exception = Some(e.to_string()),
+            }
+            snapshot.execute_send_after(ctx);
+        }
+        result
     }
 
     /// 单次内核发送（`send_kernel_impl` 的 `&self` 无关部 + select-async 线程共享部）。
@@ -1242,6 +1499,8 @@ impl DefaultMQProducer {
         max_message_size: usize,
         timeout_ms: u64,
         begin_ms: u64,
+        snapshot: &SendHookSnapshot,
+        mode: CommunicationMode,
     ) -> Result<SendResult, SendError> {
         if let Err(reason) = check_message(msg, max_message_size) {
             return Err(SendError::Broker {
@@ -1274,12 +1533,15 @@ impl DefaultMQProducer {
         // Java mutates the caller's topic to the namespaced form on this path
         // (no restore); keep the mutation so stored topic == result queue topic.
         msg.topic = effective_topic;
-        Self::kernel_send_once(
+        // Wave D3：单队列面同样走 `sendKernelImpl` 钩子三段（Java `:1046-1053` 单次 SYNC/ASYNC/ONEWAY）。
+        Self::kernel_with_hooks(
+            snapshot,
             kernel_override,
             broker,
             msg,
             &namespaced_mq,
             timeout_ms.saturating_sub(cost),
+            mode,
         )
         .map_err(|e| Self::select_kernel_error(e, &namespaced_mq, begin_ms))
     }
@@ -1424,6 +1686,8 @@ impl DefaultMQProducer {
             self.max_message_size,
             timeout_ms,
             now_ms(),
+            &self.hook_snapshot(),
+            CommunicationMode::Sync,
         )
     }
 
@@ -1484,9 +1748,16 @@ impl DefaultMQProducer {
                 timeout_ms,
             });
         }
-        self.send_kernel_impl(msg, &mq, timeout_ms.saturating_sub(cost))
-            .map(|_| ())
-            .map_err(|e| Self::wrap_broker_unknown(Self::select_kernel_error(e, &mq, begin), false))
+        self.send_kernel_impl(
+            msg,
+            &mq,
+            timeout_ms.saturating_sub(cost),
+            CommunicationMode::Oneway,
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            Self::wrap_broker_unknown(Self::select_kernel_error(e, &mq, begin), false)
+        })
     }
 
     /// Java: `DefaultMQProducerImpl#send(Message, SendCallback)`
@@ -1532,6 +1803,7 @@ impl DefaultMQProducer {
         let retry_async = self.retry_times_when_send_async_failed;
         let retry_codes = self.retry_response_codes.clone();
         let max_size = self.max_message_size;
+        let hooks = self.hook_snapshot();
         std::thread::Builder::new()
             .name("rmq-default-async".to_string())
             .spawn(move || {
@@ -1545,6 +1817,8 @@ impl DefaultMQProducer {
                     max_size,
                     remain,
                     begin,
+                    &hooks,
+                    CommunicationMode::Async,
                 );
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mapped {
                     Ok(r) => callback.on_success(r),
@@ -1572,6 +1846,8 @@ impl DefaultMQProducer {
         max_message_size: usize,
         timeout_ms: u64,
         begin_ms: u64,
+        snapshot: &SendHookSnapshot,
+        mode: CommunicationMode,
     ) -> Result<SendResult, SendError> {
         if let Err(reason) = check_message(msg, max_message_size) {
             return Err(SendError::Broker {
@@ -1598,12 +1874,14 @@ impl DefaultMQProducer {
                     timeout_ms,
                 });
             }
-            match Self::kernel_send_once(
+            match Self::kernel_with_hooks(
+                snapshot,
                 kernel_override,
                 broker,
                 msg,
                 mq,
                 timeout_ms.saturating_sub(cost),
+                mode,
             ) {
                 Ok(result) => return Ok(result),
                 Err(SendKernelError::Broker { code, reason }) => {
@@ -1688,6 +1966,7 @@ impl DefaultMQProducer {
         let kernel_override = self.send_kernel_override.lock().unwrap().clone();
         let broker = self.broker.clone();
         let max_size = self.max_message_size;
+        let hooks = self.hook_snapshot();
         std::thread::Builder::new()
             .name("rmq-single-async".to_string())
             .spawn(move || {
@@ -1700,6 +1979,8 @@ impl DefaultMQProducer {
                     max_size,
                     remain,
                     begin,
+                    &hooks,
+                    CommunicationMode::Async,
                 )
                 .map_err(|e| Self::wrap_broker_unknown(e, true));
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mapped {
@@ -1813,6 +2094,7 @@ impl DefaultMQProducer {
         max_size: usize,
         timeout_ms: u64,
         begin_ms: u64,
+        snapshot: &SendHookSnapshot,
     ) -> Result<SendResult, SendError> {
         if msgs.is_empty() {
             return Err(SendError::Broker {
@@ -1840,6 +2122,8 @@ impl DefaultMQProducer {
                     max_size,
                     remain,
                     begin_ms,
+                    snapshot,
+                    CommunicationMode::Async,
                 ),
                 None => Self::default_async_send(
                     kernel_override,
@@ -1851,6 +2135,8 @@ impl DefaultMQProducer {
                     max_size,
                     remain,
                     begin_ms,
+                    snapshot,
+                    CommunicationMode::Async,
                 ),
             }?;
             // SYNC-path `retryAnotherBrokerWhenNotStoreOK` has no async
@@ -1900,6 +2186,7 @@ impl DefaultMQProducer {
         let retry_async = self.retry_times_when_send_async_failed;
         let retry_codes = self.retry_response_codes.clone();
         let max_size = self.max_message_size;
+        let hooks = self.hook_snapshot();
         std::thread::Builder::new()
             .name("rmq-batch-async".to_string())
             .spawn(move || {
@@ -1915,6 +2202,7 @@ impl DefaultMQProducer {
                     max_size,
                     remain,
                     begin,
+                    &hooks,
                 );
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mapped {
                     Ok(r) => callback.on_success(r),
@@ -2549,6 +2837,16 @@ fn end_transaction(
     }
     // Java :1372。
     let remark = exception.map(|e| format!("executeLocalTransactionBranch exception: {}", e));
+    // Java :1368（`doExecuteEndTransactionHook(msg, sendResult.getMsgId(), brokerAddr,
+    // localTransactionState, false)`），此处经 `do_execute_end_transaction_hook`
+    //（`hasEndTransactionHook` 空跳过；trace `EndTransactionTraceHookImpl` 即注册于此）。
+    self.do_execute_end_transaction_hook(
+        msg,
+        &send_result.msg_id,
+        &send_result.message_queue_broker_name,
+        local_state,
+        false,
+    );
     // Java :1373-1374（无 hook 基础设施，doExecuteEndTransactionHook 略去——
     // 与回查面 process_transaction_state 同口径）。
     self.end_sender.lock().unwrap().end_transaction_oneway(
@@ -2557,6 +2855,118 @@ fn end_transaction(
         remark.as_deref(),
     )
 }
+}
+
+/// 发送核钩子快照（`send_kernel_impl` 的 `&self` 无关部 + async/batch
+/// 线程共享部；`Clone` 后跨线程，Java 口径 async 线程本就只带快照，
+/// 见 `kernel_send_once` 注记）。
+#[derive(Clone, Default)]
+pub struct SendHookSnapshot {
+    /// Java: `defaultMQProducer.getProducerGroup()`（before/after 上下文装配用）
+    pub producer_group: String,
+    /// Java: `defaultMQProducer.getClientIP()`（`bornHost` 槽位；进程内取 clientId，见装配点注）
+    pub born_host: String,
+    /// Java: `defaultMQProducer.getNamespace()`（上下文 `namespace` 槽位）
+    pub namespace: String,
+    /// `checkForbiddenHookList` 快照
+    pub check_forbidden: Vec<Arc<dyn CheckForbiddenHook>>,
+    /// `sendMessageHookList` 快照
+    pub send_hooks: Vec<Arc<dyn SendMessageHook>>,
+}
+
+impl SendHookSnapshot {
+    /// 空快照（钩子恒空；单测默认口径）。
+    pub fn empty(group: &str) -> Self {
+        Self {
+            producer_group: group.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Java: `hasCheckForbiddenHook` 快照口径
+    pub fn has_check_forbidden(&self) -> bool {
+        !self.check_forbidden.is_empty()
+    }
+
+    /// Java: `hasSendMessageHook` 快照口径
+    pub fn has_send_hooks(&self) -> bool {
+        !self.send_hooks.is_empty()
+    }
+
+    /// Java: `executeCheckForbiddenHook(:950-956)` 快照口径（无吞错，首 `Err` 直返）。
+    pub fn execute_check_forbidden(&self, ctx: &CheckForbiddenContext) -> Result<(), String> {
+        for hook in &self.check_forbidden {
+            hook.check_forbidden(ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Java: `executeSendMessageHookBefore(:962-972)` 快照口径（逐钩子吞错）。
+    pub fn execute_send_before(&self, ctx: &mut SendMessageContext) {
+        for hook in &self.send_hooks {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.send_message_before(ctx);
+            }));
+        }
+    }
+
+    /// Java: `executeSendMessageHookAfter(:974-984)` 快照口径（逐钩子吞错）。
+    pub fn execute_send_after(&self, ctx: &mut SendMessageContext) {
+        for hook in &self.send_hooks {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.send_message_after(ctx);
+            }));
+        }
+    }
+
+    /// `sendKernelImpl:764-794` 上下文装配（check + before 共用；`sendResult/exception`
+    /// 由 after 前回填）。`msg` 克隆入上下文（Java 持 live 引用，
+    /// 钩子对消息本体的改动此处不可见，偏差见模块头）。
+    pub fn send_context(
+        &self,
+        msg: &Message,
+        mq: &MessageQueue,
+        mode: CommunicationMode,
+    ) -> SendMessageContext {
+        SendMessageContext {
+            producer_group: self.producer_group.clone(),
+            message: msg.clone(),
+            mq: mq.clone(),
+            broker_addr: mq.broker_name.clone(),
+            born_host: self.born_host.clone(),
+            communication_mode: mode,
+            send_result: None,
+            exception: None,
+            mq_trace_context: None,
+            props: None,
+            producer: Some(self.producer_group.clone()),
+            msg_type: SendMessageContext::classify_msg_type(msg),
+            namespace: self.namespace.clone(),
+        }
+    }
+
+    /// `CheckForbiddenContext` 装配（`sendKernelImpl:764-774`）。
+    /// 偏差：`nameSrvAddr`（Java `getNamesrvAddr()`）进程内无注册中心，置空；
+    /// `brokerAddr` 取逻辑 broker 名（无地址表）；`unitMode` 无此模式，恒 false。
+    pub fn check_context(
+        &self,
+        msg: &Message,
+        mq: &MessageQueue,
+        mode: CommunicationMode,
+    ) -> CheckForbiddenContext {
+        CheckForbiddenContext {
+            name_srv_addr: String::new(),
+            group: self.producer_group.clone(),
+            message: msg.clone(),
+            mq: mq.clone(),
+            broker_addr: mq.broker_name.clone(),
+            communication_mode: mode,
+            send_result: None,
+            exception: None,
+            arg: None,
+            unit_mode: false,
+        }
+    }
 }
 
 /// `catch_unwind` 载荷可读化（Java 侧 `e.toString()`；透传 panic 消息，
@@ -3387,7 +3797,12 @@ impl DefaultMQProducer {
         let future = Arc::new(RequestResponseFuture::new(&correlation_id, timeout_ms, None));
         RequestFutureTable::put(&correlation_id, future.clone());
         let cost = now_ms().saturating_sub(begin);
-        match self.send_kernel_impl(msg, mq, timeout_ms.saturating_sub(cost)) {
+        match self.send_kernel_impl(
+            msg,
+            mq,
+            timeout_ms.saturating_sub(cost),
+            CommunicationMode::Sync,
+        ) {
             Ok(_) => future.set_send_request_ok(true),
             Err(e) => {
                 future.set_send_request_ok(false);
@@ -3421,7 +3836,12 @@ impl DefaultMQProducer {
             Arc::new(RequestResponseFuture::new(&correlation_id, timeout_ms, Some(callback)));
         RequestFutureTable::put(&correlation_id, future.clone());
         let cost = now_ms().saturating_sub(begin);
-        match self.send_kernel_impl(&mut owned, mq, timeout_ms.saturating_sub(cost)) {
+        match self.send_kernel_impl(
+            &mut owned,
+            mq,
+            timeout_ms.saturating_sub(cost),
+            CommunicationMode::Async,
+        ) {
             Ok(_) => future.set_send_request_ok(true),
             Err(e) => {
                 future.set_cause(e.to_string());
@@ -3504,6 +3924,10 @@ mod tests {
             message_queue_id: mq.queue_id,
             queue_offset: 0,
             queue_commit_log_offset: 0,
+            // 测试内核：trace 门恒关（见上批量替换注记）。
+            region_id: None,
+            trace_on: false,
+            offset_msg_id: String::new(),
         }
     }
 
@@ -3921,6 +4345,11 @@ mod tests {
                 message_queue_id: mq.queue_id,
                 queue_offset: 0,
                 queue_commit_log_offset: 0,
+                // 测试内核：trace 门恒关（`region_id: None` 即跳过；
+                // 见 `trace::SendMessageTraceHookImpl` 双门注记）。
+                region_id: None,
+                trace_on: false,
+                offset_msg_id: String::new(),
             })
         })));
         let mut msg = select_msg("tp-a4");
@@ -3971,6 +4400,11 @@ mod tests {
                 message_queue_id: mq.queue_id,
                 queue_offset: 0,
                 queue_commit_log_offset: 0,
+                // 测试内核：trace 门恒关（`region_id: None` 即跳过；
+                // 见 `trace::SendMessageTraceHookImpl` 双门注记）。
+                region_id: None,
+                trace_on: false,
+                offset_msg_id: String::new(),
             })
         })));
         let mut msg = select_msg("tp-a4");
@@ -4005,6 +4439,11 @@ mod tests {
                 message_queue_id: mq.queue_id,
                 queue_offset: 0,
                 queue_commit_log_offset: 0,
+                // 测试内核：trace 门恒关（`region_id: None` 即跳过；
+                // 见 `trace::SendMessageTraceHookImpl` 双门注记）。
+                region_id: None,
+                trace_on: false,
+                offset_msg_id: String::new(),
             })
         })));
         let mut msg = select_msg("tp-a4");
@@ -4463,6 +4902,10 @@ mod tests {
                 message_queue_id: mq.queue_id,
                 queue_offset: 7,
                 queue_commit_log_offset: 71,
+                // 测试内核：trace 门恒关（见批量替换注记）。
+                region_id: None,
+                trace_on: false,
+                offset_msg_id: String::new(),
             })
         })));
         let mut msg = test_msg();
@@ -5546,6 +5989,11 @@ mod request_reply_tests {
                 message_queue_id: mq.queue_id,
                 queue_offset: 0,
                 queue_commit_log_offset: 0,
+                // 测试内核：trace 门恒关（`region_id: None` 即跳过；
+                // 见 `trace::SendMessageTraceHookImpl` 双门注记）。
+                region_id: None,
+                trace_on: false,
+                offset_msg_id: String::new(),
             })
         })));
         let mut big = Message::new("tp-a4", None, None, vec![0u8; 8]);

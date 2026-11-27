@@ -312,6 +312,15 @@ pub struct DefaultMQPushConsumer {
     /// Java: `consumeTimestamp`（`DefaultMQPushConsumer.java:134`，now-30min；
     /// 格式门见 `start_checked`）。
     consume_timestamp: Mutex<String>,
+    /// Java: `consumeMessageHookList`（`DefaultMQPushConsumerImpl.java:102`）。
+    consume_message_hooks: Mutex<Vec<Arc<dyn ConsumeMessageHook>>>,
+    /// Java: `filterMessageHookList`（`DefaultMQPushConsumerImpl.java:101`；
+    /// `start` 时整体交给 `pullAPIWrapper` 的只有 push 运行面需要时——本树
+    /// `pull_and_consume` 不经过 wrapper，列表在此保留供注册面 parity）。
+    filter_message_hooks: Mutex<Vec<Arc<dyn FilterMessageHook>>>,
+    /// Java: `traceDispatcher`（门面 `DefaultMQPushConsumer.java:284`；
+    /// `None` = trace OFF 缺省；`enable_msg_trace` 建 CONSUME dispatcher）。
+    trace_dispatcher: Mutex<Option<Arc<AsyncTraceDispatcher>>>,
 }
 
 impl DefaultMQPushConsumer {
@@ -336,12 +345,92 @@ impl DefaultMQPushConsumer {
             client_api: Mutex::new(None),
             allocate_strategy: Mutex::new(Arc::new(AllocateAveragely)),
             consume_timestamp: Mutex::new(default_consume_timestamp()),
+            consume_message_hooks: Mutex::new(Vec::new()),
+            filter_message_hooks: Mutex::new(Vec::new()),
+            trace_dispatcher: Mutex::new(None),
         }
     }
 
     /// Java: registerMessageListener
     pub fn register_message_listener(&self, listener: MessageListenerConcurrently) {
         *self.listener.lock().unwrap() = Some(Arc::from(listener));
+    }
+
+    // Wave D3 hook 面 —— 对齐 `DefaultMQPushConsumerImpl.java:101-102/126-155` 与
+    // `ConsumeMessageConcurrentlyService.java:371-380/416-431`：
+    // - `registerConsumeMessageHook`（ADD；`:126-129`）/ `hasHook`（`:...` consume 版）/
+    //   `executeHookBefore/After`（逐钩子 `catch (Throwable)` 后继续，此处
+    //   `catch_unwind` 等价）；
+    // - `registerFilterMessageHook`（ADD；`:152-155`；与 `PullAPIWrapper` 的整体替换不同）；
+    // - `enableMsgTrace` 对齐门面全参构造 `enableMsgTrace` 半段
+    //   （`DefaultMQPushConsumer.java:392-404`）。
+
+    /// Java: `registerConsumeMessageHook`（`DefaultMQPushConsumerImpl.java:126-129`）。
+    pub fn register_consume_message_hook(&self, hook: Arc<dyn ConsumeMessageHook>) {
+        self.consume_message_hooks.lock().unwrap().push(hook);
+    }
+
+    /// Java: `hasHook`（consume 版）。
+    pub fn has_consume_message_hook(&self) -> bool {
+        !self.consume_message_hooks.lock().unwrap().is_empty()
+    }
+
+    /// Java: `executeHookBefore`（逐钩子吞错继续）。
+    pub fn execute_consume_hook_before(&self, ctx: &mut ConsumeMessageContext) {
+        for hook in self.consume_message_hooks.lock().unwrap().iter() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                hook.consume_message_before(ctx);
+            }));
+        }
+    }
+
+    /// Java: `executeHookAfter`（逐钩子吞错继续）。
+    pub fn execute_consume_hook_after(&self, ctx: &mut ConsumeMessageContext) {
+        for hook in self.consume_message_hooks.lock().unwrap().iter() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                hook.consume_message_after(ctx);
+            }));
+        }
+    }
+
+    /// Java: `registerFilterMessageHook`（`DefaultMQPushConsumerImpl.java:152-155`；
+    /// ADD 语义）。
+    pub fn register_filter_message_hook(&self, hook: Arc<dyn FilterMessageHook>) {
+        self.filter_message_hooks.lock().unwrap().push(hook);
+    }
+
+    /// trace 上报排空（`AsyncTraceDispatcher#flush` 调用方驱动口径；OFF 时 no-op）。
+    pub fn flush_trace(&self) -> Result<(), String> {
+        if let Some(d) = self.trace_dispatcher.lock().unwrap().clone() {
+            return d.flush();
+        }
+        Ok(())
+    }
+
+    /// trace dispatcher 投影（`flush`/断言门用；`None` = OFF）。
+    pub fn trace_dispatcher(&self) -> Option<Arc<AsyncTraceDispatcher>> {
+        self.trace_dispatcher.lock().unwrap().clone()
+    }
+
+    /// Java: 门面全参构造 `enableMsgTrace` 半段
+    /// （`DefaultMQPushConsumer.java:392-404`）：建 CONSUME dispatcher +
+    /// 注册 `ConsumeMessageTraceHookImpl`（初始化失败吞错；缺省 OFF，
+    /// 既有 `pull_and_consume` 行为不变）。
+    ///
+    /// 偏差：`dispatcher.setHostConsumer(impl)` 无 Rust 对应——tag 当面 grep 证实
+    /// `ConsumeMessageTraceHookImpl` 从不读取 host（仅 `EndTransactionTraceHookImpl:66`
+    /// 读 `hostProducer.clientId`），故省略（producer 面 `set_host_client_id`
+    /// 仅 end-transaction 钩子需要）。
+    pub fn enable_msg_trace(&self, customized_trace_topic: Option<&str>) {
+        let dispatcher = Arc::new(AsyncTraceDispatcher::new(
+            &self.consumer_group,
+            DispatcherType::Consume,
+            customized_trace_topic,
+        ));
+        self.register_consume_message_hook(Arc::new(ConsumeMessageTraceHookImpl::new(
+            Arc::clone(&dispatcher),
+        )));
+        *self.trace_dispatcher.lock().unwrap() = Some(dispatcher);
     }
 
     /// Java: start() —— checkConfig + 订阅复制（%RETRY%）+ 状态机推进。
@@ -369,6 +458,20 @@ impl DefaultMQPushConsumer {
 
     /// Java: PullAPIWrapper#pullDefaultImpl —— 拉取并立即回调监听器（push 语义）。
     ///
+    /// Wave D3：在监听器调用前后跑 consume hook
+    /// （`ConsumeMessageConcurrentlyService.java:371-380` before 段 /
+    /// `:416-431` after 段）：
+    /// - before：`{group, mq, msgs, success=false}` + 空 props（Java `:376` 同形）；
+    /// - 监听器 `catch_unwind`（Java `catch (Throwable) → hasException` 同形）；
+    /// - after 前 `props[CONSUME_CONTEXT_TYPE]=returnType.name()`（Java `:419-421`；
+    ///   本树监听器无 `ConsumeConcurrentlyStatus` 返回：成功 `SUCCESS`，panic
+    ///   `EXCEPTION`，墙钟超 `consumeTimeout` `TIME_OUT`）+ `status/success`
+    ///   （成功 `CONSUME_SUCCESS/true`，panic `RECONSUME_LATER/false`，
+    ///   Java 空 status 回落同形）+ after。
+    ///
+    /// panic 时跳过进度提交（Java `processConsumeResult` 非 SUCCESS 不推位点同形）；
+    /// 无 hook 路径行为不变（trace 缺省 OFF）。
+    ///
     /// 返回 PullResult 供测试/展示使用。
     pub fn pull_and_consume(&self, topic: &str, queue_id: i32, max_nums: i32) -> PullResult {
         // 1. 读消费进度（无记录 → 0，Java: readOffset 无值时用 MIN_OFFSET）
@@ -380,15 +483,79 @@ impl DefaultMQPushConsumer {
 
         // 3. 回调 + 推进进度（Java: 在 ConsumeMessageService 成功后 updateOffset）
         if result.pull_status == PullStatus::Found && !result.msg_found_list.is_empty() {
-            if let Some(listener) = self.listener.lock().unwrap().as_ref() {
-                listener(&result.msg_found_list);
+            let hooked = self.has_consume_message_hook();
+            let mut hook_ctx = if hooked {
+                Some(ConsumeMessageContext {
+                    consumer_group: self.consumer_group.clone(),
+                    msg_list: result.msg_found_list.clone(),
+                    mq: MessageQueue {
+                        topic: topic.to_string(),
+                        broker_name: String::new(),
+                        queue_id,
+                    },
+                    success: false,
+                    status: None,
+                    mq_trace_context: None,
+                    props: Some(HashMap::new()),
+                    // 无命名空间传输，置空（hook 面注记）。
+                    namespace: String::new(),
+                })
+            } else {
+                None
+            };
+            if let Some(ctx) = hook_ctx.as_mut() {
+                self.execute_consume_hook_before(ctx);
             }
-            self.offset_store.update_offset(
-                &self.consumer_group,
-                topic,
-                queue_id,
-                result.next_begin_offset,
-            );
+            let begin = crate::client::process_queue::now_millis();
+            let mut has_exception = false;
+            if let Some(listener) = self.listener.lock().unwrap().as_ref() {
+                if catch_unwind(AssertUnwindSafe(|| listener(&result.msg_found_list)))
+                    .is_err()
+                {
+                    has_exception = true;
+                }
+            }
+            let consume_rt = crate::client::process_queue::now_millis() - begin;
+            let return_type = if has_exception {
+                ConsumeReturnType::Exception
+            } else if consume_rt
+                >= self.consumer_config.lock().unwrap().consume_timeout_minutes as i64 * 60 * 1000
+            {
+                ConsumeReturnType::TimeOut
+            } else {
+                ConsumeReturnType::Success
+            };
+            if let Some(ctx) = hook_ctx.as_mut() {
+                if let Some(props) = ctx.props.as_mut() {
+                    props.insert(
+                        CONSUME_CONTEXT_TYPE.to_string(),
+                        match return_type {
+                            ConsumeReturnType::Success => "SUCCESS",
+                            ConsumeReturnType::TimeOut => "TIME_OUT",
+                            ConsumeReturnType::Exception => "EXCEPTION",
+                            ConsumeReturnType::ReturnNull => "RETURNNULL",
+                            ConsumeReturnType::Failed => "FAILED",
+                        }
+                        .to_string(),
+                    );
+                }
+                if has_exception {
+                    ctx.status = Some("RECONSUME_LATER".to_string());
+                    ctx.success = false;
+                } else {
+                    ctx.status = Some("CONSUME_SUCCESS".to_string());
+                    ctx.success = true;
+                }
+                self.execute_consume_hook_after(ctx);
+            }
+            if !has_exception {
+                self.offset_store.update_offset(
+                    &self.consumer_group,
+                    topic,
+                    queue_id,
+                    result.next_begin_offset,
+                );
+            }
         }
         result
     }
@@ -416,12 +583,17 @@ use std::sync::mpsc::{channel, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::client::hook::{
+    ConsumeMessageContext, ConsumeMessageHook, ConsumeReturnType, FilterMessageContext,
+    FilterMessageHook, CONSUME_CONTEXT_TYPE,
+};
 use crate::client::process_queue::{ProcessQueue, PULL_MAX_IDLE_TIME_MILLIS};
 use crate::client::rebalance::{
     AllocateAveragely, AllocateMessageQueueStrategy, ConsumeFromWhere, DelayedPullRequest,
     MessageModel, MessageQueue, PullRequest, SubscriptionData,
     PULL_TIME_DELAY_MILLS_WHEN_EXCEPTION, PULL_TIME_DELAY_MILLS_WHEN_FLOW_CONTROL,
 };
+use crate::client::trace::{AsyncTraceDispatcher, ConsumeMessageTraceHookImpl, DispatcherType};
 
 // ---------------------------------------------------------------------------
 // ConsumerConfig —— 对齐 `DefaultMQPushConsumer.java:126-260`
@@ -3465,6 +3637,8 @@ pub struct PullAPIWrapper {
     connect_broker_by_user: AtomicBool,
     /// Java: `defaultBrokerId`（初值 `MixAll.MASTER_ID`）。
     default_broker_id: AtomicI64,
+    /// Java: `filterMessageHookList`（`PullAPIWrapper.java:63`）。
+    filter_message_hooks: Mutex<Vec<Arc<dyn FilterMessageHook>>>,
 }
 
 impl PullAPIWrapper {
@@ -3478,6 +3652,7 @@ impl PullAPIWrapper {
             pull_from_which_node_table: Mutex::new(HashMap::new()),
             connect_broker_by_user: AtomicBool::new(false),
             default_broker_id: AtomicI64::new(crate::common::mix_all::MASTER_ID),
+            filter_message_hooks: Mutex::new(Vec::new()),
         }
     }
 
@@ -3534,12 +3709,39 @@ impl PullAPIWrapper {
         self.default_broker_id.store(broker_id, Ordering::SeqCst);
     }
 
+    /// Java: `registerFilterMessageHook(ArrayList<FilterMessageHook>)`
+    /// （`PullAPIWrapper.java:261-263`）——整体替换调用方实表。
+    ///
+    /// 偏差：Java 以同一 `ArrayList` 对象共享（impl 侧 add 对 wrapper 实时可见）；
+    /// 此处调用方（pull/lite impl）在每次注册后重传全量克隆，效果等价
+    /// （`Arc` 克隆廉价；发送中途注册对已快照发送不可见，见 producer 面注记）。
+    pub fn register_filter_message_hook(&self, hooks: Vec<Arc<dyn FilterMessageHook>>) {
+        *self.filter_message_hooks.lock().unwrap() = hooks;
+    }
+
+    /// Java: `hasHook()`（`PullAPIWrapper.java:128-130`）。
+    pub fn has_hook(&self) -> bool {
+        !self.filter_message_hooks.lock().unwrap().is_empty()
+    }
+
+    /// Java: `executeHook(FilterMessageContext)`（`:132-141`；逐钩子
+    /// `catch (Throwable)` + error 日志后继续，此处 `catch_unwind` 等价）。
+    pub fn execute_hook(&self, ctx: &mut FilterMessageContext<'_>) {
+        for hook in self.filter_message_hooks.lock().unwrap().iter() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                hook.filter_message(ctx);
+            }));
+        }
+    }
+
     /// Java: `processPullResult(mq, pullResult, subscriptionData)`（`PullAPIWrapper.java:70-116`）。
     ///
     /// - `updatePullFromWhichNode(suggestWhichBrokerId)`（Ext 形态入口
     ///   `process_pull_result_ext`；裸 `PullResult` 无 suggest 字段，不更新表）；
     /// - FOUND → TAG 二次过滤（`!tagsSet.isEmpty && !isClassFilterMode`；
-    ///   本树无 classFilter 模式，恒走 tag 分支）+ `brokerName`/MIN/MAX
+    ///   本树无 classFilter 模式，恒走 tag 分支）→ `hasHook` 时
+    ///   `FilterMessageContext{unitMode, msgList}` + `executeHook`
+    ///  （`PullAPIWrapper.java:91-96`）→ `brokerName`/MIN/MAX
     ///   回填（`MessageConst.PROPERTY_MIN/MAX_OFFSET`）；
     /// - NOT_FOUND（NO_NEW_MSG）/ NO_MATCHED_MSG → `correctTagsOffset`
     ///   纠偏（恒等钩子，见 `correct_tags_offset`）；
@@ -3572,11 +3774,23 @@ impl PullAPIWrapper {
                             .unwrap_or(false)
                     });
                 }
+                // Java: `PullAPIWrapper.java:91-96` —— TAG 二次过滤后、回填前组装
+                // `FilterMessageContext{unitMode, msgList}` + `executeHook`。
+                // 上下文外借调用方实表（元素级改动对回填可见，见 hook 面注记）。
+                if self.has_hook() {
+                    let mut filter_ctx = FilterMessageContext {
+                        consumer_group: self.consumer_group.clone(),
+                        msg_list: &mut out.msg_found_list,
+                        mq: mq.clone(),
+                        arg: None,
+                        unit_mode: self.unit_mode.load(Ordering::SeqCst),
+                    };
+                    self.execute_hook(&mut filter_ctx);
+                }
                 for m in &mut out.msg_found_list {
                     m.broker_name = Some(mq.broker_name.clone());
                     // Java: `PullAPIWrapper.java:96-100` —— `TRANSACTION_PREPARED=true` 的
                     // 半消息回填 `transactionId = UNIQ_KEY`（回查链按此找事务）。
-                    // `FilterMessageHook#executeHook`（91-95）无 hook 基础设施，不移植。
                     if m.message
                         .get_property(
                             crate::common::message::message_const::PROPERTY_TRANSACTION_PREPARED,
@@ -3747,6 +3961,12 @@ pub struct DefaultMQPullConsumer {
     message_model_clustering: AtomicBool,
     /// Java: `ServiceState`（`start/shutdown` 状态机）。
     service_state: Mutex<ServiceState>,
+    /// Java: `consumeMessageHookList`（`DefaultMQPullConsumerImpl.java:79`）。
+    consume_message_hooks: Mutex<Vec<Arc<dyn ConsumeMessageHook>>>,
+    /// Java: `filterMessageHookList`（`DefaultMQPullConsumerImpl.java:80`；
+    /// `start` 时整体交给 `pullAPIWrapper`（`:642-645`），此处每次注册后
+    /// 重传全量克隆，效果等价，见 wrapper 注记）。
+    filter_message_hooks: Mutex<Vec<Arc<dyn FilterMessageHook>>>,
 }
 
 impl DefaultMQPullConsumer {
@@ -3778,6 +3998,8 @@ impl DefaultMQPullConsumer {
             max_reconsume_times: AtomicI32::new(16),
             message_model_clustering: AtomicBool::new(true),
             service_state: Mutex::new(ServiceState::CreateJust),
+            consume_message_hooks: Mutex::new(Vec::new()),
+            filter_message_hooks: Mutex::new(Vec::new()),
         }
     }
 
@@ -3856,6 +4078,71 @@ impl DefaultMQPullConsumer {
     pub fn set_message_model_clustering(&self, clustering: bool) {
         self.message_model_clustering
             .store(clustering, Ordering::SeqCst);
+    }
+
+    // Wave D3 hook 面 —— 对齐 `DefaultMQPullConsumerImpl.java:79-80/270-281/319-330`：
+    // `registerConsumeMessageHook`（ADD）/ `executeHookBefore/After`（逐钩子吞错）/
+    // `registerFilterMessageHook`（ADD 本表 + 全量镜像进 wrapper，见字段注记）。
+
+    /// Java: `registerConsumeMessageHook`。
+    pub fn register_consume_message_hook(&self, hook: Arc<dyn ConsumeMessageHook>) {
+        self.consume_message_hooks.lock().unwrap().push(hook);
+    }
+
+    /// Java: `registerFilterMessageHook`（`DefaultMQPullConsumerImpl.java:763-766`）。
+    pub fn register_filter_message_hook(&self, hook: Arc<dyn FilterMessageHook>) {
+        self.filter_message_hooks.lock().unwrap().push(hook);
+        let all = self.filter_message_hooks.lock().unwrap().clone();
+        self.pull_wrapper.register_filter_message_hook(all);
+    }
+
+    /// hook 存在性（`pullSyncImpl:270` 的 `!consumeMessageHookList.isEmpty()` 门）。
+    pub fn has_consume_message_hook(&self) -> bool {
+        !self.consume_message_hooks.lock().unwrap().is_empty()
+    }
+
+    /// Java: `executeHookBefore`（`DefaultMQPullConsumerImpl.java:319-330` 同形）。
+    pub fn execute_consume_hook_before(&self, ctx: &mut ConsumeMessageContext) {
+        for hook in self.consume_message_hooks.lock().unwrap().iter() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                hook.consume_message_before(ctx);
+            }));
+        }
+    }
+
+    /// Java: `executeHookAfter`（同形）。
+    pub fn execute_consume_hook_after(&self, ctx: &mut ConsumeMessageContext) {
+        for hook in self.consume_message_hooks.lock().unwrap().iter() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                hook.consume_message_after(ctx);
+            }));
+        }
+    }
+
+    /// Java: `pullSyncImpl` 的 hook 段（`:270-282`）：`processPullResult` 之后、
+    /// 返回之前，`before(success=false)` → `status=CONSUME_SUCCESS` →
+    /// `success=true` → `after`（无 props 组装，push 面才有，见并发服务注记）。
+    ///
+    /// 偏差：`msgList` 传处理后列表的克隆（Java 传 broker 结果活引用；
+    /// 本树 `PullResult` 按值返回，无别名可借）。
+    fn fire_pull_consume_hooks(&self, mq: &MessageQueue, processed: &PullResult) {
+        if !self.has_consume_message_hook() {
+            return;
+        }
+        let mut ctx = ConsumeMessageContext {
+            consumer_group: self.consumer_group.clone(),
+            msg_list: processed.msg_found_list.clone(),
+            mq: mq.clone(),
+            success: false,
+            status: None,
+            mq_trace_context: None,
+            props: None,
+            namespace: String::new(),
+        };
+        self.execute_consume_hook_before(&mut ctx);
+        ctx.status = Some("CONSUME_SUCCESS".to_string());
+        ctx.success = true;
+        self.execute_consume_hook_after(&mut ctx);
     }
 
     /// Java: `isRunning`（`DefaultMQPullConsumerImpl.java:106-113`）——
@@ -4078,10 +4365,10 @@ impl DefaultMQPullConsumer {
 
     /// Java: `pullSyncImpl`（`DefaultMQPullConsumerImpl.java:229-284`）：
     /// `isRunning` + `mq/offset/maxNums` 校验 + `subscriptionAutomatically` +
-    /// `sysFlag` 组装 + `pullKernelImpl` + `processPullResult`。
+    /// `sysFlag` 组装 + `pullKernelImpl` + `processPullResult` +
+    /// consume hook 段（`:270-282`，见 `fire_pull_consume_hooks`）。
     ///
-    /// 偏差：`resetTopic`（命名空间剥离，本树无命名空间，空操作）与消费 hook
-    /// （`consumeMessageHookList`，push 面未建制）省略。
+    /// 偏差：`resetTopic`（命名空间剥离，本树无命名空间，空操作）省略。
     fn pull_sync_impl(
         &self,
         mq: &MessageQueue,
@@ -4118,7 +4405,9 @@ impl DefaultMQPullConsumer {
                 max_nums,
                 filter.as_ref(),
             )?;
-            return Ok(self.pull_wrapper.process_pull_result(mq, raw, sub));
+            let processed = self.pull_wrapper.process_pull_result(mq, raw, sub);
+            self.fire_pull_consume_hooks(mq, &processed);
+            return Ok(processed);
         }
         // BLOCK 长轮询（Java suspend 语义的进程内等价）：FOUND 即返，否则沿用
         // 同一位点重拉至 `consumerTimeoutMillisWhenSuspend` 到期。
@@ -4135,9 +4424,11 @@ impl DefaultMQPullConsumer {
             )?;
             let processed = self.pull_wrapper.process_pull_result(mq, raw, sub);
             if processed.pull_status == PullStatus::Found {
+                self.fire_pull_consume_hooks(mq, &processed);
                 return Ok(processed);
             }
             if crate::client::process_queue::now_millis() >= deadline {
+                self.fire_pull_consume_hooks(mq, &processed);
                 return Ok(processed);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -7247,6 +7538,11 @@ pub struct DefaultLitePullConsumer {
     name_server_addr: Mutex<Option<String>>,
     /// Java: `ServiceState`。
     service_state: Mutex<ServiceState>,
+    /// Java: `consumeMessageHookList`（`DefaultLitePullConsumerImpl.java:150`）。
+    consume_message_hooks: Mutex<Vec<Arc<dyn ConsumeMessageHook>>>,
+    /// Java: `traceDispatcher`（门面 `DefaultLitePullConsumer.java:166`；
+    /// `None` = trace OFF 缺省；`enable_msg_trace` 建 CONSUME dispatcher）。
+    trace_dispatcher: Mutex<Option<Arc<AsyncTraceDispatcher>>>,
 }
 
 impl DefaultLitePullConsumer {
@@ -7300,6 +7596,8 @@ impl DefaultLitePullConsumer {
             mem_offsets: Mutex::new(BTreeMap::new()),
             name_server_addr: Mutex::new(None),
             service_state: Mutex::new(ServiceState::CreateJust),
+            consume_message_hooks: Mutex::new(Vec::new()),
+            trace_dispatcher: Mutex::new(None),
         }
     }
 
@@ -7317,6 +7615,71 @@ impl DefaultLitePullConsumer {
     /// Java: `getPullAPIWrapper`（`DefaultLitePullConsumerImpl.java:430-432`）。
     pub fn pull_wrapper(&self) -> &PullAPIWrapper {
         &self.pull_wrapper
+    }
+
+    // Wave D3 hook 面 —— 对齐 `DefaultLitePullConsumerImpl.java:150/168-187`：
+    // `registerConsumeMessageHook`（ADD）/ `executeHookBefore/After`（逐钩子吞错）；
+    // trace 对齐门面 `setTraceDispatcher`
+    // （`DefaultLitePullConsumer.java:535-548`）：CONSUME dispatcher +
+    // 注册 `ConsumeMessageTraceHookImpl`（初始化失败吞错；缺省 OFF）。
+
+    /// Java: `registerConsumeMessageHook`。
+    pub fn register_consume_message_hook(&self, hook: Arc<dyn ConsumeMessageHook>) {
+        self.consume_message_hooks.lock().unwrap().push(hook);
+    }
+
+    /// hook 存在性门。
+    pub fn has_consume_message_hook(&self) -> bool {
+        !self.consume_message_hooks.lock().unwrap().is_empty()
+    }
+
+    /// Java: `executeHookBefore`（逐钩子吞错继续）。
+    pub fn execute_consume_hook_before(&self, ctx: &mut ConsumeMessageContext) {
+        for hook in self.consume_message_hooks.lock().unwrap().iter() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                hook.consume_message_before(ctx);
+            }));
+        }
+    }
+
+    /// Java: `executeHookAfter`（逐钩子吞错继续）。
+    pub fn execute_consume_hook_after(&self, ctx: &mut ConsumeMessageContext) {
+        for hook in self.consume_message_hooks.lock().unwrap().iter() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                hook.consume_message_after(ctx);
+            }));
+        }
+    }
+
+    /// trace 上报排空（`AsyncTraceDispatcher#flush` 调用方驱动口径；OFF 时 no-op）。
+    pub fn flush_trace(&self) -> Result<(), String> {
+        if let Some(d) = self.trace_dispatcher.lock().unwrap().clone() {
+            return d.flush();
+        }
+        Ok(())
+    }
+
+    /// trace dispatcher 投影（`flush`/断言门用；`None` = OFF）。
+    pub fn trace_dispatcher(&self) -> Option<Arc<AsyncTraceDispatcher>> {
+        self.trace_dispatcher.lock().unwrap().clone()
+    }
+
+    /// Java: 门面 `setTraceDispatcher`（`DefaultLitePullConsumer.java:535-548`）：
+    /// 建 CONSUME dispatcher + 注册 `ConsumeMessageTraceHookImpl`
+    /// （缺省 OFF，既有拉取行为不变）。
+    ///
+    /// 偏差：lite 无 `setHostConsumer`（Java 仅 push 构造块调用；且
+    /// `ConsumeMessageTraceHookImpl` 从不读取 host，见 push 面注记）。
+    pub fn enable_msg_trace(&self, customized_trace_topic: Option<&str>) {
+        let dispatcher = Arc::new(AsyncTraceDispatcher::new(
+            &self.consumer_group,
+            DispatcherType::Consume,
+            customized_trace_topic,
+        ));
+        self.register_consume_message_hook(Arc::new(ConsumeMessageTraceHookImpl::new(
+            Arc::clone(&dispatcher),
+        )));
+        *self.trace_dispatcher.lock().unwrap() = Some(dispatcher);
     }
 
     /// 进程内 broker。
@@ -7847,11 +8210,37 @@ impl DefaultLitePullConsumer {
             .get_max_offset_in_queue(&mq.topic, mq.queue_id))
     }
 
+    /// Java: `DefaultLitePullConsumerImpl#pull` 的 hook 段（`:925-936`，pull 面同形）：
+    /// 每次返回前恰一次 `before(success=false)` → `status=CONSUME_SUCCESS` →
+    /// `success=true` → `after`（无 props 组装）。
+    fn fire_pull_consume_hooks(&self, mq: &MessageQueue, processed: &PullResult) {
+        if !self.has_consume_message_hook() {
+            return;
+        }
+        let mut ctx = ConsumeMessageContext {
+            consumer_group: self.consumer_group.clone(),
+            msg_list: processed.msg_found_list.clone(),
+            mq: mq.clone(),
+            success: false,
+            status: None,
+            mq_trace_context: None,
+            props: None,
+            namespace: String::new(),
+        };
+        self.execute_consume_hook_before(&mut ctx);
+        ctx.status = Some("CONSUME_SUCCESS".to_string());
+        ctx.success = true;
+        self.execute_consume_hook_after(&mut ctx);
+    }
+
     /// Java: `pull(mq, sub, offset, maxNums, timeout)` 私有重载经
     /// `pullSyncImpl(block=true)`（`DefaultLitePullConsumerImpl.java:876-915`）：
     /// 校验 + 长轮询（FOUND 即返，否则沿用同一位点重拉至
-    /// `consumerTimeoutMillisWhenSuspend` 到期）+ `processPullResult`。
-    /// 偏差：hook 段（Java:900-912）与命名空间不移植，见节头。
+    /// `consumerTimeoutMillisWhenSuspend` 到期）+ `processPullResult` +
+    /// consume hook 段（`:925-936`：`before(success=false)` →
+    /// `status=CONSUME_SUCCESS` → `success=true` → `after`，每次返回前恰一次）。
+    /// 偏差：`resetTopic`（命名空间剥离，本树无命名空间，空操作）省略；
+    /// `msgList` 传克隆（pull 面注记同）。
     fn pull_blocking(
         &self,
         mq: &MessageQueue,
@@ -7888,9 +8277,11 @@ impl DefaultLitePullConsumer {
                 processed.next_begin_offset = raw_next;
             }
             if processed.pull_status == PullStatus::Found {
+                self.fire_pull_consume_hooks(mq, &processed);
                 return Ok(processed);
             }
             if crate::client::process_queue::now_millis() >= deadline {
+                self.fire_pull_consume_hooks(mq, &processed);
                 return Ok(processed);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -8974,5 +9365,375 @@ mod d2_consumer_tests {
         c.set_message_model_clustering(false);
         let out = c.do_rebalance("a", &all);
         assert_eq!(out.get("T").unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod w3_hook_trace_tests {
+    use super::*;
+    use crate::store::commit_log::MessageStoreConfig;
+
+    fn w3_broker(suffix: &str) -> Arc<crate::broker::in_process::InProcessBroker> {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rmq-w3ht-{}-{}", std::process::id(), suffix));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 1024,
+            mapped_file_size_consume_queue: 32,
+            max_message_size: 1024 * 1024 * 4,
+            file_reserved_time: 72,
+            store_path_root_dir: dir,
+            ..Default::default()
+        };
+        Arc::new(crate::broker::in_process::InProcessBroker::new(config, 4))
+    }
+
+    fn w3_mq(topic: &str, queue_id: i32) -> MessageQueue {
+        MessageQueue {
+            topic: topic.to_string(),
+            broker_name: "broker-a".to_string(),
+            queue_id,
+        }
+    }
+
+    fn w3_put(broker: &Arc<crate::broker::in_process::InProcessBroker>, topic: &str, body: &[u8]) {
+        let mut m = Message::new(topic, None, None, body.to_vec());
+        broker.put_message(&mut m, 0).unwrap();
+    }
+
+    fn w3_host() -> std::net::SocketAddrV4 {
+        "127.0.0.1:10911".parse().unwrap()
+    }
+
+    /// 记录型 consume hook（顺序 + before/after 快照；可选 panic 点）。
+    struct W3RecordHook {
+        events: Arc<Mutex<Vec<String>>>,
+        before_snap: Arc<Mutex<Vec<(bool, Option<String>, usize)>>>,
+        after_snap: Arc<Mutex<Vec<(bool, Option<String>, Option<String>)>>>,
+        panic_before: bool,
+        panic_after: bool,
+    }
+
+    impl ConsumeMessageHook for W3RecordHook {
+        fn hook_name(&self) -> &str {
+            "W3Record"
+        }
+        fn consume_message_before(&self, ctx: &mut ConsumeMessageContext) {
+            if self.panic_before {
+                panic!("w3 before boom");
+            }
+            self.events.lock().unwrap().push("before".to_string());
+            self.before_snap.lock().unwrap().push((
+                ctx.success,
+                ctx.status.clone(),
+                ctx.props.as_ref().map(|p| p.len()).unwrap_or(usize::MAX),
+            ));
+        }
+        fn consume_message_after(&self, ctx: &mut ConsumeMessageContext) {
+            if self.panic_after {
+                panic!("w3 after boom");
+            }
+            self.events.lock().unwrap().push("after".to_string());
+            self.after_snap.lock().unwrap().push((
+                ctx.success,
+                ctx.status.clone(),
+                ctx.props
+                    .as_ref()
+                    .and_then(|p| p.get(CONSUME_CONTEXT_TYPE).cloned()),
+            ));
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn w3_record(
+        panic_before: bool,
+        panic_after: bool,
+    ) -> (
+        Arc<W3RecordHook>,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<Vec<(bool, Option<String>, usize)>>>,
+        Arc<Mutex<Vec<(bool, Option<String>, Option<String>)>>>,
+    ) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let before = Arc::new(Mutex::new(Vec::new()));
+        let after = Arc::new(Mutex::new(Vec::new()));
+        let h = Arc::new(W3RecordHook {
+            events: Arc::clone(&events),
+            before_snap: Arc::clone(&before),
+            after_snap: Arc::clone(&after),
+            panic_before,
+            panic_after,
+        });
+        (h, events, before, after)
+    }
+
+    /// Push：before(success=false/空props) → after(SUCCESS/CONSUME_SUCCESS/true) 有序触发。
+    #[test]
+    fn w3_push_consume_hooks_order_and_fields() {
+        let broker = w3_broker("push-order");
+        w3_put(&broker, "T", b"m1");
+        let c = DefaultMQPushConsumer::new("G-w3po", broker);
+        let (h, events, before, after) = w3_record(false, false);
+        c.register_consume_message_hook(h);
+        assert!(c.has_consume_message_hook());
+        let seen: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = Arc::clone(&seen);
+        c.register_message_listener(Box::new(move |msgs: &[MessageExt]| {
+            seen2.lock().unwrap().push(msgs.len());
+        }));
+        let r = c.pull_and_consume("T", 0, 32);
+        assert_eq!(r.pull_status, PullStatus::Found);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["before".to_string(), "after".to_string()]
+        );
+        // Java `:371-380` before 形：success=false + 空 props。
+        assert_eq!(*before.lock().unwrap(), vec![(false, None, 0)]);
+        // Java `:416-431` after 形：props[SUCCESS] + status + success。
+        assert_eq!(
+            *after.lock().unwrap(),
+            vec![(
+                true,
+                Some("CONSUME_SUCCESS".to_string()),
+                Some("SUCCESS".to_string())
+            )]
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![1]);
+        assert_eq!(
+            c.offset_store.read_offset("G-w3po", "T", 0),
+            r.next_begin_offset
+        );
+    }
+
+    /// Push：监听器 panic → EXCEPTION/RECONSUME_LATER + 跳过进度提交（不向上传 panic）。
+    #[test]
+    fn w3_push_consume_hook_panic_listener_skips_offset() {
+        let broker = w3_broker("push-panic");
+        w3_put(&broker, "T", b"m1");
+        let c = DefaultMQPushConsumer::new("G-w3pp", broker);
+        let (h, events, _, after) = w3_record(false, false);
+        c.register_consume_message_hook(h);
+        c.register_message_listener(Box::new(|_: &[MessageExt]| {
+            panic!("listener boom");
+        }));
+        let r = c.pull_and_consume("T", 0, 32);
+        assert_eq!(r.pull_status, PullStatus::Found);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["before".to_string(), "after".to_string()]
+        );
+        assert_eq!(
+            *after.lock().unwrap(),
+            vec![(
+                false,
+                Some("RECONSUME_LATER".to_string()),
+                Some("EXCEPTION".to_string())
+            )]
+        );
+        assert_eq!(c.offset_store.read_offset("G-w3pp", "T", 0), -1);
+    }
+
+    /// Push：hook 自身 panic 被吞掉（逐钩子 `catch_unwind`），消费照常。
+    #[test]
+    fn w3_push_consume_hook_panic_swallowed() {
+        let broker = w3_broker("push-hookpanic");
+        w3_put(&broker, "T", b"m1");
+        let c = DefaultMQPushConsumer::new("G-w3ph", broker);
+        let (h, events, _, _) = w3_record(true, true);
+        c.register_consume_message_hook(h);
+        c.register_message_listener(Box::new(|_: &[MessageExt]| {}));
+        let r = c.pull_and_consume("T", 0, 32);
+        assert_eq!(r.pull_status, PullStatus::Found);
+        assert!(events.lock().unwrap().is_empty());
+        assert_eq!(
+            c.offset_store.read_offset("G-w3ph", "T", 0),
+            r.next_begin_offset
+        );
+    }
+
+    /// Push：trace 缺省 OFF（dispatcher None + flush no-op），开启后 before/after 进队 + flush 投递。
+    #[test]
+    fn w3_push_trace_off_by_default_and_enable_flow() {
+        let broker = w3_broker("push-trace");
+        w3_put(&broker, "T", b"m1");
+        let c = DefaultMQPushConsumer::new("G-w3pt", broker);
+        assert!(c.trace_dispatcher().is_none());
+        assert!(c.flush_trace().is_ok());
+        assert!(!c.has_consume_message_hook());
+        c.enable_msg_trace(None);
+        assert!(c.has_consume_message_hook());
+        let d = c.trace_dispatcher().expect("dispatcher on");
+        c.register_message_listener(Box::new(|_: &[MessageExt]| {}));
+        let r = c.pull_and_consume("T", 0, 32);
+        assert_eq!(r.pull_status, PullStatus::Found);
+        // before + after 双上下文进队（trace 缺省主题局内可 flush）。
+        assert_eq!(d.pending_len(), 2);
+        c.flush_trace().unwrap();
+        assert_eq!(d.pending_len(), 0);
+        assert!(!d.take_dispatched().is_empty());
+    }
+
+    /// Pull：`pullSyncImpl` hook 段（无 props；status CONSUME_SUCCESS）。
+    #[test]
+    fn w3_pull_sync_impl_consume_hooks() {
+        let broker = w3_broker("pull-hook");
+        w3_put(&broker, "T", b"m1");
+        let c = DefaultMQPullConsumer::new("G-w3pull", broker);
+        let (h, events, before, after) = w3_record(false, false);
+        c.register_consume_message_hook(h);
+        assert!(c.has_consume_message_hook());
+        c.register_message_queue_listener("T", Arc::new(|_, _, _| {}));
+        c.start();
+        c.update_topic_subscribe_info("T", vec![w3_mq("T", 0)]);
+        let r = c.pull(&w3_mq("T", 0), "*", 0, 32).expect("FOUND");
+        assert_eq!(r.pull_status, PullStatus::Found);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["before".to_string(), "after".to_string()]
+        );
+        // Java pull 段无 props 组装：before/after 的 props 缺席标记。
+        assert_eq!(*before.lock().unwrap(), vec![(false, None, usize::MAX)]);
+        assert_eq!(
+            *after.lock().unwrap(),
+            vec![(true, Some("CONSUME_SUCCESS".to_string()), None)]
+        );
+        // 无 hook 路径不受影响。
+        let c2 = DefaultMQPullConsumer::new("G-w3pull2", c.broker().clone());
+        assert!(!c2.has_consume_message_hook());
+    }
+
+    /// Filter：hook 改动实表可见 + register 整体替换 + panic 吞错。
+    #[test]
+    fn w3_filter_hook_execute_and_replace() {
+        struct DropAll;
+        impl FilterMessageHook for DropAll {
+            fn hook_name(&self) -> &str {
+                "DropAll"
+            }
+            fn filter_message(&self, ctx: &mut FilterMessageContext<'_>) {
+                ctx.msg_list.clear();
+            }
+        }
+        struct Counter {
+            n: Arc<Mutex<usize>>,
+        }
+        impl FilterMessageHook for Counter {
+            fn hook_name(&self) -> &str {
+                "Counter"
+            }
+            fn filter_message(&self, ctx: &mut FilterMessageContext<'_>) {
+                *self.n.lock().unwrap() += 1;
+                assert_eq!(ctx.consumer_group, "G-w3f");
+                assert!(!ctx.unit_mode);
+            }
+        }
+        struct PanicHook;
+        impl FilterMessageHook for PanicHook {
+            fn hook_name(&self) -> &str {
+                "Panic"
+            }
+            fn filter_message(&self, _ctx: &mut FilterMessageContext<'_>) {
+                panic!("filter boom");
+            }
+        }
+        let w = PullAPIWrapper::new("G-w3f", false);
+        assert!(!w.has_hook());
+        w.register_filter_message_hook(vec![Arc::new(DropAll)]);
+        assert!(w.has_hook());
+        let sub = build_subscription_data("T", "*");
+        let mk = || PullResult {
+            pull_status: PullStatus::Found,
+            next_begin_offset: 2,
+            min_offset: 0,
+            max_offset: 2,
+            msg_found_list: vec![
+                MessageExt::new("T", b"a".to_vec(), w3_host()),
+                MessageExt::new("T", b"b".to_vec(), w3_host()),
+            ],
+        };
+        let mq = w3_mq("T", 0);
+        // DropAll 清空实表（元素级改动可见）。
+        let out = w.process_pull_result(&mq, mk(), &sub);
+        assert!(out.msg_found_list.is_empty());
+        // 整体替换：DropAll 被 Counter 取代。
+        let n = Arc::new(Mutex::new(0usize));
+        w.register_filter_message_hook(vec![Arc::new(Counter { n: Arc::clone(&n) })]);
+        let out = w.process_pull_result(&mq, mk(), &sub);
+        assert_eq!(out.msg_found_list.len(), 2);
+        assert_eq!(*n.lock().unwrap(), 1);
+        // panic hook 被吞掉，列表完好。
+        w.register_filter_message_hook(vec![Arc::new(PanicHook)]);
+        let out = w.process_pull_result(&mq, mk(), &sub);
+        assert_eq!(out.msg_found_list.len(), 2);
+    }
+
+    /// Pull：filter 注册镜像进 wrapper（processPullResult 生效）。
+    #[test]
+    fn w3_pull_filter_mirror_into_wrapper() {
+        struct TagDrop;
+        impl FilterMessageHook for TagDrop {
+            fn hook_name(&self) -> &str {
+                "TagDrop"
+            }
+            fn filter_message(&self, ctx: &mut FilterMessageContext<'_>) {
+                ctx.msg_list.retain(|m| {
+                    m.message
+                        .get_tags()
+                        .map(|t| t != "drop")
+                        .unwrap_or(true)
+                });
+            }
+        }
+        let broker = w3_broker("pull-filter");
+        let mut m1 = Message::new("T", Some("keep"), None, b"a".to_vec());
+        broker.put_message(&mut m1, 0).unwrap();
+        let c = DefaultMQPullConsumer::new("G-w3pf", broker);
+        c.register_filter_message_hook(Arc::new(TagDrop));
+        assert!(c.pull_wrapper().has_hook());
+        c.register_message_queue_listener("T", Arc::new(|_, _, _| {}));
+        c.start();
+        c.update_topic_subscribe_info("T", vec![w3_mq("T", 0)]);
+        let r = c.pull(&w3_mq("T", 0), "*", 0, 32).expect("FOUND");
+        assert_eq!(r.pull_status, PullStatus::Found);
+        assert_eq!(r.msg_found_list.len(), 1);
+        assert_eq!(
+            r.msg_found_list[0].message.get_tags(),
+            Some(&"keep".to_string())
+        );
+    }
+
+    /// Lite：`pull_blocking` 返回前 hook 恰一次 + trace 开启链路。
+    #[test]
+    fn w3_lite_pull_blocking_consume_hooks_and_trace() {
+        let broker = w3_broker("lite-hook");
+        w3_put(&broker, "T", b"m1");
+        let c = DefaultLitePullConsumer::new("G-w3lite", broker);
+        c.set_broker_suspend_max_time_millis(50);
+        c.set_consumer_timeout_millis_when_suspend(100);
+        let (h, events, _, after) = w3_record(false, false);
+        c.register_consume_message_hook(h);
+        assert!(c.has_consume_message_hook());
+        let mq = w3_mq("T", 0);
+        let sub = build_subscription_data("T", "*");
+        let r = c.pull_blocking(&mq, &sub, 0, 32).expect("FOUND");
+        assert_eq!(r.pull_status, PullStatus::Found);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["before".to_string(), "after".to_string()]
+        );
+        assert_eq!(
+            *after.lock().unwrap(),
+            vec![(true, Some("CONSUME_SUCCESS".to_string()), None)]
+        );
+        // trace 开启：再拉一次（同位点 FOUND），flush 有投递。
+        assert!(c.trace_dispatcher().is_none());
+        c.enable_msg_trace(None);
+        assert!(c.trace_dispatcher().is_some());
+        let d = c.trace_dispatcher().unwrap();
+        let r2 = c.pull_blocking(&mq, &sub, 0, 32).expect("FOUND again");
+        assert_eq!(r2.pull_status, PullStatus::Found);
+        assert_eq!(events.lock().unwrap().len(), 4);
+        c.flush_trace().unwrap();
+        assert!(!d.take_dispatched().is_empty());
     }
 }
