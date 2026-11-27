@@ -588,17 +588,22 @@ pub fn consumer_manage_processor(
     }
 }
 
-/// Java: ConsumerManageProcessor#getConsumerListByGroup
+/// Java: ConsumerManageProcessor#getConsumerListByGroup（ConsumerManageProcessor.java:71-103，
+/// 本体 85-88 行）——有在线成员时 `new GetConsumerListByGroupResponseBody()`
+/// + `setConsumerIdList(clientIds)` + `response.setBody(body.encode())`。
 ///
-/// 有在线成员 → SUCCESS + body（Java: GetConsumerListByGroupResponseBody
-/// JSON {consumerIdList}；std-only 版每行一个 clientId 的行格式）；
-/// 无成员 → SYSTEM_ERROR + "no consumer for this group, {group}"
+/// 线字节 = `RemotingSerializable#encode`（RemotingSerializable.java:45-52：
+/// `JSON.toJSONString(this, false)` + UTF-8，fastjson 紧凑串），即
+/// `{"consumerIdList":["id1","id2",...]}`；键名固定 `consumerIdList`，
+/// 数组顺序沿 `getAllClientId()` 的表迭代序（Java HashMap 序，未排序，
+/// 此处沿 `get_all_client_id()` 同样不排序）。
+/// 无成员/无组 → SYSTEM_ERROR + "no consumer for this group, {group}"。
 fn get_consumer_list_by_group(ctx: &ClientManageContext, request: &RemotingCommand) -> RemotingCommand {
     let group = request.get_ext_field("consumerGroup").unwrap_or("");
     match ctx.consumer_manager.get_consumer_group_info(group) {
         Some(info) if !info.client_ids.is_empty() => {
             let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
-            resp.body = Some(info.client_ids.join("\n").into_bytes());
+            resp.body = Some(encode_get_consumer_list_by_group(&info.client_ids));
             resp
         }
         _ => {
@@ -606,6 +611,52 @@ fn get_consumer_list_by_group(ctx: &ClientManageContext, request: &RemotingComma
             let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
             resp.remark = Some(format!("no consumer for this group, {}", group));
             resp
+        }
+    }
+}
+
+/// Java: `GetConsumerListByGroupResponseBody#encode`（ConsumerManageProcessor.java:85-88
+/// 调用的 `body.encode()`；类本体为 `RemotingSerializable` 子类，单字段
+/// `consumerIdList: List<String>`，`encode()` = `JSON.toJSONString(this, false)`
+/// UTF-8 紧凑串，即 `{"consumerIdList":[...]}`）。
+///
+/// 转义与 `crate::remoting::protocol::json_header_encode` 同源（fastjson 实证：
+/// `"`→`\"`、`\\`→`\\`、`0x08/09/0A/0C/0D`→`\b \t \n \f \r` 短形式，
+/// 其余 `<0x20` 与 `0x7F`→`\u00xx` 小写，`/` 与非 ASCII 原字节输出）；
+/// 空数组不会走到此处（空组走 SYSTEM_ERROR 分支，见上）。
+fn encode_get_consumer_list_by_group(client_ids: &[String]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(24 + client_ids.len() * 32);
+    buf.extend_from_slice(b"{\"consumerIdList\":[");
+    for (i, id) in client_ids.iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        buf.push(b'"');
+        escape_consumer_id_into(&mut buf, id);
+        buf.push(b'"');
+    }
+    buf.extend_from_slice(b"]}");
+    buf
+}
+
+/// 上函数的 fastjson 字符串转义（语义见上；与 protocol.rs 的 `json_escape_into` 一致）。
+fn escape_consumer_id_into(buf: &mut Vec<u8>, s: &str) {
+    for c in s.chars() {
+        match c {
+            '"' => buf.extend_from_slice(b"\\\""),
+            '\\' => buf.extend_from_slice(b"\\\\"),
+            '\u{08}' => buf.extend_from_slice(b"\\b"),
+            '\u{09}' => buf.extend_from_slice(b"\\t"),
+            '\u{0A}' => buf.extend_from_slice(b"\\n"),
+            '\u{0C}' => buf.extend_from_slice(b"\\f"),
+            '\u{0D}' => buf.extend_from_slice(b"\\r"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7F => {
+                buf.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes())
+            }
+            _ => {
+                let mut tmp = [0u8; 4];
+                buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+            }
         }
     }
 }
@@ -627,11 +678,22 @@ fn update_consumer_offset(ctx: &ClientManageContext, request: &RemotingCommand) 
     RemotingCommand::create_response(ResponseCode::Success, request.opaque)
 }
 
-/// Java: ConsumerManageProcessor#queryConsumerOffset
+/// Java: ConsumerManageProcessor#queryConsumerOffset（ConsumerManageProcessor.java:119-154，
+/// 首启条件 138-146 行：`minOffset <= 0 && !checkInDiskByConsumeOffset(topic, queueId, 0)`
+/// → SUCCESS + offset=0；否则 QUERY_NOT_FOUND + remark）。
 ///
-/// - 有记录(>=0) → SUCCESS + offset
-/// - 无记录且队列 minOffset<=0 → SUCCESS + 0（Java 视为首启，从 0 消费）
-/// - 否则 → QUERY_NOT_FOUND + remark
+/// - 有记录（>=0）→ SUCCESS + offset（129-136 行）；
+/// - 无记录且 `minOffset <= 0 && !checkInDisk(..., 0)` → SUCCESS + offset=0（首启，从 0 消费）；
+/// - 否则 → QUERY_NOT_FOUND + remark（148-149 行）。
+///
+/// Rust 等价（`min_offset_in_queue` 即 `DefaultMessageStore#getMinOffsetInQueue`，
+/// 见 `src/store/default_message_store.rs` → `consume_queue.rs#min_offset_in_queue`）：
+/// std-only 无页缓存/磁盘区分，`DefaultMessageStore.java:1134-1157` 的
+/// `checkInDiskByConsumeOffset(topic, queueId, 0)`（按 consumeOffset 取索引项得
+/// commitLog 物理偏移，再与 `commitLog.getMaxOffset()` 比对判内存/磁盘）无法逐行复刻，
+/// 以 `min > 0` 视为“位点 0 已过期删除、等价落盘不可读”→ `check_in_disk=true`；
+/// 否则（`min <= 0`）视为首启可读 → `false`。显式保留 Java 合取形状
+/// `min <= 0 && !check_in_disk`，行为即 `min <= 0 → SUCCESS 0，否则 QUERY_NOT_FOUND`。
 fn query_consumer_offset(
     ctx: &ClientManageContext,
     request: &RemotingCommand,
@@ -652,8 +714,11 @@ fn query_consumer_offset(
         resp.set_ext_field("offset", &offset.to_string());
         return resp;
     }
-    // Java: minOffset <= 0 且首条在内存 → offset=0 SUCCESS（首启语义）
-    if min_offset_in_queue(topic, queue_id) <= 0 {
+    // Java: `minOffset <= 0 && !checkInDiskByConsumeOffset(topic, queueId, 0)`（138-143 行）
+    let min_offset = min_offset_in_queue(topic, queue_id);
+    // Rust 等价：`min > 0` 即位点 0 已过期删除（consumequeue 无删则恒 0，见上），视为落盘 → true
+    let check_in_disk_by_consume_offset = min_offset > 0;
+    if min_offset <= 0 && !check_in_disk_by_consume_offset {
         let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
         resp.set_ext_field("offset", "0");
         return resp;
@@ -669,6 +734,100 @@ mod tests {
 
     fn ctx() -> ClientManageContext {
         ClientManageContext::new()
+    }
+
+    /// 单测专用：解码 `GetConsumerListByGroupResponseBody` 线字节
+    /// `{"consumerIdList":[...]}`（Java: `RemotingSerializable#decode` 的 fastjson 形态；
+    /// 此处最小解析：容忍紧凑串内外空白，字符串按 JSON 转义还原）。
+    fn decode_consumer_list_body(body: &[u8]) -> Vec<String> {
+        let text = std::str::from_utf8(body).expect("消费者列表 body 非 UTF-8");
+        let chars: Vec<char> = text.chars().collect();
+        let mut pos = 0usize;
+        let ws = |pos: &mut usize| {
+            while *pos < chars.len() && chars[*pos].is_whitespace() {
+                *pos += 1;
+            }
+        };
+        let expect = |pos: &mut usize, c: char| {
+            ws(pos);
+            assert_eq!(chars.get(*pos), Some(&c), "消费者列表 JSON 形态非法: {}", text);
+            *pos += 1;
+        };
+        let parse_string = |pos: &mut usize| -> String {
+            ws(pos);
+            assert_eq!(chars.get(*pos), Some(&'"'), "期望字符串: {}", text);
+            *pos += 1;
+            let mut out = String::new();
+            loop {
+                let c = *chars.get(*pos).expect("字符串未闭合");
+                *pos += 1;
+                match c {
+                    '"' => return out,
+                    '\\' => {
+                        let e = *chars.get(*pos).expect("转义截断");
+                        *pos += 1;
+                        match e {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '/' => out.push('/'),
+                            'b' => out.push('\u{08}'),
+                            'f' => out.push('\u{0C}'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            'u' => {
+                                let hex: String = chars[*pos..(*pos + 4).min(chars.len())]
+                                    .iter()
+                                    .collect();
+                                assert_eq!(hex.len(), 4, "\\u 转义截断: {}", text);
+                                let code = u32::from_str_radix(&hex, 16).expect("\\u 非法");
+                                *pos += 4;
+                                out.push(char::from_u32(code).expect("\\u 非法码点"));
+                            }
+                            other => panic!("未知转义 \\{}: {}", other, text),
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+        };
+        expect(&mut pos, '{');
+        let key = parse_string(&mut pos);
+        assert_eq!(key, "consumerIdList", "键名须为 consumerIdList: {}", text);
+        expect(&mut pos, ':');
+        expect(&mut pos, '[');
+        let mut ids = Vec::new();
+        ws(&mut pos);
+        if chars.get(pos) == Some(&']') {
+            pos += 1;
+        } else {
+            loop {
+                ids.push(parse_string(&mut pos));
+                ws(&mut pos);
+                match chars.get(pos) {
+                    Some(',') => {
+                        pos += 1;
+                    }
+                    Some(']') => {
+                        pos += 1;
+                        break;
+                    }
+                    other => panic!("数组分隔非法 {:?}: {}", other, text),
+                }
+            }
+        }
+        expect(&mut pos, '}');
+        ws(&mut pos);
+        assert_eq!(pos, chars.len(), "尾部多余字节: {}", text);
+        ids
+    }
+
+    /// 单测专用：断言消费者列表 body 的集合语义（Java HashMap 迭代序不定，此处排序后比较）。
+    fn assert_consumer_list_eq(body: &[u8], mut expected: Vec<&str>) {
+        let mut got = decode_consumer_list_body(body);
+        got.sort();
+        expected.sort();
+        assert_eq!(got, expected, "消费者列表不符: {}", String::from_utf8_lossy(body));
     }
 
     /// Java: HEART_BEAT 注册 → GET_CONSUMER_LIST_BY_GROUP 返回成员列表；
@@ -689,17 +848,25 @@ mod tests {
         q.set_ext_field("consumerGroup", "group-a");
         let resp = consumer_manage_processor(&c, &q, |_, _| 0);
         assert_eq!(resp.code, ResponseCode::Success as i32);
-        let body = String::from_utf8(resp.body.unwrap()).unwrap();
-        assert_eq!(body, "192.168.1.1@1000@abc");
+        let body = resp.body.unwrap();
+        // Java: GetConsumerListByGroupResponseBody.encode() 紧凑串（ConsumerManageProcessor.java:85-87）
+        assert_eq!(
+            String::from_utf8(body.clone()).unwrap(),
+            "{\"consumerIdList\":[\"192.168.1.1@1000@abc\"]}"
+        );
+        assert_consumer_list_eq(&body, vec!["192.168.1.1@1000@abc"]);
 
-        // 第二个消费者加入后列表含两个成员
+        // 第二个消费者加入后列表含两个成员（HashMap 序不定，按集合断言）
         let mut hb2 = RemotingCommand::create_request(RequestCode::HeartBeat);
         hb2.set_ext_field("clientId", "192.168.1.2@1000@def");
         hb2.set_ext_field("consumerGroup", "group-a");
         client_manage_processor(&c, &hb2);
         let resp2 = consumer_manage_processor(&c, &q, |_, _| 0);
-        let body2 = String::from_utf8(resp2.body.unwrap()).unwrap();
-        assert_eq!(body2.lines().count(), 2, "两个在线成员: {}", body2);
+        let body2 = resp2.body.unwrap();
+        assert_consumer_list_eq(
+            &body2,
+            vec!["192.168.1.1@1000@abc", "192.168.1.2@1000@def"],
+        );
 
         // 摘除后单成员
         let mut un = RemotingCommand::create_request(RequestCode::UnregisterClient);
@@ -710,8 +877,12 @@ mod tests {
             ResponseCode::Success as i32
         );
         let resp3 = consumer_manage_processor(&c, &q, |_, _| 0);
-        let body3 = String::from_utf8(resp3.body.unwrap()).unwrap();
-        assert_eq!(body3, "192.168.1.2@1000@def");
+        let body3 = resp3.body.unwrap();
+        assert_eq!(
+            String::from_utf8(body3.clone()).unwrap(),
+            "{\"consumerIdList\":[\"192.168.1.2@1000@def\"]}"
+        );
+        assert_consumer_list_eq(&body3, vec!["192.168.1.2@1000@def"]);
 
         // 全摘除 → SYSTEM_ERROR "no consumer for this group"
         let mut un2 = RemotingCommand::create_request(RequestCode::UnregisterClient);
@@ -748,7 +919,7 @@ mod tests {
         assert_eq!(resp.code, ResponseCode::Success as i32);
         assert_eq!(resp.get_ext_field("offset"), Some("100"));
 
-        // 其他队列无记录 + 队列 minOffset>0 → QUERY_NOT_FOUND
+        // Java 138-146 行：无记录 + minOffset>0（位点 0 已过期，等价落盘）→ QUERY_NOT_FOUND
         let mut q2 = RemotingCommand::create_request(RequestCode::QueryConsumerOffset);
         q2.set_ext_field("consumerGroup", "group-a");
         q2.set_ext_field("topic", "TopicTest");
@@ -757,7 +928,7 @@ mod tests {
         assert_eq!(resp2.code, ResponseCode::QueryNotFound as i32);
         assert!(resp2.remark.unwrap().contains("V3_0_6_SNAPSHOT"));
 
-        // 队列空(minOffset=0) → 首启语义 SUCCESS offset=0
+        // Java 141-146 行：无记录 + minOffset<=0 且位点 0 不在磁盘 → 首启 SUCCESS offset=0
         let mut q3 = RemotingCommand::create_request(RequestCode::QueryConsumerOffset);
         q3.set_ext_field("consumerGroup", "group-b");
         q3.set_ext_field("topic", "TopicTest");
@@ -869,12 +1040,17 @@ mod tests {
             ResponseCode::Success as i32
         );
 
-        // consumer 落组
+        // consumer 落组（Java: GetConsumerListByGroupResponseBody JSON，85-88 行）
         let mut q = RemotingCommand::create_request(RequestCode::GetConsumerListByGroup);
         q.set_ext_field("consumerGroup", "group-a");
         let resp = consumer_manage_processor(&c, &q, |_, _| 0);
         assert_eq!(resp.code, ResponseCode::Success as i32);
-        assert_eq!(String::from_utf8(resp.body.unwrap()).unwrap(), "cid-a");
+        let list_body = resp.body.unwrap();
+        assert_eq!(
+            String::from_utf8(list_body.clone()).unwrap(),
+            "{\"consumerIdList\":[\"cid-a\"]}"
+        );
+        assert_consumer_list_eq(&list_body, vec!["cid-a"]);
 
         // producer 落组（回查地址取 clientAddr）
         assert_eq!(
@@ -963,10 +1139,12 @@ mod tests {
         q.set_ext_field("consumerGroup", "group-x");
         let resp = consumer_manage_processor(&c, &q, |_, _| 0);
         assert_eq!(resp.code, ResponseCode::Success as i32);
+        let list_body = resp.body.unwrap();
         assert_eq!(
-            String::from_utf8(resp.body.unwrap()).unwrap(),
-            "192.168.1.9@1000@x"
+            String::from_utf8(list_body.clone()).unwrap(),
+            "{\"consumerIdList\":[\"192.168.1.9@1000@x\"]}"
         );
+        assert_consumer_list_eq(&list_body, vec!["192.168.1.9@1000@x"]);
         assert_eq!(
             c.producer_manager.get_available_channel("PID_X"),
             Some("192.168.1.9@1000@x".to_string())
@@ -984,7 +1162,10 @@ mod tests {
             ResponseCode::Success as i32
         );
         let resp2 = consumer_manage_processor(&c, &q, |_, _| 0);
-        let body2 = String::from_utf8(resp2.body.unwrap()).unwrap();
-        assert_eq!(body2.lines().count(), 2, "非法 body 回落后仍注册: {}", body2);
+        let body2 = resp2.body.unwrap();
+        assert_consumer_list_eq(
+            &body2,
+            vec!["192.168.1.9@1000@x", "192.168.1.10@1000@y"],
+        );
     }
 }

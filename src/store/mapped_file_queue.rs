@@ -83,6 +83,56 @@ impl MappedFileQueue {
         last
     }
 
+    /// Java: getFirstMappedFile()
+    pub fn get_first_mapped_file(&self) -> Option<std::sync::Arc<MappedFile>> {
+        self.files.read().unwrap().first().cloned()
+    }
+
+    /// Java: `MappedFileQueue#findMappedFileByOffset(offset, returnFirstOnNotFound)` ——
+    /// CommitLog#getMessage（CommitLog.java:926-934）的定位入口。
+    /// 下标算术定位（`(offset/size) - (firstFrom/size)`）命中即返；未命中线性回退
+    /// 扫描；offset 越界（早于首文件 / 越过末文件尾）时按 `returnFirstOnNotFound`
+    /// 返回首文件或 None（Java 原文 warn 后同此分支）。
+    pub fn find_mapped_file_by_offset(
+        &self,
+        offset: i64,
+        return_first_on_not_found: bool,
+    ) -> Option<std::sync::Arc<MappedFile>> {
+        if self.mapped_file_size == 0 {
+            return None;
+        }
+        let files = self.files.read().unwrap();
+        let first = files.first()?.clone();
+        let last = files.last()?.clone();
+        if offset >= first.file_from_offset
+            && offset < last.file_from_offset + self.mapped_file_size as i64
+        {
+            let index = ((offset / self.mapped_file_size as i64)
+                - (first.file_from_offset / self.mapped_file_size as i64))
+                as usize;
+            if let Some(f) = files.get(index) {
+                if offset >= f.file_from_offset
+                    && offset < f.file_from_offset + self.mapped_file_size as i64
+                {
+                    return Some(f.clone());
+                }
+            }
+            // Java: 下标未命中回退线性扫描（文件被删/空洞导致序号错位时）
+            for f in files.iter() {
+                if offset >= f.file_from_offset
+                    && offset < f.file_from_offset + self.mapped_file_size as i64
+                {
+                    return Some(f.clone());
+                }
+            }
+        }
+        if return_first_on_not_found {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
     /// 当前写入游标（全局偏移）—— Java: getMaxOffset()
     pub fn get_max_offset(&self) -> i64 {
         match self.get_last_mapped_file() {
@@ -230,6 +280,51 @@ mod tests {
         assert_eq!(queue2.load().unwrap(), 1);
         let f = queue2.get_last_mapped_file().unwrap();
         assert_eq!(f.read_bytes(0, 4).unwrap(), [7, 7, 7, 7]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java: findMappedFileByOffset —— 第二文件定位 + 越界分支
+    #[test]
+    fn find_mapped_file_by_offset_across_files() {
+        let dir = tmp_dir("findoff");
+        let queue = MappedFileQueue::new(&dir, 100);
+        let f0 = queue.get_last_mapped_file_by_offset(0, true).unwrap();
+        assert!(f0.append(&[0u8; 100]));
+        assert!(f0.is_full());
+        let f1 = queue.get_last_mapped_file_by_offset(100, true).unwrap();
+        assert_eq!(f1.file_from_offset, 100);
+        assert!(f1.append(&[0u8; 10]));
+
+        // 首文件内偏移 → f0；第二文件内偏移 → f1（算术下标命中）
+        assert_eq!(
+            queue.find_mapped_file_by_offset(0, false).unwrap().file_from_offset,
+            0
+        );
+        assert_eq!(
+            queue.find_mapped_file_by_offset(99, false).unwrap().file_from_offset,
+            0
+        );
+        assert_eq!(
+            queue.find_mapped_file_by_offset(100, false).unwrap().file_from_offset,
+            100
+        );
+        assert_eq!(
+            queue.find_mapped_file_by_offset(109, false).unwrap().file_from_offset,
+            100
+        );
+        // 越过末文件尾 → None；returnFirstOnNotFound → 首文件
+        assert!(queue.find_mapped_file_by_offset(200, false).is_none());
+        assert_eq!(
+            queue.find_mapped_file_by_offset(200, true).unwrap().file_from_offset,
+            0
+        );
+        // 空队列 → 恒 None
+        let empty = MappedFileQueue::new(tmp_dir("findempty"), 100);
+        assert!(empty.find_mapped_file_by_offset(0, false).is_none());
+        assert!(empty.find_mapped_file_by_offset(0, true).is_none());
+        // getFirstMappedFile
+        assert_eq!(queue.get_first_mapped_file().unwrap().file_from_offset, 0);
+        assert!(empty.get_first_mapped_file().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -25,7 +25,11 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, AtomicI32, Ordering},
+    Arc, Mutex,
+};
 
 use crate::common::message::{
     message_const, message_sys_flag, encode_properties, now_millis, tags_string_to_tags_code,
@@ -360,6 +364,11 @@ pub struct TransactionalMessageBridge {
     /// Java: `ConsumerOffsetManager` 的 `(group, topic, queueId) -> offset` 表
     /// （group 恒为 `build_consumer_group()`，此处 key 省略 group）
     consume_offsets: Mutex<HashMap<(String, i32), i64>>,
+    /// Java: `TopicConfig#getReadQueueNums` —— `fetchMessageQueues` 按
+    /// `selectTopicConfig(topic)` 非空且 `readQueueNums>0` 组装 `0..N-1`
+    /// 队列；本移植无 TopicConfig，bridge 上参数化，默认 1（单测直行），
+    /// `set_read_queue_nums` 调大多队列。
+    read_queue_nums: AtomicI32,
 }
 
 impl TransactionalMessageBridge {
@@ -370,7 +379,13 @@ impl TransactionalMessageBridge {
             store,
             broker_name: broker_name.to_string(),
             consume_offsets: Mutex::new(HashMap::new()),
+            read_queue_nums: AtomicI32::new(1),
         }
+    }
+
+    /// Java: `TopicConfig#setReadQueueNums` 对等 —— 调整回查覆盖的 half/op 队列数。
+    pub fn set_read_queue_nums(&self, n: i32) {
+        self.read_queue_nums.store(n, Ordering::SeqCst);
     }
 
     /// Java: `fetchConsumeOffset(MessageQueue)` ——
@@ -387,13 +402,17 @@ impl TransactionalMessageBridge {
             .get_min_offset_in_queue(&mq.topic, mq.queue_id)
     }
 
-    /// Java: `fetchMessageQueues(topic)` —— `selectTopicConfig(topic)` 非空且
-    /// `readQueueNums>0` 时组装 `queueId=0..N-1` 的集合；无配置返回空集。
-    /// std-only 版按 store 已建队列数枚举（恒 1 队列 queueId=0；半/op 各自独立）。
+    /// Java: `fetchMessageQueues(topic)`（TransactionalMessageBridge 60-117 行）——
+    /// `selectTopicConfig(topic)` 非空且 `readQueueNums>0` 时组装 `queueId=0..N-1`
+    /// 的集合；无配置返回空集。`read_queue_nums<=0` 即空集（Java 同）。
     pub fn fetch_message_queues(&self, topic: &str) -> HashSet<MessageQueue> {
         let mut set = HashSet::new();
-        // store 侧 get-or-create 语义下半/op topic 恒存在 queueId=0
-        set.insert(MessageQueue::new(topic, &self.broker_name, 0));
+        let n = self.read_queue_nums.load(Ordering::SeqCst);
+        if n > 0 {
+            for i in 0..n {
+                set.insert(MessageQueue::new(topic, &self.broker_name, i));
+            }
+        }
         set
     }
 
@@ -405,6 +424,94 @@ impl TransactionalMessageBridge {
             .lock()
             .unwrap()
             .insert((mq.topic.clone(), mq.queue_id), offset);
+    }
+
+    /// Java: `ConsumerOffsetManager#configFilePath` ——
+    /// `StorePathConfigHelper.getConsumerOffsetPath(root)` =
+    /// `<root>/config/consumerOffset.json`（4.9.2 原文该 helper 返回此形）。
+    pub fn consume_offset_path(&self) -> PathBuf {
+        self.store
+            .config
+            .store_path_root_dir
+            .join("config")
+            .join("consumerOffset.json")
+    }
+
+    /// Java: `ConsumerOffsetManager#encode` ——
+    /// `{"offsetTable":{group:{topic:{queue:offset}}}}` 三层嵌套
+    /// （group 恒为 `build_consumer_group()`）。topic/queue 升序写出。
+    pub fn encode_consume_offsets(&self) -> String {
+        let table = self.consume_offsets.lock().unwrap();
+        let mut by_topic: HashMap<&str, Vec<(i32, i64)>> = HashMap::new();
+        for ((topic, qid), off) in table.iter() {
+            by_topic.entry(topic.as_str()).or_default().push((*qid, *off));
+        }
+        let mut names: Vec<&str> = by_topic.keys().copied().collect();
+        names.sort_unstable();
+        let mut parts = Vec::new();
+        for t in names {
+            let mut qs = by_topic.remove(t).unwrap_or_default();
+            qs.sort_by_key(|(q, _)| *q);
+            let qp = qs
+                .iter()
+                .map(|(q, o)| format!("\"{}\":{}", q, o))
+                .collect::<Vec<_>>()
+                .join(",");
+            parts.push(format!("\"{}\":{{{}}}", t, qp));
+        }
+        format!(
+            "{{\"offsetTable\":{{\"{}\":{{{}}}}}}}",
+            build_consumer_group(),
+            parts.join(",")
+        )
+    }
+
+    /// Java: `ConsumerOffsetManager#decode` —— fromJson 后 `offsetTable.putAll`
+    /// （合并）。空白串 → true 无操作；结构/数字非法 → false
+    /// （Java 抛异常 → ConfigManager.load 走 loadBak）。
+    pub fn decode_consume_offsets(&self, json_string: &str) -> bool {
+        if json_string.trim().is_empty() {
+            return true;
+        }
+        match parse_consumer_offset_json(json_string) {
+            Some(entries) => {
+                let mut table = self.consume_offsets.lock().unwrap();
+                for (k, v) in entries {
+                    table.insert(k, v);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Java: `ConfigManager#persist` —— encode 写主文件（只写主文件）。
+    pub fn persist_consume_offsets(&self) -> bool {
+        let path = self.consume_offset_path();
+        if let Some(dir) = path.parent() {
+            if std::fs::create_dir_all(dir).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(&path, self.encode_consume_offsets()).is_ok()
+    }
+
+    /// Java: `ConfigManager#load/loadBak` —— 缺文件 → 空表 true（首启）；
+    /// 主文件损坏 → `.bak` 回退；`.bak` 也坏 → false。
+    pub fn load_consume_offsets(&self) -> bool {
+        let path = self.consume_offset_path();
+        match std::fs::read_to_string(&path) {
+            Ok(s) if !s.is_empty() => {
+                if self.decode_consume_offsets(&s) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        match std::fs::read_to_string(path.with_extension("json.bak")) {
+            Ok(s) if !s.is_empty() => self.decode_consume_offsets(&s),
+            _ => true,
+        }
     }
 
     /// Java: `getHalfMessage(queueId, offset, nums)` ——
@@ -606,6 +713,89 @@ impl TransactionalMessageBridge {
     fn write_op(&self, op_inner: MessageExtBrokerInner) -> bool {
         self.put_message(op_inner)
     }
+}
+
+/// 在 `text` 中找 `"key"` 后第一个花括号配平的对象，返回其内部文本。
+/// （consumerOffset.json 三层嵌套的 std-only 解析支撑；后随未知键不影响。）
+fn balanced_object_inner<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let quoted = format!("\"{}\"", key);
+    let pos = text.find(&quoted)?;
+    let after = text[pos + quoted.len()..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    let start = after.find('{')?;
+    let mut depth = 0;
+    for (i, c) in after[start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(after[start + 1..start + i].trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 顶层逗号切分（花括号/字符串内的逗号不切；topic 名按 Java 为普通字符串，
+/// 此处不处理转义——与 schedule.rs 的解析器同一约定）。
+fn split_top_level(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0;
+    let mut in_str = false;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        if in_str {
+            if c == '"' {
+                in_str = false;
+            }
+        } else {
+            match c {
+                '"' => in_str = true,
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(s[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+/// `{"offsetTable":{"<group>":{"<topic>":{"<qid>":<off>,...},...}}}` 的解析，
+/// 返回 `(topic, queueId) -> offset` 条目；group 缺失 → 空表（Java: putAll 空表）。
+fn parse_consumer_offset_json(json: &str) -> Option<HashMap<(String, i32), i64>> {
+    let outer = balanced_object_inner(json.trim(), "offsetTable")?;
+    let group_inner = match balanced_object_inner(outer, build_consumer_group()) {
+        Some(g) => g,
+        None => return Some(HashMap::new()),
+    };
+    if group_inner.is_empty() {
+        return Some(HashMap::new());
+    }
+    let mut entries = HashMap::new();
+    for pair in split_top_level(group_inner) {
+        let (k, v) = pair.split_once(':')?;
+        let topic = k.trim().trim_matches('"').to_string();
+        let v = v.trim();
+        let q_inner = v.strip_prefix('{')?.strip_suffix('}')?.trim();
+        if q_inner.is_empty() {
+            continue;
+        }
+        for qp in split_top_level(q_inner) {
+            let (qk, qv) = qp.split_once(':')?;
+            let qid: i32 = qk.trim().trim_matches('"').parse().ok()?;
+            let off: i64 = qv.trim().parse().ok()?;
+            entries.insert((topic.clone(), qid), off);
+        }
+    }
+    Some(entries)
 }
 
 // ---------------------------------------------------------------------------
@@ -828,7 +1018,14 @@ impl TransactionalMessageService {
         match result.status {
             GetMessageStatus::OffsetOverflowBadly
             | GetMessageStatus::OffsetTooSmall
-            | GetMessageStatus::NoMatchedMessage => {
+            | GetMessageStatus::NoMatchedMessage
+            // A6a 修复（并行任务新增三变体，Java PullStatus 投影）：
+            // OffsetFoundNull（索引越界 ≈ OFFSET_ILLEGAL）与
+            // MessageWasRemoving（索引在而 CommitLog 消息已删，无可解析 op，
+            // 按 NO_MATCHED_MSG 同处理）→ 推进 op 消费进度后跳过；
+            // NoMatchedLogicQueue（op 队列为空 ≈ NO_NEW_MSG）→ 原样返回。
+            | GetMessageStatus::OffsetFoundNull
+            | GetMessageStatus::MessageWasRemoving => {
                 let mq = MessageQueue::new(build_op_topic(), &self.bridge.broker_name, op_queue_id);
                 self.bridge
                     .update_consume_offset(&mq, result.next_begin_offset);
@@ -837,7 +1034,9 @@ impl TransactionalMessageService {
                     msgs: Vec::new(),
                 };
             }
-            GetMessageStatus::NoMessageInQueue | GetMessageStatus::OffsetOverflowOne => {
+            GetMessageStatus::NoMessageInQueue
+            | GetMessageStatus::OffsetOverflowOne
+            | GetMessageStatus::NoMatchedLogicQueue => {
                 return OpPullOutcome {
                     next_begin_offset: op_offset,
                     msgs: Vec::new(),
@@ -1207,6 +1406,115 @@ impl TransactionalMessageService {
                 self.bridge.update_consume_offset(&op_queue, new_op_offset);
             }
         }
+        // Java: `ConsumerOffsetManager#persist` 的对等——单次全量扫描结束即落盘
+        // （half/op 回查进度不丢；失败静默，Java 侧记 error 日志后继续）。
+        self.bridge.persist_consume_offsets();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TransactionalMessageCheckService —— 对齐
+// `org.apache.rocketmq.broker.transaction.TransactionalMessageCheckService`
+// ---------------------------------------------------------------------------
+
+/// Java: `TransactionalMessageCheckService extends ServiceThread` ——
+/// broker 侧定时回查线程（`waitForRunning(checkInterval)` + `onWaitEnd` 调
+/// `transactionalMessageService.check(timeout, checkMax, listener)`）。
+/// 本移植为 store 侧对等体：`start()` 起后台线程按 `check_interval_millis`
+/// 周期调 `TransactionalMessageService#check`，`shutdown()` 可停止
+/// （Java `shutdown()` 对等；`is_stopped()` 对应 `ServiceThread#isStopped`）。
+pub struct TransactionalMessageCheckService {
+    service: Arc<TransactionalMessageService>,
+    listener: Arc<dyn TransactionalCheckListener + Send + Sync>,
+    /// Java: `brokerConfig.getTransactionTimeOut` 默认 6000（BrokerConfig.java:166）
+    transaction_timeout: i64,
+    /// Java: `brokerConfig.getTransactionCheckMax` 默认 15（BrokerConfig.java:172）
+    transaction_check_max: i32,
+    /// Java: `brokerConfig.getTransactionCheckInterval` 默认 60000（BrokerConfig.java:178）
+    check_interval_millis: u64,
+    stopped: Arc<AtomicBool>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl TransactionalMessageCheckService {
+    /// Java 默认三参（timeout=6000 / checkMax=15 / interval=60s）。
+    pub const DEFAULT_TRANSACTION_TIMEOUT: i64 = 6000;
+    /// Java: `BrokerConfig#transactionCheckMax` 默认 15
+    pub const DEFAULT_TRANSACTION_CHECK_MAX: i32 = 15;
+    /// Java: `BrokerConfig#transactionCheckInterval` 默认 60000（ms）
+    pub const DEFAULT_CHECK_INTERVAL_MILLIS: u64 = 60_000;
+
+    pub fn new(
+        service: Arc<TransactionalMessageService>,
+        listener: Arc<dyn TransactionalCheckListener + Send + Sync>,
+    ) -> Self {
+        Self::with_config(
+            service,
+            listener,
+            Self::DEFAULT_TRANSACTION_TIMEOUT,
+            Self::DEFAULT_TRANSACTION_CHECK_MAX,
+            Self::DEFAULT_CHECK_INTERVAL_MILLIS,
+        )
+    }
+
+    pub fn with_config(
+        service: Arc<TransactionalMessageService>,
+        listener: Arc<dyn TransactionalCheckListener + Send + Sync>,
+        transaction_timeout: i64,
+        transaction_check_max: i32,
+        check_interval_millis: u64,
+    ) -> Self {
+        Self {
+            service,
+            listener,
+            transaction_timeout,
+            transaction_check_max,
+            check_interval_millis,
+            stopped: Arc::new(AtomicBool::new(true)),
+            handle: Mutex::new(None),
+        }
+    }
+
+    /// Java: `run()` 的 `waitForRunning(interval)` + `onWaitEnd()` ——
+    /// 每轮先睡一个周期再全量 `check()`（首检同样延迟一个周期，与 Java 一致）。
+    /// 启动时先 `load_consume_offsets()`（上次回查进度恢复）。
+    /// 重复 `start()` 无操作（幂等）。
+    pub fn start(&self) {
+        let mut guard = self.handle.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        self.service.bridge.load_consume_offsets();
+        self.stopped.store(false, Ordering::SeqCst);
+        let service = self.service.clone();
+        let listener = self.listener.clone();
+        let stopped = self.stopped.clone();
+        let timeout = self.transaction_timeout;
+        let max = self.transaction_check_max;
+        let interval = self.check_interval_millis;
+        *guard = Some(std::thread::spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(interval));
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                service.check(timeout, max, &*listener);
+            }
+        }));
+    }
+
+    /// Java: `shutdown()` —— 停线程并 join（此处 join 忽略 panic，等同
+    /// ServiceThread 停后 `isStopped()==true`）。
+    pub fn shutdown(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+
+    /// Java: `ServiceThread#isStopped`
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 }
 
@@ -1691,6 +1999,110 @@ mod tests {
         let svc = TransactionalMessageService::new(store, "broker-a");
         let set = svc.bridge.fetch_message_queues(build_half_topic());
         assert!(set.contains(&MessageQueue::new(build_half_topic(), "broker-a", 0)));
+    }
+
+    /// fetch_message_queues 多队列：readQueueNums 参数化（默认 1 单测直行）。
+    #[test]
+    fn fetch_message_queues_multi_queue() {
+        let (store, dir) = test_store("mq_multi");
+        let svc = TransactionalMessageService::new(store, "broker-a");
+        // 默认 1
+        assert_eq!(svc.bridge.fetch_message_queues(build_half_topic()).len(), 1);
+        // 调大 → 0..N-1
+        svc.bridge.set_read_queue_nums(3);
+        let set = svc.bridge.fetch_message_queues(build_half_topic());
+        assert_eq!(set.len(), 3);
+        for i in 0..3 {
+            assert!(set.contains(&MessageQueue::new(build_half_topic(), "broker-a", i)));
+        }
+        // 0 → 空集（Java: readQueueNums>0 才组装）
+        svc.bridge.set_read_queue_nums(0);
+        assert!(svc.bridge.fetch_message_queues(build_half_topic()).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// consume-offset 落盘金子：consumerOffset.json 三层嵌套 group/topic/queue。
+    #[test]
+    fn consume_offset_persist_and_load_roundtrip() {
+        let (store, dir) = test_store("off_rt");
+        let svc = TransactionalMessageService::new(store, "broker-a");
+        let half_mq = MessageQueue::new(build_half_topic(), "broker-a", 0);
+        let op_mq = MessageQueue::new(build_op_topic(), "broker-a", 0);
+        svc.bridge.update_consume_offset(&half_mq, 11);
+        svc.bridge.update_consume_offset(&op_mq, 4);
+        assert!(svc.bridge.persist_consume_offsets());
+        let raw = std::fs::read_to_string(dir.join("config").join("consumerOffset.json")).unwrap();
+        // 金子：group 值为 "CID_RMQ_SYS_TRANS"（Java MixAll 常量名 CID_SYS_RMQ_TRANS
+        // 的值即此，注意名值字母序不同），topic/queue 升序
+        let expected = "{\"offsetTable\":{\"CID_RMQ_SYS_TRANS\":{\"RMQ_SYS_TRANS_HALF_TOPIC\":{\"0\":11},\"RMQ_SYS_TRANS_OP_HALF_TOPIC\":{\"0\":4}}}}";
+        assert_eq!(raw, expected);
+        // 新 bridge（同 store）load 恢复
+        let bridge2 = TransactionalMessageBridge::new(svc.bridge.store.clone(), "broker-a");
+        assert!(bridge2.load_consume_offsets());
+        assert_eq!(bridge2.fetch_consume_offset(&half_mq), 11);
+        assert_eq!(bridge2.fetch_consume_offset(&op_mq), 4);
+        // 缺文件（首启）→ true 空表
+        let dir2 = std::env::temp_dir().join("arookieofc_mq_txn_off_missing");
+        let _ = std::fs::remove_dir_all(&dir2);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            store_path_root_dir: dir2.clone(),
+            ..Default::default()
+        };
+        let store2 = Arc::new(DefaultMessageStore::new(config));
+        let bridge3 = TransactionalMessageBridge::new(store2, "broker-a");
+        assert!(bridge3.load_consume_offsets());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    /// check() 结束落盘 consumeOffset.json（回查进度不丢）。
+    #[test]
+    fn check_persists_consume_offsets() {
+        let (store, dir) = test_store("check_persist");
+        let svc = TransactionalMessageService::new(store.clone(), "broker-a");
+        let mut inner = prepared_inner("PTopic", 0, "PG_P");
+        inner.message_ext.born_timestamp = now_millis() - 120_000; // 超免疫期→重排
+        assert_eq!(svc.prepare_message(inner).status, PutMessageStatus::Ok);
+        // storeTimestamp 落盘打点在后：50ms 间隔保证 fresh-store 判定为假
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let listener = CountingCheckListener::default();
+        svc.check(6000, 15, &listener);
+        assert_eq!(*listener.half_calls.lock().unwrap(), 1);
+        let raw = std::fs::read_to_string(dir.join("config").join("consumerOffset.json")).unwrap();
+        assert!(
+            raw.contains("\"RMQ_SYS_TRANS_HALF_TOPIC\":{\"0\":1}"),
+            "half 进度 0→1 已落盘：{}",
+            raw
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// TransactionalMessageCheckService：60s 周期（此处 50ms）后台线程
+    /// 触发回查；shutdown 可停止（Java ServiceThread 对等）。
+    #[test]
+    fn check_service_thread_runs_and_stops() {
+        let (store, dir) = test_store("check_svc");
+        let svc = Arc::new(TransactionalMessageService::new(store, "broker-a"));
+        let mut inner = prepared_inner("SvcTopic", 0, "PG_S");
+        inner.message_ext.born_timestamp = now_millis() - 120_000; // 超免疫期
+        assert_eq!(svc.prepare_message(inner).status, PutMessageStatus::Ok);
+        std::thread::sleep(std::time::Duration::from_millis(50)); // 新存判定确定性
+        let counter = Arc::new(CountingCheckListener::default());
+        let listener: Arc<dyn TransactionalCheckListener + Send + Sync> = counter.clone();
+        let checker =
+            TransactionalMessageCheckService::with_config(svc, listener, 6000, 15, 50);
+        assert!(checker.is_stopped(), "启动前 stopped");
+        checker.start();
+        assert!(!checker.is_stopped(), "启动后运行中");
+        checker.start(); // 重复 start 幂等
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        checker.shutdown();
+        assert!(checker.is_stopped(), "shutdown 后 stopped");
+        assert!(
+            *counter.half_calls.lock().unwrap() >= 1,
+            "后台周期内至少回查一次"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// consume offset 回退 minOffset + 提交后命中

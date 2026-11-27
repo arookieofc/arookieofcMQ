@@ -46,6 +46,19 @@ impl DataVersion {
         self.counter.load(Ordering::SeqCst)
     }
 
+    /// Java: `DataVersion#setTimestamp`（DataVersion.java:40-42）
+    pub fn set_timestamp(&self, timestamp: i64) {
+        self.timestamp.store(timestamp, Ordering::SeqCst);
+    }
+
+    /// Java: `DataVersion#setCounter(AtomicLong)`（DataVersion.java:48-50）
+    /// 偏差上报：Java 替换整个 `AtomicLong` 引用（含共享别名语义）；
+    /// Rust 侧 `AtomicI64` 字段不可替换引用，此处存入计数值，
+    /// 对单对象可观察行为（get/counter/encode/equals）与原文一致。
+    pub fn set_counter(&self, counter: i64) {
+        self.counter.store(counter, Ordering::SeqCst);
+    }
+
     /// Java: `assignNewOne(dataVersion)` —— 对齐到指定版本
     pub fn assign_new_one(&self, other: &DataVersion) {
         self.timestamp
@@ -60,9 +73,10 @@ impl DataVersion {
         self.counter.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Java: `equals` —— timestamp 与 counter 都相等
-    /// （任一 counter 为 null 的分支在 Rust 无 null 中不存在：
-    /// counter 恒为 AtomicI64）。
+    /// Java: `equals`（DataVersion.java:52-70）—— timestamp 与 counter 都相等
+    /// 空 counter 语义：Java 任一 counter 为 null 时，仅当双方同为 null 才相等；
+    /// Rust 侧 counter 恒为 `AtomicI64`（无 null），该分支不可达，
+    /// 此处恒按“双方非空比 longValue”分支执行，与原文非空路径一致。
     pub fn version_equal(&self, other: &DataVersion) -> bool {
         self.timestamp() == other.timestamp() && self.counter() == other.counter()
     }
@@ -200,5 +214,40 @@ mod tests {
         assert!(DataVersion::decode(b"not-json").is_err());
         assert!(DataVersion::decode(b"{}").is_err());
         assert!(DataVersion::decode(br#"{"counter":"x"}"#).is_err());
+    }
+
+    /// Java: setTimestamp/setCounter 写入口（DataVersion.java:40-50）
+    #[test]
+    fn setters_write_through() {
+        let dv = DataVersion::empty();
+        dv.set_timestamp(123456789);
+        dv.set_counter(42);
+        assert_eq!(dv.timestamp(), 123456789);
+        assert_eq!(dv.counter(), 42);
+        // 写入口与 nextVersion/assignNewOne 互通
+        dv.next_version();
+        assert_eq!(dv.counter(), 43);
+        let other = DataVersion::empty();
+        other.assign_new_one(&dv);
+        assert_eq!(other, dv);
+    }
+
+    /// Java: equals 空 counter 语义（DataVersion.java:65-69）
+    /// Rust 无 null：覆盖“双相等/单字段不等”即等价原文非空路径全分支
+    #[test]
+    fn equals_counter_semantics_without_null() {
+        let mk = |ts: i64, c: i64| {
+            let dv = DataVersion::empty();
+            dv.set_timestamp(ts);
+            dv.set_counter(c);
+            dv
+        };
+        assert!(mk(1, 2).version_equal(&mk(1, 2)));
+        assert!(!mk(1, 2).version_equal(&mk(1, 3))); // counter 不等
+        assert!(!mk(1, 2).version_equal(&mk(9, 2))); // timestamp 不等
+        assert!(!mk(1, 2).version_equal(&mk(9, 3)));
+        // PartialEq 与 version_equal 同构
+        assert_eq!(mk(5, 6), mk(5, 6));
+        assert_ne!(mk(5, 6), mk(5, 7));
     }
 }

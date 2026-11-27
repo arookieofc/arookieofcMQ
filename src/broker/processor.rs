@@ -8,16 +8,27 @@
 //!   `CommitLog#putMessage` 改写进 half topic）
 //!
 //! extFields 协议（Java 版 SEND_MESSAGE / PULL_MESSAGE 请求头字段，节选）：
-//! SEND_MESSAGE: producerGroup / topic / queueId / sysFlag / bornTimestamp /
-//!               flag / properties / reconsumeTimes / body(CRC)
+//! SEND_MESSAGE: producerGroup / topic / defaultTopic / defaultTopicQueueNums /
+//!               queueId / sysFlag / bornTimestamp / flag / properties /
+//!               reconsumeTimes / unitMode / batch / maxReconsumeTimes / body
+//!               （V2 短字段见 SendMessageRequestHeaderV2.createSendMessageRequestHeaderV1
+//!               57-72 行：a→producerGroup … m→batch）
+//! CONSUMER_SEND_MSG_BACK: group / originTopic / originMsgId / offset /
+//!               delayLevel / unitMode / maxReconsumeTimes
 //! PULL_MESSAGE: consumerGroup / topic / queueId / queueOffset / maxMsgNums /
 //!               sysFlag / commitOffset / suspendTimeoutMillis / subExpression
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::common::message::{MessageExt, MessageExtBrokerInner};
-use crate::remoting::command::{RemotingCommand, ResponseCode};
-use crate::store::commit_log::PutMessageStatus;
+use crate::common::message::{
+    message_const, message_sys_flag, MessageDecoder, MessageExt, MessageExtBrokerInner,
+};
+use crate::common::{mix_all, perm_name, topic_validator};
+use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
+use crate::store::commit_log::{PutMessageResult, PutMessageStatus};
 use crate::store::default_message_store::{DefaultMessageStore, GetMessageStatus};
 use crate::store::transaction::{EndTransactionRequestHeader, TransactionalMessageService};
 
@@ -31,149 +42,1446 @@ pub struct BrokerRequestContext {
 }
 
 // ---------------------------------------------------------------------------
-// SendMessageProcessor —— 对齐 org.apache.rocketmq.broker.processor.SendMessageProcessor
+// SendMessageProcessor —— 对齐
+// org.apache.rocketmq.broker.processor.SendMessageProcessor
+// （asyncProcessRequest 88-107 / asyncConsumerSendMsgBack 115-262 /
+//  asyncSendMessage 265-328 / handleRetryAndDLQ 343-386 /
+//  handlePutMessageResult 464-573 / asyncSendBatchMessage 575-620 /
+//  randomQueueId 681-683 / preSend 685-711；
+//  msgCheck 见 AbstractSendMessageProcessor 167-235）
 // ---------------------------------------------------------------------------
+
+/// 文件内 Topic 配置快照 —— 对齐 TopicConfig.java:37-79 行
+/// （`readQueueNums / writeQueueNums / perm / topicFilterType / topicSysFlag / order`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TopicConfig {
+    topic_name: String,
+    read_queue_nums: i32,
+    write_queue_nums: i32,
+    perm: i32,
+    filter_type: TopicFilterType,
+    sys_flag: i32,
+    order: bool,
+}
+
+/// 对齐 TopicFilterType.java：`SINGLE_TAG / MULTI_TAG`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopicFilterType {
+    SingleTag,
+    MultiTag,
+}
+
+/// 对齐 TopicConfig.java:63-73 行 `toString()`：
+/// `"TopicConfig [topicName=..., readQueueNums=..., writeQueueNums=..., perm=" +
+/// PermName.perm2String(perm) + ", topicFilterType=..., topicSysFlag=..., order=...]"`
+/// —— queueId 越界 remark 原样引用该格式。
+impl std::fmt::Display for TopicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let filter = match self.filter_type {
+            TopicFilterType::SingleTag => "SINGLE_TAG",
+            TopicFilterType::MultiTag => "MULTI_TAG",
+        };
+        write!(
+            f,
+            "TopicConfig [topicName={}, readQueueNums={}, writeQueueNums={}, perm={}, topicFilterType={}, topicSysFlag={}, order={}]",
+            self.topic_name,
+            self.read_queue_nums,
+            self.write_queue_nums,
+            perm_name::perm2string(self.perm),
+            filter,
+            self.sys_flag,
+            self.order
+        )
+    }
+}
+
+/// 文件内订阅组配置快照 —— 对齐 SubscriptionGroupConfig.java 默认值
+/// （`retryQueueNums = 1` / `retryMaxTimes = 16` / `consumeEnable = true` /
+/// `whichBrokerWhenConsumeSlowly = 1` / `brokerId = MASTER_ID`）。
+#[derive(Debug, Clone)]
+struct SubscriptionGroupConfigSnapshot {
+    #[allow(dead_code)]
+    group_name: String,
+    retry_queue_nums: i32,
+    retry_max_times: i32,
+    /// 对齐 `SubscriptionGroupConfig#consumeEnable`（默认 true；
+    /// PullMessageProcessor.java:117-121 行 `!isConsumeEnable()` → NO_PERMISSION）。
+    consume_enable: bool,
+    /// 对齐 `SubscriptionGroupConfig#whichBrokerWhenConsumeSlowly`（默认 1；
+    /// PullMessageProcessor.java:248-277 行 suggestWhichBrokerId 回填）。
+    which_broker_when_consume_slowly: i64,
+    /// 对齐 `SubscriptionGroupConfig#brokerId`（默认 `MixAll.MASTER_ID = 0`；
+    /// PullMessageProcessor.java:270-274 行消费正常时回填）。
+    broker_id: i64,
+}
+
+impl SubscriptionGroupConfigSnapshot {
+    fn new(group_name: &str) -> Self {
+        Self {
+            group_name: group_name.to_string(),
+            retry_queue_nums: 1,
+            retry_max_times: 16,
+            consume_enable: true,
+            which_broker_when_consume_slowly: 1,
+            broker_id: mix_all::MASTER_ID,
+        }
+    }
+}
+
+/// Java BrokerConfig 默认值快照（BrokerConfig.java:37-57 行）：读写权限、
+/// 默认队列数 8、自动创建开关开、`startAcceptSendRequestTimeStamp = 0`。
+/// 本文件 statics 即这些字段的单机 stand-in（对照 risks：无跨文件 BrokerController）。
+static BROKER_PERMISSION: AtomicI32 = AtomicI32::new(perm_name::PERM_READ | perm_name::PERM_WRITE);
+static AUTO_CREATE_TOPIC_ENABLE: AtomicBool = AtomicBool::new(true);
+static AUTO_CREATE_SUBSCRIPTION_GROUP: AtomicBool = AtomicBool::new(true);
+static START_ACCEPT_SEND_REQUEST_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
+/// `randomQueueId` 的随机源（SendMessageProcessor.java:681-683 行
+/// `this.random.nextInt(writeQueueNums)`；std-only 用 xorshift64* 自举，
+/// 值域分布等价、字节序列不必与 JDK Random 一致，见 deviations）。
+static SEND_RANDOM_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+/// broker 角色 —— 对齐 `MessageStoreConfig#brokerRole`
+/// （MessageStoreConfig.java:130 行，默认 `ASYNC_MASTER`）。
+/// 用 i32 存档：0 = ASYNC_MASTER，1 = SYNC_MASTER，2 = SLAVE。
+static BROKER_ROLE: AtomicI32 = AtomicI32::new(0);
+/// 对齐 `BrokerConfig#slaveReadEnable`（BrokerConfig.java:117 行，默认 false）。
+static SLAVE_READ_ENABLE: AtomicBool = AtomicBool::new(false);
+/// 对齐 `MessageStoreConfig#offsetCheckInSlave`（MessageStoreConfig.java:139 行，
+/// 默认 false；PullMessageProcessor.java:430-431 行 OffsetMoved 纠偏门控）。
+static OFFSET_CHECK_IN_SLAVE: AtomicBool = AtomicBool::new(false);
+
+/// 文件内 consumer 位点表 —— 对齐
+/// `ConsumerOffsetManager#offsetTable`（`(group, topic, queueId) → offset`；
+/// `commitOffset(clientHost, group, topic, queueId, offset)`）。
+/// 偏差：Java 版由 BrokerController 持有的 ConsumerOffsetManager 跨处理器共享并
+/// 落盘（`consumerOffset.json`）；本文件无跨文件 BrokerController（见 deviations），
+/// 此处为拉取守卫任务的最小内存 stand-in（随拉取捎带提交写入，不落盘）。
+fn consumer_offset_table() -> &'static Mutex<HashMap<(String, String, i32), i64>> {
+    static TABLE: OnceLock<Mutex<HashMap<(String, String, i32), i64>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 对齐 `BrokerRole.java`（`ASYNC_MASTER / SYNC_MASTER / SLAVE`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrokerRole {
+    AsyncMaster = 0,
+    SyncMaster = 1,
+    Slave = 2,
+}
+
+fn broker_role() -> BrokerRole {
+    match BROKER_ROLE.load(Ordering::Relaxed) {
+        1 => BrokerRole::SyncMaster,
+        2 => BrokerRole::Slave,
+        _ => BrokerRole::AsyncMaster,
+    }
+}
+
+/// 对齐 `PullSysFlag.java`：
+/// `FLAG_COMMIT_OFFSET = 0x1 / FLAG_SUSPEND = 0x2 / FLAG_SUBSCRIPTION = 0x4 /
+/// FLAG_CLASS_FILTER = 0x8`（`buildSysFlag(commit, suspend, sub, classFilter)`
+/// 按位或；`hasXxxFlag(sysFlag)` 按位与判）。
+mod pull_sys_flag {
+    pub const FLAG_COMMIT_OFFSET: i32 = 0x1;
+    pub const FLAG_SUSPEND: i32 = 0x1 << 1;
+    #[allow(dead_code)]
+    pub const FLAG_SUBSCRIPTION: i32 = 0x1 << 2;
+    #[allow(dead_code)]
+    pub const FLAG_CLASS_FILTER: i32 = 0x1 << 3;
+
+    pub fn has_commit_offset_flag(sys_flag: i32) -> bool {
+        (sys_flag & FLAG_COMMIT_OFFSET) == FLAG_COMMIT_OFFSET
+    }
+
+    pub fn has_suspend_flag(sys_flag: i32) -> bool {
+        (sys_flag & FLAG_SUSPEND) == FLAG_SUSPEND
+    }
+
+    #[allow(dead_code)]
+    pub fn has_subscription_flag(sys_flag: i32) -> bool {
+        (sys_flag & FLAG_SUBSCRIPTION) == FLAG_SUBSCRIPTION
+    }
+}
+
+/// 文件内 Topic 表 —— 对齐 TopicConfigManager#topicConfigTable（TopicConfigManager.java）。
+fn topic_table() -> &'static Mutex<HashMap<String, TopicConfig>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, TopicConfig>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 文件内订阅组表 —— 对齐 SubscriptionGroupManager#subscriptionGroupTable
+/// （SubscriptionGroupManager.java:37-38、121-136 行查找/自动创建语义）。
+fn subscription_table() -> &'static Mutex<HashMap<String, SubscriptionGroupConfigSnapshot>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, SubscriptionGroupConfigSnapshot>>> =
+        OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 对齐 TopicSysFlag.java:25-33 行：
+/// `buildSysFlag(unit, hasUnitSub) = (unit ? 1 : 0) | (hasUnitSub ? 2 : 0)`。
+fn build_topic_sys_flag(unit: bool, has_unit_sub: bool) -> i32 {
+    (i32::from(unit)) | (i32::from(has_unit_sub) << 1)
+}
+
+/// 对齐 FAQUrl.java:26-28/41-57 行：
+/// `suggestTodo(url) = "\nSee {url} for further details."`。
+fn faq_suggest_todo(url: &str) -> String {
+    format!("\nSee {} for further details.", url)
+}
+
+/// FAQ 地址常量（FAQUrl.java:31-40 行）。
+const APPLY_TOPIC_URL: &str = "http://rocketmq.apache.org/docs/faq/";
+const SUBSCRIPTION_GROUP_NOT_EXIST_URL: &str = "http://rocketmq.apache.org/docs/faq/";
+
+/// 对齐 BrokerConfig.java:45 行 `defaultTopicQueueNums = 8`。
+const DEFAULT_TOPIC_QUEUE_NUMS: i32 = 8;
+/// 对齐 BrokerConfig.java:41 行 `brokerClusterName = "DefaultCluster"`。
+/// 本项目无 BrokerController，取默认值注入 CLUSTER 属性（见 deviations）。
+const BROKER_CLUSTER_NAME: &str = "DefaultCluster";
+// MSG_REGION 默认值引用 `mix_all::DEFAULT_TRACE_REGION_ID`
+//（MixAll.java:81 行 `"DefaultRegion"`）。
+/// 对齐 AbstractSendMessageProcessor.java:62 行 `DLQ_NUMS_PER_GROUP = 1`。
+const DLQ_NUMS_PER_GROUP: i32 = 1;
+/// 批量 topic 长度上限 —— 对齐 asyncSendBatchMessage 581-585 行
+/// `topic.length() > Byte.MAX_VALUE`（127）。
+const MAX_BATCH_TOPIC_LEN: usize = i8::MAX as usize;
+/// storeHost 固定回环 —— 对齐 SendMessageProcessor.java:285/294 行
+/// `getStoreHost()`（本项目无网络监听地址，取 127.0.0.1:10911，见 deviations）。
+fn store_host_v4() -> SocketAddrV4 {
+    SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911)
+}
+
+/// 对齐 SendMessageProcessor.java:681-683 行 randomQueueId。
+fn random_queue_id(write_queue_nums: i32) -> i32 {
+    if write_queue_nums <= 1 {
+        return 0;
+    }
+    let mut x = SEND_RANDOM_STATE.load(Ordering::Relaxed);
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    SEND_RANDOM_STATE.store(x, Ordering::Relaxed);
+    ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % write_queue_nums as u64) as i32
+}
+
+/// 归一化后的发送请求头 —— 对齐 SendMessageRequestHeader.java:29-56 行字段；
+/// V2 短字段按 createSendMessageRequestHeaderV1（57-72 行）先翻译为 V1 长名：
+/// a→producerGroup b→topic c→defaultTopic d→defaultTopicQueueNums e→queueId
+/// f→sysFlag g→bornTimestamp h→flag i→properties j→reconsumeTimes k→unitMode
+/// l→maxReconsumeTimes（字段注释写作 consumeRetryTimes，以工厂方法映射为准）
+/// m→batch。
+#[derive(Debug, Clone, Default)]
+struct SendMessageHeader {
+    producer_group: String,
+    topic: String,
+    default_topic: String,
+    default_topic_queue_nums: i32,
+    queue_id: i32,
+    sys_flag: i32,
+    born_timestamp: i64,
+    flag: i32,
+    properties: String,
+    reconsume_times: i32,
+    unit_mode: bool,
+    is_batch: bool,
+    max_reconsume_times: Option<i32>,
+}
+
+fn header_field<'a>(request: &'a RemotingCommand, long: &str, short: &str) -> Option<&'a str> {
+    request
+        .get_ext_field(long)
+        .or_else(|| request.get_ext_field(short))
+}
+
+fn parse_i32_field(request: &RemotingCommand, long: &str, short: &str, default: i32) -> i32 {
+    header_field(request, long, short)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+fn parse_bool_field(request: &RemotingCommand, long: &str, short: &str) -> bool {
+    header_field(request, long, short)
+        .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+        .unwrap_or(false)
+}
+
+fn parse_send_header(request: &RemotingCommand) -> SendMessageHeader {
+    let default_topic = header_field(request, "defaultTopic", "c")
+        .unwrap_or(mix_all::DEFAULT_TOPIC)
+        .to_string();
+    SendMessageHeader {
+        producer_group: header_field(request, "producerGroup", "a")
+            .unwrap_or("")
+            .to_string(),
+        topic: header_field(request, "topic", "b").unwrap_or("").to_string(),
+        default_topic_queue_nums: parse_i32_field(
+            request,
+            "defaultTopicQueueNums",
+            "d",
+            DEFAULT_TOPIC_QUEUE_NUMS,
+        ),
+        default_topic,
+        queue_id: parse_i32_field(request, "queueId", "e", 0),
+        sys_flag: parse_i32_field(request, "sysFlag", "f", 0),
+        born_timestamp: header_field(request, "bornTimestamp", "g")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(crate::common::message::now_millis),
+        flag: parse_i32_field(request, "flag", "h", 0),
+        properties: header_field(request, "properties", "i")
+            .unwrap_or("")
+            .to_string(),
+        reconsume_times: parse_i32_field(request, "reconsumeTimes", "j", 0),
+        unit_mode: parse_bool_field(request, "unitMode", "k"),
+        is_batch: parse_bool_field(request, "batch", "m"),
+        // Java: `request.getVersion() > MQVersion.Version.V3_4_9.ordinal()`
+        // 才采信该头；本机协议 version 恒 0（见 deviations），此处以“字段出现”
+        // 作为等价的存在性判定。
+        max_reconsume_times: header_field(request, "maxReconsumeTimes", "l")
+            .and_then(|s| s.parse().ok()),
+    }
+}
+
+/// 对齐 TopicConfigManager.java:110-275 行 selectTopicConfig / createTopic：
+/// 默认 topic（TBW102）仅在自动创建开启时兜底；新建 topic 继承默认队列数
+/// （`min(clientDefaultTopicQueueNums, defaultWriteQueueNums)`）、清除
+/// `PERM_INHERIT`、继承 filterType、带上调用方 topicSysFlag；TBW102 且关闭
+/// 自动创建时把默认配置 perm 重置为读写（Java:235-253 行）。
+fn create_topic_in_send_message_method(
+    topic: &str,
+    default_topic: &str,
+    remote_address: &str,
+    client_default_topic_queue_nums: i32,
+    topic_sys_flag: i32,
+) -> Option<TopicConfig> {
+    if let Some(config) = topic_table().lock().unwrap().get(topic) {
+        return Some(config.clone());
+    }
+    if AUTO_CREATE_TOPIC_ENABLE.load(Ordering::Relaxed) {
+        let mut table = topic_table().lock().unwrap();
+        table.entry(mix_all::DEFAULT_TOPIC.to_string()).or_insert(TopicConfig {
+            topic_name: mix_all::DEFAULT_TOPIC.to_string(),
+            read_queue_nums: DEFAULT_TOPIC_QUEUE_NUMS,
+            write_queue_nums: DEFAULT_TOPIC_QUEUE_NUMS,
+            perm: perm_name::PERM_INHERIT | perm_name::PERM_READ | perm_name::PERM_WRITE,
+            filter_type: TopicFilterType::SingleTag,
+            sys_flag: 0,
+            order: false,
+        });
+    }
+    let mut table = topic_table().lock().unwrap();
+    if let Some(config) = table.get(topic) {
+        return Some(config.clone());
+    }
+    let mut default_config = table.get(default_topic).cloned()?;
+    let queue_nums = client_default_topic_queue_nums.min(default_config.write_queue_nums);
+    if default_topic == mix_all::DEFAULT_TOPIC && !AUTO_CREATE_TOPIC_ENABLE.load(Ordering::Relaxed)
+    {
+        default_config.perm = perm_name::PERM_READ | perm_name::PERM_WRITE;
+        if let Some(stored) = table.get_mut(default_topic) {
+            stored.perm = default_config.perm;
+        }
+    }
+    if !perm_name::is_inherited(default_config.perm) {
+        return None;
+    }
+    let queue_nums = queue_nums.max(0);
+    let perm = default_config.perm & (!perm_name::PERM_INHERIT);
+    let config = TopicConfig {
+        topic_name: topic.to_string(),
+        read_queue_nums: queue_nums,
+        write_queue_nums: queue_nums,
+        perm,
+        filter_type: default_config.filter_type,
+        sys_flag: topic_sys_flag,
+        order: false,
+    };
+    eprintln!(
+        "create new topic by default topic:[{}] {} producer:[{}]",
+        default_topic, config, remote_address
+    );
+    table.insert(topic.to_string(), config.clone());
+    Some(config)
+}
+
+/// 对齐 AbstractSendMessageProcessor.java:82-105 行
+/// createTopicInSendMessageBackMethod（get-or-create，filter 固定 SINGLE_TAG）。
+fn create_topic_in_send_message_back_method(
+    topic: &str,
+    queue_nums: i32,
+    perm: i32,
+    topic_sys_flag: i32,
+) -> TopicConfig {
+    let mut table = topic_table().lock().unwrap();
+    table
+        .entry(topic.to_string())
+        .or_insert_with(|| TopicConfig {
+            topic_name: topic.to_string(),
+            read_queue_nums: queue_nums,
+            write_queue_nums: queue_nums,
+            perm,
+            filter_type: TopicFilterType::SingleTag,
+            sys_flag: topic_sys_flag,
+            order: false,
+        })
+        .clone()
+}
+
+/// 对齐 TopicConfigManager.java:361-371 行 isOrderTopic（查表 order 标志）。
+fn is_order_topic(topic: &str) -> bool {
+    topic_table()
+        .lock()
+        .unwrap()
+        .get(topic)
+        .map(|c| c.order)
+        .unwrap_or(false)
+}
+
+/// 对齐 SubscriptionGroupManager.java:121-136 行 findSubscriptionGroupConfig：
+/// 缺失时若自动创建开或为系统组则新建默认配置，否则返回 None。
+fn find_or_create_subscription_group(group: &str) -> Option<SubscriptionGroupConfigSnapshot> {
+    let mut table = subscription_table().lock().unwrap();
+    if let Some(config) = table.get(group) {
+        return Some(config.clone());
+    }
+    if AUTO_CREATE_SUBSCRIPTION_GROUP.load(Ordering::Relaxed)
+        || mix_all::is_sys_consumer_group(group)
+    {
+        let config = SubscriptionGroupConfigSnapshot::new(group);
+        table.insert(group.to_string(), config.clone());
+        return Some(config);
+    }
+    None
+}
+
+/// 对齐 AbstractSendMessageProcessor.java:167-235 行 msgCheck 全流程：
+/// broker 写权限守卫（仅 order topic，:171-176）→ validateTopic（:177-179）→
+/// isNotAllowedSendTopic（:180-182）→ select/create（:184-195，unitMode 下
+/// retry topic sysFlag=2 / 非 retry sysFlag=1，:186-192）→ retry 前缀兜底
+/// （:196-201）→ TOPIC_NOT_EXIST（:202-209）→ queueId 越界（:210-231）。
+/// 返回 None 时 response 已按原文填好 code/remark。
+fn msg_check(
+    header: &SendMessageHeader,
+    response: &mut RemotingCommand,
+) -> Option<TopicConfig> {
+    let broker_permission = BROKER_PERMISSION.load(Ordering::Relaxed);
+    if !perm_name::is_writable(broker_permission) && is_order_topic(&header.topic) {
+        response.code = ResponseCode::NoPermission as i32;
+        response.remark = Some(format!(
+            "the broker[{}] sending message is forbidden",
+            broker_name()
+        ));
+        return None;
+    }
+    if !topic_validator::validate_topic(&header.topic, response) {
+        return None;
+    }
+    if topic_validator::is_not_allowed_send_topic_with_response(&header.topic, response) {
+        return None;
+    }
+    let mut topic_sys_flag = 0;
+    if header.unit_mode {
+        if header.topic.starts_with(mix_all::RETRY_GROUP_TOPIC_PREFIX) {
+            topic_sys_flag = build_topic_sys_flag(false, true);
+        } else {
+            topic_sys_flag = build_topic_sys_flag(true, false);
+        }
+    }
+    eprintln!(
+        "the topic {} not exist, producer: {}",
+        header.topic, header.producer_group
+    );
+    let mut topic_config = create_topic_in_send_message_method(
+        &header.topic,
+        &header.default_topic,
+        &header.producer_group,
+        header.default_topic_queue_nums,
+        topic_sys_flag,
+    );
+    if topic_config.is_none() && header.topic.starts_with(mix_all::RETRY_GROUP_TOPIC_PREFIX) {
+        topic_config = Some(create_topic_in_send_message_back_method(
+            &header.topic,
+            1,
+            perm_name::PERM_WRITE | perm_name::PERM_READ,
+            topic_sys_flag,
+        ));
+    }
+    let Some(topic_config) = topic_config else {
+        response.code = ResponseCode::TopicNotExist as i32;
+        response.remark = Some(format!(
+            "topic[{}] not exist, apply first please!{}",
+            header.topic,
+            faq_suggest_todo(APPLY_TOPIC_URL)
+        ));
+        return None;
+    };
+    let id_valid = topic_config
+        .write_queue_nums
+        .max(topic_config.read_queue_nums);
+    if header.queue_id >= id_valid {
+        let error_info = format!(
+            "request queueId[{}] is illegal, {} Producer: {}",
+            header.queue_id, topic_config, header.producer_group
+        );
+        eprintln!("{}", error_info);
+        response.code = ResponseCode::SystemError as i32;
+        response.remark = Some(error_info);
+        return None;
+    }
+    Some(topic_config)
+}
+
+/// broker 名占位 —— 对齐事务/回退 remark 中 `brokerConfig.getBrokerName()`；
+/// 本文件无 BrokerController，固定 "broker-a"（见 deviations）。
+fn broker_name() -> &'static str {
+    "broker-a"
+}
+
+/// 对齐 preSend（SendMessageProcessor.java:685-711 行）：先置 MSG_REGION /
+/// TRACE_ON（:688-689），拒绝窗口校验（:690-697），再 code=-1 哨兵 + msgCheck。
+/// 返回的 response code 为 -1 表示预检通过（调用方继续走发送/批量分支）。
+fn pre_send(
+    request: &RemotingCommand,
+    header: &SendMessageHeader,
+) -> (RemotingCommand, Option<TopicConfig>) {
+    let mut response = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    response.set_ext_field(
+        message_const::PROPERTY_MSG_REGION,
+        mix_all::DEFAULT_TRACE_REGION_ID,
+    );
+    response.set_ext_field(message_const::PROPERTY_TRACE_SWITCH, "true");
+    let start_timestamp = START_ACCEPT_SEND_REQUEST_TIMESTAMP.load(Ordering::Relaxed);
+    if crate::common::message::now_millis() < start_timestamp {
+        response.code = ResponseCode::SystemError as i32;
+        response.remark = Some(format!(
+            "broker unable to service, until {}",
+            time_millis_to_human_string_2(start_timestamp)
+        ));
+        return (response, None);
+    }
+    // Java: `response.setCode(-1)`（:699）—— 哨兵：-1 = 预检通过。
+    response.code = -1;
+    let topic_config = msg_check(header, &mut response);
+    if response.code != -1 {
+        return (response, None);
+    }
+    (response, topic_config)
+}
+
+/// 对齐 UtilAll#timeMillisToHumanString2（`yyyy-MM-dd HH:mm:ss,SSS`）。
+/// 偏差：Java 用 broker 本地时区，本机 std-only 取 UTC。
+fn time_millis_to_human_string_2(millis: i64) -> String {
+    let secs = millis.div_euclid(1000);
+    let ms = millis.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02},{:03}",
+        y,
+        m,
+        d,
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60,
+        ms
+    )
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// handleRetryAndDLQ 解析结果 —— 对齐 SendMessageProcessor.java:343-386 行：
+/// 非重试 topic 原样；重试 topic 在重消费次数达上限（`reconsumeTimes >=
+/// maxReconsumeTimes`，:369-379）时转 DLQ（queueId 重随机、delay 置 0）。
+struct RetryDlqTarget {
+    topic: String,
+    queue_id: i32,
+    delay_level: Option<i32>,
+    sys_flag: i32,
+}
+
+/// 对齐 handleRetryAndDLQ（SendMessageProcessor.java:343-386 行）。
+/// `maxReconsumeTimes` 版本门（:364-366）因本机 version 恒 0，改判字段出现与否。
+fn handle_retry_and_dlq(
+    header: &SendMessageHeader,
+    response: &mut RemotingCommand,
+    topic_config: TopicConfig,
+    queue_id: i32,
+) -> Option<RetryDlqTarget> {
+    if !header.topic.starts_with(mix_all::RETRY_GROUP_TOPIC_PREFIX) {
+        let mut sys_flag = header.sys_flag;
+        if topic_config.filter_type == TopicFilterType::MultiTag {
+            sys_flag |= message_sys_flag::MULTI_TAGS_FLAG;
+        }
+        return Some(RetryDlqTarget {
+            topic: header.topic.clone(),
+            queue_id,
+            delay_level: None,
+            sys_flag,
+        });
+    }
+    let group = header.topic[mix_all::RETRY_GROUP_TOPIC_PREFIX.len()..].to_string();
+    let Some(subscription) = find_or_create_subscription_group(&group) else {
+        response.code = ResponseCode::SubscriptionGroupNotExist as i32;
+        response.remark = Some(format!(
+            "subscription group not exist, {} {}",
+            group,
+            faq_suggest_todo(SUBSCRIPTION_GROUP_NOT_EXIST_URL)
+        ));
+        return None;
+    };
+    let mut max_reconsume_times = subscription.retry_max_times;
+    if let Some(v) = header.max_reconsume_times {
+        max_reconsume_times = v;
+    }
+    if header.reconsume_times >= max_reconsume_times {
+        let dlq_topic = mix_all::get_dlq_topic(&group);
+        let dlq_config = create_topic_in_send_message_back_method(
+            &dlq_topic,
+            DLQ_NUMS_PER_GROUP,
+            perm_name::PERM_WRITE | perm_name::PERM_READ,
+            0,
+        );
+        let mut sys_flag = header.sys_flag;
+        if dlq_config.filter_type == TopicFilterType::MultiTag {
+            sys_flag |= message_sys_flag::MULTI_TAGS_FLAG;
+        }
+        return Some(RetryDlqTarget {
+            topic: dlq_topic,
+            queue_id: random_queue_id(DLQ_NUMS_PER_GROUP),
+            delay_level: Some(0),
+            sys_flag,
+        });
+    }
+    let mut sys_flag = header.sys_flag;
+    if topic_config.filter_type == TopicFilterType::MultiTag {
+        sys_flag |= message_sys_flag::MULTI_TAGS_FLAG;
+    }
+    Some(RetryDlqTarget {
+        topic: header.topic.clone(),
+        queue_id,
+        delay_level: None,
+        sys_flag,
+    })
+}
 
 pub fn send_message_processor(
     ctx: &BrokerRequestContext,
     request: &RemotingCommand,
 ) -> RemotingCommand {
-    // Java: SendMessageRequestHeader 解码 extFields
-    let topic = request.get_ext_field("topic").unwrap_or("").to_string();
-    let queue_id: i32 = request
-        .get_ext_field("queueId")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let producer_group = request.get_ext_field("producerGroup").unwrap_or("");
-    let properties = request.get_ext_field("properties").unwrap_or("");
-    let body = request.body.clone().unwrap_or_default();
-
-    if topic.is_empty() || body.is_empty() {
-        // Java: MESSAGE_ILLEGAL
-        return RemotingCommand::create_response(ResponseCode::MessageIllegal, request.opaque);
+    // Java: asyncProcessRequest 91-106 行按 code 分发：
+    // 36 → asyncConsumerSendMsgBack；320/批量标志 → asyncSendBatchMessage；
+    // 其余（含 310，短字段先归一为 V1）→ asyncSendMessage。
+    if request.code == RequestCode::ConsumerSendMsgBack as i32 {
+        return consumer_send_msg_back(ctx, request);
     }
-
-    // Java: msgCheck —— TopicValidator.validateTopic / isNotAllowedSendTopic
-    // （SendMessageProcessor#msgCheck 原文顺序：validateTopic 先于系统 topic 判定）
-    {
-        let mut check = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
-        if !crate::common::topic_validator::validate_topic(&topic, &mut check)
-            || crate::common::topic_validator::is_not_allowed_send_topic_with_response(
-                &topic, &mut check,
-            )
-        {
-            check.opaque = request.opaque;
-            return check;
-        }
+    let header = parse_send_header(request);
+    let (response, topic_config) = pre_send(request, &header);
+    let Some(topic_config) = topic_config else {
+        return response;
+    };
+    if header.is_batch || request.code == RequestCode::SendBatchMessage as i32 {
+        return send_batch_message(ctx, request, &header, response, topic_config);
     }
+    send_single_message(ctx, request, &header, response, topic_config)
+}
 
-    // Java: 构造 MessageExtBrokerInner 交 store
-    let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
-    let mut ext = MessageExt::new(&topic, body, host);
-    ext.queue_id = queue_id;
-    // Java: SendMessageRequestHeader#sysFlag → MessageExt#sysFlag
-    // （事务 PREPARED 位经此透传，CommitLog prologue 改写进 half topic；
-    //  此前恒 0 导致 TRAN_MSG 半消息无法入库）
-    ext.sys_flag = request
-        .get_ext_field("sysFlag")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    // Java: MessageExt#setPropertiesString → 解析属性串
-    for (k, v) in parse_property_string(properties) {
-        ext.message.set_property(&k, &v);
+/// 对齐 asyncSendMessage（SendMessageProcessor.java:265-328 行）：
+/// queueId<0 随机分配（:277-283）→ handleRetryAndDLQ（:290）→ WAIT 剔除
+/// （:292-300，省 ~9 字节落盘）→ TRAN_MSG 走事务 prepare（:312-324）→
+/// putMessage + handlePutMessageResult。
+fn send_single_message(
+    ctx: &BrokerRequestContext,
+    request: &RemotingCommand,
+    header: &SendMessageHeader,
+    mut response: RemotingCommand,
+    topic_config: TopicConfig,
+) -> RemotingCommand {
+    let mut queue_id = header.queue_id;
+    if queue_id < 0 {
+        // Java: `queueId = randomQueueId(topicConfig.getWriteQueueNums())`（:281）。
+        // 偏差：writeQueueNums=0 时 Java 抛 ArithmeticException，此处落 0 队列。
+        queue_id = random_queue_id(topic_config.write_queue_nums.max(1));
+    }
+    let Some(target) = handle_retry_and_dlq(header, &mut response, topic_config, queue_id)
+    else {
+        return response;
+    };
+
+    // Java: origProps 解析（MessageDecoder.string2messageProperties）+ CLUSTER
+    // 注入（:292-296）；WAIT 属性剔除出落盘字节、写完加回（:298-300）。
+    let mut props_map: HashMap<String, String> =
+        parse_property_string(&header.properties).into_iter().collect();
+    let wait_value = props_map.remove(message_const::PROPERTY_WAIT_STORE_MSG_OK);
+    props_map.insert(
+        message_const::PROPERTY_CLUSTER.to_string(),
+        BROKER_CLUSTER_NAME.to_string(),
+    );
+
+    let mut ext = MessageExt::new(&target.topic, request.body.clone().unwrap_or_default(), store_host_v4());
+    ext.queue_id = target.queue_id;
+    ext.sys_flag = target.sys_flag;
+    ext.born_timestamp = header.born_timestamp;
+    ext.store_host = store_host_v4();
+    ext.reconsume_times = header.reconsume_times;
+    ext.message.flag = header.flag;
+    ext.message.properties = props_map;
+    if let Some(delay) = target.delay_level {
+        ext.message.set_delay_time_level(delay);
     }
     // Java: SendMessageProcessor 侧把 producerGroup 注入 PGROUP 属性
-    // （EndTransaction 的 checkPrepareMessage 按此校验生产者归属）
-    if !producer_group.is_empty() {
+    // （EndTransaction 的 checkPrepareMessage 按此校验生产者归属）。
+    if !header.producer_group.is_empty() {
         ext.message.set_property(
-            crate::common::message::message_const::PROPERTY_PRODUCER_GROUP,
-            producer_group,
+            message_const::PROPERTY_PRODUCER_GROUP,
+            &header.producer_group,
         );
     }
     let mut inner = MessageExtBrokerInner::from_ext(ext);
-    // 响应头 msgId 取 UNIQ_KEY（Java: SendMessageResponseHeader.msgId ←
-    // AppendMessageResult.msgId；本项目无 msgId 字段，UNIQ_KEY 在属性串内
-    // 随消息落盘，此处预读以便 prepare 分支（inner 被消费）同样可回填）。
-    let uniq_key = inner
-        .message_ext
-        .message
-        .properties
-        .get(crate::common::message::message_const::PROPERTY_UNIQ_KEY)
-        .cloned()
-        .unwrap_or_default();
+    if let Some(wait) = wait_value {
+        inner.wait_store_msg_ok = !wait.eq_ignore_ascii_case("false");
+        inner
+            .message_ext
+            .message
+            .properties
+            .insert(message_const::PROPERTY_WAIT_STORE_MSG_OK.to_string(), wait);
+    }
 
-    // Java: SendMessageProcessor 314-326 行 —— `TRAN_MSG` 属性（`transFlag`）
-    // 为 true 即事务半消息：reject 开关开 → NO_PERMISSION，否则走
-    // `getTransactionalMessageService().asyncPrepareMessage`（半队列写）。
-    // Java 两分支共用 `handlePutMessageResult`，此处同样共用下方的响应构造。
     let is_transaction = inner
         .message_ext
         .message
         .properties
-        .get(crate::common::message::message_const::PROPERTY_TRANSACTION_PREPARED)
+        .get(message_const::PROPERTY_TRANSACTION_PREPARED)
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     if is_transaction {
         if ctx.reject_transaction_message {
-            // Java 316-322 行原文 remark（含 broker 名占位；本项目 broker 名
-            // 固定 "broker-a"，见 end_transaction_processor 同值）。
-            let mut resp = RemotingCommand::create_response(ResponseCode::NoPermission, request.opaque);
-            resp.remark = Some(
-                "the broker[broker-a] sending transaction message is forbidden".to_string(),
-            );
-            return resp;
+            // Java 316-322 行原文 remark。
+            response.code = ResponseCode::NoPermission as i32;
+            response.remark = Some(format!(
+                "the broker[{}] sending transaction message is forbidden",
+                broker_name()
+            ));
+            return response;
         }
-        let svc = TransactionalMessageService::new(ctx.message_store.clone(), "broker-a");
-        let r = svc.async_prepare_message(inner);
-        // prepare 消费了 inner：响应所需的 queueOffset 取自回码
-        //（`PutMessageResult.queue_offset` ↔ `AppendMessageResult.logicsOffset`）。
-        return send_response(request, queue_id, &uniq_key, &r);
+        // Java: `getTransactionalMessageService().asyncPrepareMessage`（:324）。
+        let svc = TransactionalMessageService::new(ctx.message_store.clone(), broker_name());
+        let result = svc.async_prepare_message(inner);
+        let msg_id =
+            MessageDecoder::create_message_id(&SocketAddr::V4(store_host_v4()), result.wrote_offset);
+        apply_put_message_result(&mut response, &result, target.queue_id, &msg_id, result.queue_offset);
+        return response;
+    }
+    // Java: `this.brokerController.getMessageStore().putMessage(msgInner)`（:326）。
+    let result = ctx.message_store.put_message(&mut inner);
+    // reput 分发（Java: ReputMessageService 异步；std-only 同步 stand-in）
+    ctx.message_store.dispatch_commit_log();
+    let msg_id =
+        MessageDecoder::create_message_id(&SocketAddr::V4(store_host_v4()), result.wrote_offset);
+    apply_put_message_result(&mut response, &result, target.queue_id, &msg_id, result.queue_offset);
+    response
+}
+
+/// 对齐 asyncConsumerSendMsgBack（SendMessageProcessor.java:115-262 行）：
+/// 订阅组查找/自动创建（:124-135）→ broker 写权限（:137-142）→
+/// retryQueueNums<=0 直接成功（:144-148）→ 重试 topic 创建（:149-155）→
+/// topic 写权限（:156-163）→ 按 offset 回查原消息（:164-171）→
+/// RETRY_TOPIC 回填（:174-176）→ maxReconsume/负 delay 判 DLQ（:178-196）→
+/// delayLevel==0 时 `3 + reconsumeTimes`（:197-199）→ 组装回写入库（:201-245）
+/// → sendBack 专用响应映射（:247-257）。
+fn consumer_send_msg_back(
+    ctx: &BrokerRequestContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    let mut response = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    let group = request.get_ext_field("group").unwrap_or("").to_string();
+    let offset: i64 = request
+        .get_ext_field("offset")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut delay_level: i32 = request
+        .get_ext_field("delayLevel")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let origin_msg_id = request.get_ext_field("originMsgId").unwrap_or("");
+    let unit_mode = request
+        .get_ext_field("unitMode")
+        .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+        .unwrap_or(false);
+    // Java 183-185 行：`request.getVersion() > V3_4_9` 才用头上 maxReconsumeTimes；
+    // 本机 version 恒 0（见 deviations），以字段出现与否等价判定。
+    let max_reconsume_ext: Option<i32> = request
+        .get_ext_field("maxReconsumeTimes")
+        .and_then(|s| s.parse().ok());
+
+    let Some(subscription) = find_or_create_subscription_group(&group) else {
+        response.code = ResponseCode::SubscriptionGroupNotExist as i32;
+        response.remark = Some(format!(
+            "subscription group not exist, {} {}",
+            group,
+            faq_suggest_todo(SUBSCRIPTION_GROUP_NOT_EXIST_URL)
+        ));
+        return response;
+    };
+    if !perm_name::is_writable(BROKER_PERMISSION.load(Ordering::Relaxed)) {
+        response.code = ResponseCode::NoPermission as i32;
+        response.remark = Some(format!(
+            "the broker[{}] sending message is forbidden",
+            broker_name()
+        ));
+        return response;
+    }
+    if subscription.retry_queue_nums <= 0 {
+        response.code = ResponseCode::Success as i32;
+        response.remark = None;
+        return response;
+    }
+    let mut new_topic = mix_all::get_retry_topic(&group);
+    let mut queue_id = random_queue_id(subscription.retry_queue_nums);
+    let mut topic_sys_flag = 0;
+    if unit_mode {
+        topic_sys_flag = build_topic_sys_flag(false, true);
+    }
+    let mut topic_config = create_topic_in_send_message_back_method(
+        &new_topic,
+        subscription.retry_queue_nums,
+        perm_name::PERM_WRITE | perm_name::PERM_READ,
+        topic_sys_flag,
+    );
+    if !perm_name::is_writable(topic_config.perm) {
+        response.code = ResponseCode::NoPermission as i32;
+        response.remark = Some(format!(
+            "the topic[{}] sending message is forbidden",
+            new_topic
+        ));
+        return response;
+    }
+    let Some(mut msg_ext) = ctx.message_store.commit_log.get_message(offset) else {
+        response.code = ResponseCode::SystemError as i32;
+        response.remark = Some(format!("look message by offset failed, {}", offset));
+        return response;
+    };
+    if !msg_ext
+        .message
+        .properties
+        .contains_key(message_const::PROPERTY_RETRY_TOPIC)
+    {
+        let origin_topic = msg_ext.message.topic.clone();
+        msg_ext
+            .message
+            .properties
+            .insert(message_const::PROPERTY_RETRY_TOPIC.to_string(), origin_topic);
+    }
+    let mut max_reconsume_times = subscription.retry_max_times;
+    if let Some(v) = max_reconsume_ext {
+        max_reconsume_times = v;
+    }
+    if msg_ext.reconsume_times >= max_reconsume_times || delay_level < 0 {
+        new_topic = mix_all::get_dlq_topic(&group);
+        topic_config = create_topic_in_send_message_back_method(
+            &new_topic,
+            DLQ_NUMS_PER_GROUP,
+            perm_name::PERM_WRITE | perm_name::PERM_READ,
+            0,
+        );
+        queue_id = random_queue_id(DLQ_NUMS_PER_GROUP);
+        delay_level = 0;
+    } else if delay_level == 0 {
+        delay_level = 3 + msg_ext.reconsume_times;
+    }
+
+    let mut props_map = msg_ext.message.properties.clone();
+    props_map.insert(
+        message_const::PROPERTY_DELAY_TIME_LEVEL.to_string(),
+        delay_level.to_string(),
+    );
+    let origin = if origin_msg_id.trim().is_empty() {
+        msg_ext
+            .message
+            .properties
+            .get(message_const::PROPERTY_UNIQ_KEY)
+            .cloned()
+            .unwrap_or_default()
     } else {
-        // Java: sendMessage → msgCheck → store.putMessage → handlePutMessageResult
-        let r = ctx.message_store.put_message(&mut inner);
-        // reput 分发（Java: ReputMessageService 异步；std-only 同步 stand-in）
+        origin_msg_id.to_string()
+    };
+    props_map.insert(
+        message_const::PROPERTY_ORIGIN_MESSAGE_ID.to_string(),
+        origin,
+    );
+    let mut inner_ext = MessageExt::new(&new_topic, msg_ext.message.body.clone(), store_host_v4());
+    inner_ext.queue_id = queue_id;
+    inner_ext.sys_flag = msg_ext.sys_flag;
+    inner_ext.born_timestamp = msg_ext.born_timestamp;
+    inner_ext.born_host = msg_ext.born_host;
+    inner_ext.born_host_v6 = msg_ext.born_host_v6;
+    inner_ext.store_host = store_host_v4();
+    inner_ext.store_host_v6 = msg_ext.store_host_v6;
+    inner_ext.reconsume_times = msg_ext.reconsume_times + 1;
+    inner_ext.message.flag = msg_ext.message.flag;
+    inner_ext.message.properties = props_map;
+    let mut inner = MessageExtBrokerInner::from_ext(inner_ext);
+    // Java: `msgInner.setWaitStoreMsgOK(false)`（:240）。
+    inner.wait_store_msg_ok = false;
+    let result = ctx.message_store.put_message(&mut inner);
+    ctx.message_store.dispatch_commit_log();
+    if result.status == PutMessageStatus::Ok {
+        response.code = ResponseCode::Success as i32;
+        response.remark = None;
+    } else {
+        // Java: 非 PUT_OK 一律 SYSTEM_ERROR + 状态名原文（:254-257）。
+        response.code = ResponseCode::SystemError as i32;
+        response.remark = Some(put_message_status_name(&result.status).to_string());
+    }
+    let _ = topic_config;
+    response
+}
+
+/// 批量单条的客户端帧 —— 对齐 MessageDecoder#encodeMessage（客户端拼 batch body
+/// 用的帧格式：TOTALSIZE / MAGICCODE / BODYCRC / FLAG / BODY / PROPERTIES，
+/// 与 CommitLog 落盘帧不同；服务端 asyncSendBatchMessage 只做“解帧→逐条存”，
+/// 见 asyncSendBatchMessage 575-620 行与 asyncPutMessages）。
+struct ClientBatchItem {
+    flag: i32,
+    body: Vec<u8>,
+    properties: HashMap<String, String>,
+}
+
+/// 按客户端 `encodeMessage` 帧切分 batch body。帧损坏（长度越界/截断）返回 Err。
+fn split_batch_body(body: &[u8]) -> Result<Vec<ClientBatchItem>, ()> {
+    let mut items = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let rest = &body[pos..];
+        if rest.len() < 16 {
+            return Err(());
+        }
+        let total_size = i32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        if total_size < 16 || total_size > rest.len() {
+            return Err(());
+        }
+        let frame = &rest[..total_size];
+        let flag = i32::from_be_bytes([frame[12], frame[13], frame[14], frame[15]]);
+        if frame.len() < 20 {
+            return Err(());
+        }
+        let body_len = i32::from_be_bytes([frame[16], frame[17], frame[18], frame[19]]) as usize;
+        if 20 + body_len + 2 > frame.len() {
+            return Err(());
+        }
+        let msg_body = frame[20..20 + body_len].to_vec();
+        let props_len =
+            i16::from_be_bytes([frame[20 + body_len], frame[20 + body_len + 1]]) as usize;
+        if 20 + body_len + 2 + props_len != frame.len() {
+            return Err(());
+        }
+        let props_bytes = &frame[20 + body_len + 2..];
+        let props_str = std::str::from_utf8(props_bytes).map_err(|_| ())?;
+        items.push(ClientBatchItem {
+            flag,
+            body: msg_body,
+            properties: parse_property_string(props_str).into_iter().collect(),
+        });
+        pos += total_size;
+    }
+    Ok(items)
+}
+
+/// 对齐 asyncSendBatchMessage（SendMessageProcessor.java:575-620 行）：
+/// topic 超长（:581-585）→ 事务/delay/TRAN_MSG 拒绝（:588-604，
+/// 对应 asyncPutMessages 738-743 行的 MESSAGE_ILLEGAL）→ 解帧逐条 put →
+/// handlePutMessageResult。
+/// 偏差：Java 同批落盘是原子的（批量 encode 后一次 put），失败整批丢弃；
+/// 本机 store 无批量 put 接口（PhaseA 未落地，在 risks 声明），此处逐条存、
+/// 首错即停，之前已存条目不回滚。
+fn send_batch_message(
+    ctx: &BrokerRequestContext,
+    request: &RemotingCommand,
+    header: &SendMessageHeader,
+    mut response: RemotingCommand,
+    topic_config: TopicConfig,
+) -> RemotingCommand {
+    let mut queue_id = header.queue_id;
+    if queue_id < 0 {
+        queue_id = random_queue_id(topic_config.write_queue_nums.max(1));
+    }
+    if header.topic.encode_utf16().count() > MAX_BATCH_TOPIC_LEN {
+        response.code = ResponseCode::MessageIllegal as i32;
+        response.remark = Some(format!(
+            "message topic length too long {}",
+            header.topic.encode_utf16().count()
+        ));
+        return response;
+    }
+    let batch_props: HashMap<String, String> =
+        parse_property_string(&header.properties).into_iter().collect();
+    let transaction_value = message_sys_flag::get_transaction_value(header.sys_flag);
+    let delay_level: i32 = batch_props
+        .get(message_const::PROPERTY_DELAY_TIME_LEVEL)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let has_trans_prop = batch_props
+        .get(message_const::PROPERTY_TRANSACTION_PREPARED)
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if transaction_value != message_sys_flag::TRANSACTION_NOT_TYPE
+        || delay_level > 0
+        || has_trans_prop
+    {
+        response.code = ResponseCode::MessageIllegal as i32;
+        response.remark = Some(PUT_MESSAGE_ILLEGAL_REMARK.to_string());
+        return response;
+    }
+    let body = request.body.clone().unwrap_or_default();
+    let items = match split_batch_body(&body) {
+        Ok(items) if !items.is_empty() => items,
+        _ => {
+            response.code = ResponseCode::MessageIllegal as i32;
+            response.remark = Some("batch message body is illegal".to_string());
+            return response;
+        }
+    };
+    let mut sys_flag = header.sys_flag;
+    if topic_config.filter_type == TopicFilterType::MultiTag {
+        sys_flag |= message_sys_flag::MULTI_TAGS_FLAG;
+    }
+    let mut msg_ids: Vec<String> = Vec::new();
+    let mut first_queue_offset: i64 = 0;
+    let mut failed: Option<PutMessageResult> = None;
+    for item in &items {
+        let mut props_map = item.properties.clone();
+        for (k, v) in &batch_props {
+            props_map.insert(k.clone(), v.clone());
+        }
+        props_map.insert(
+            message_const::PROPERTY_CLUSTER.to_string(),
+            BROKER_CLUSTER_NAME.to_string(),
+        );
+        let mut ext = MessageExt::new(&header.topic, item.body.clone(), store_host_v4());
+        ext.queue_id = queue_id;
+        ext.sys_flag = sys_flag;
+        ext.born_timestamp = header.born_timestamp;
+        ext.store_host = store_host_v4();
+        ext.reconsume_times = header.reconsume_times;
+        ext.message.flag = item.flag;
+        ext.message.properties = props_map;
+        let mut inner = MessageExtBrokerInner::from_ext(ext);
+        let result = ctx.message_store.put_message(&mut inner);
         ctx.message_store.dispatch_commit_log();
-        send_response(request, queue_id, &uniq_key, &r)
+        if result.status == PutMessageStatus::Ok {
+            msg_ids.push(MessageDecoder::create_message_id(
+                &SocketAddr::V4(store_host_v4()),
+                result.wrote_offset,
+            ));
+            if msg_ids.len() == 1 {
+                first_queue_offset = result.queue_offset;
+            }
+        } else {
+            failed = Some(result);
+            break;
+        }
+    }
+    if let Some(result) = failed {
+        apply_put_message_result(
+            &mut response,
+            &result,
+            queue_id,
+            "",
+            result.queue_offset,
+        );
+        return response;
+    }
+    response.code = ResponseCode::Success as i32;
+    response.remark = None;
+    response.set_ext_field("msgId", &msg_ids.join(","));
+    response.set_ext_field("queueId", &queue_id.to_string());
+    response.set_ext_field("queueOffset", &first_queue_offset.to_string());
+    response
+}
+
+/// handlePutMessageResult 的 MESSAGE_ILLEGAL 通用 remark
+/// （SendMessageProcessor.java:518、524、527、530、533 行原文）。
+const PUT_MESSAGE_ILLEGAL_REMARK: &str = "the message is illegal, maybe msg body or properties length not matched. msg body length limit 128k, msg properties length limit 32k.";
+
+/// PutMessageStatus → Java 状态名（sendBack 响应 remark 原样引用：
+/// SendMessageProcessor.java:254-257 行 `result.getPutMessageStatus().name()`）。
+fn put_message_status_name(status: &PutMessageStatus) -> &'static str {
+    match status {
+        PutMessageStatus::Ok => "PUT_OK",
+        PutMessageStatus::FlushDiskTimeout => "FLUSH_DISK_TIMEOUT",
+        PutMessageStatus::FlushSlaveTimeout => "FLUSH_SLAVE_TIMEOUT",
+        PutMessageStatus::SlaveNotAvailable => "SLAVE_NOT_AVAILABLE",
+        PutMessageStatus::ServiceNotAvailable => "SERVICE_NOT_AVAILABLE",
+        PutMessageStatus::CreateMappedFileFailed => "CREATE_MAPEDFILE_FAILED",
+        PutMessageStatus::MessageIllegal => "MESSAGE_ILLEGAL",
+        PutMessageStatus::PropertiesSizeExceeded => "PROPERTIES_SIZE_EXCEEDED",
+        PutMessageStatus::OsPageCacheBusy => "OS_PAGECACHE_BUSY",
+        PutMessageStatus::UnknownError => "UNKNOWN_ERROR",
+        // std-only 内部信号（Java 无此两项）：尺寸超限按 CommitLog.java:681-684 行
+        // 归 MESSAGE_ILLEGAL；EndOfFile 按 handlePutMessageResult 默认分支归
+        // SYSTEM_ERROR + "UNKNOWN_ERROR"。
+        PutMessageStatus::MessageSizeExceeded => "MESSAGE_ILLEGAL",
+        PutMessageStatus::EndOfFile => "UNKNOWN_ERROR",
     }
 }
 
-/// send 响应构造（Java: `handlePutMessageResult` 的成功/失败映射；
-/// 事务 prepare 与普通 put 共用）。
-fn send_response(
-    request: &RemotingCommand,
+/// 对齐 handlePutMessageResult（SendMessageProcessor.java:464-573 行）全映射：
+/// PUT_OK（:466-478，msgId/queueId/queueOffset/transactionId 回填）→
+/// FLUSH_DISK_TIMEOUT（:485-490，sendOK）→ FLUSH_SLAVE_TIMEOUT（:491-496，
+/// sendOK）→ SLAVE_NOT_AVAILABLE（:497-502，sendOK）→
+/// CREATE_MAPEDFILE_FAILED（:503-512，SYSTEM_ERROR + "create mapped file failed,
+/// server is busy or broken."）→ MESSAGE_ILLEGAL / PROPERTIES_SIZE_EXCEEDED
+/// （:513-534，MESSAGE_ILLEGAL + 通用 remark）→ SERVICE_NOT_AVAILABLE
+/// （:535-552，SERVICE_NOT_AVAILABLE + "service not available now, maybe disk
+/// full, ... diskUtil ..."）→ OS_PAGECACHE_BUSY（:553-562，SYSTEM_ERROR +
+/// "[PC_SYNCHRONIZED]broker busy, start flow control for a while"）→
+/// UNKNOWN_ERROR（:563-572，SYSTEM_ERROR + "UNKNOWN_ERROR"）。
+fn apply_put_message_result(
+    response: &mut RemotingCommand,
+    result: &PutMessageResult,
     queue_id: i32,
-    uniq_key: &str,
-    result: &crate::store::commit_log::PutMessageResult,
-) -> RemotingCommand {
+    msg_id: &str,
+    queue_offset: i64,
+) {
+    let mut send_ok = false;
     match result.status {
         PutMessageStatus::Ok => {
-            let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
-            // Java: SendMessageResponseHeader: msgId / queueId / queueOffset /
-            //       transactionId / msgRegionId
-            resp.set_ext_field("queueId", &queue_id.to_string());
-            resp.set_ext_field(
-                "queueOffset",
-                &result.queue_offset.to_string(),
+            response.code = ResponseCode::Success as i32;
+            send_ok = true;
+        }
+        PutMessageStatus::FlushDiskTimeout => {
+            response.code = ResponseCode::FlushDiskTimeout as i32;
+            send_ok = true;
+        }
+        PutMessageStatus::FlushSlaveTimeout => {
+            response.code = ResponseCode::FlushSlaveTimeout as i32;
+            send_ok = true;
+        }
+        PutMessageStatus::SlaveNotAvailable => {
+            response.code = ResponseCode::SlaveNotAvailable as i32;
+            send_ok = true;
+        }
+        PutMessageStatus::CreateMappedFileFailed => {
+            response.code = ResponseCode::SystemError as i32;
+            response.remark =
+                Some("create mapped file failed, server is busy or broken.".to_string());
+        }
+        PutMessageStatus::MessageIllegal | PutMessageStatus::PropertiesSizeExceeded => {
+            response.code = ResponseCode::MessageIllegal as i32;
+            response.remark = Some(PUT_MESSAGE_ILLEGAL_REMARK.to_string());
+        }
+        PutMessageStatus::ServiceNotAvailable => {
+            response.code = ResponseCode::ServiceNotAvailable as i32;
+            // Java: `"service not available now, maybe disk full, " +
+            // StoreUtil.getDiskPartition(...) + ", ... diskUtil ..."`（:542-551）。
+            // 偏差：单机版无磁盘分区快照，此处固定占位并上报 deviations。
+            response.remark = Some(
+                "service not available now, maybe disk full, writeable, diskUtil: 0.0"
+                    .to_string(),
             );
-            resp.set_ext_field("msgId", uniq_key);
-            resp
+        }
+        PutMessageStatus::OsPageCacheBusy => {
+            response.code = ResponseCode::SystemError as i32;
+            response.remark = Some(
+                "[PC_SYNCHRONIZED]broker busy, start flow control for a while".to_string(),
+            );
         }
         PutMessageStatus::MessageSizeExceeded => {
-            RemotingCommand::create_response(ResponseCode::MessageIllegal, request.opaque)
+            response.code = ResponseCode::MessageIllegal as i32;
+            response.remark = Some(PUT_MESSAGE_ILLEGAL_REMARK.to_string());
         }
-        _ => RemotingCommand::create_response(ResponseCode::SystemError, request.opaque),
+        _ => {
+            response.code = ResponseCode::SystemError as i32;
+            response.remark = Some("UNKNOWN_ERROR".to_string());
+        }
     }
+    if send_ok {
+        // Java: `response.setRemark(null)`（:578-585）+ 响应头回填。
+        response.remark = None;
+        response.set_ext_field("msgId", msg_id);
+        response.set_ext_field("queueId", &queue_id.to_string());
+        response.set_ext_field("queueOffset", &queue_offset.to_string());
+    }
+}
+
+/// 测试隔离：文件内全局发送态复位（单测 `-- --test-threads=1` 下串行调用）。
+#[cfg(test)]
+fn reset_send_state_for_test() {
+    topic_table().lock().unwrap().clear();
+    subscription_table().lock().unwrap().clear();
+    consumer_offset_table().lock().unwrap().clear();
+    BROKER_PERMISSION.store(perm_name::PERM_READ | perm_name::PERM_WRITE, Ordering::Relaxed);
+    AUTO_CREATE_TOPIC_ENABLE.store(true, Ordering::Relaxed);
+    AUTO_CREATE_SUBSCRIPTION_GROUP.store(true, Ordering::Relaxed);
+    START_ACCEPT_SEND_REQUEST_TIMESTAMP.store(0, Ordering::Relaxed);
+    SEND_RANDOM_STATE.store(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    // 拉取守卫任务新增态（BrokerRole / slave 读开关 / slave 纠偏检查开关）。
+    BROKER_ROLE.store(BrokerRole::AsyncMaster as i32, Ordering::Relaxed);
+    SLAVE_READ_ENABLE.store(false, Ordering::Relaxed);
+    OFFSET_CHECK_IN_SLAVE.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn set_broker_permission_for_test(perm: i32) {
+    BROKER_PERMISSION.store(perm, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn set_auto_create_subscription_group_for_test(v: bool) {
+    AUTO_CREATE_SUBSCRIPTION_GROUP.store(v, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn set_start_accept_ts_for_test(ts: i64) {
+    START_ACCEPT_SEND_REQUEST_TIMESTAMP.store(ts, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn register_subscription_group_for_test(group: &str, retry_queue_nums: i32, retry_max_times: i32) {
+    subscription_table().lock().unwrap().insert(
+        group.to_string(),
+        SubscriptionGroupConfigSnapshot {
+            group_name: group.to_string(),
+            retry_queue_nums,
+            retry_max_times,
+            consume_enable: true,
+            which_broker_when_consume_slowly: 1,
+            broker_id: mix_all::MASTER_ID,
+        },
+    );
+}
+
+#[cfg(test)]
+fn set_consume_enable_for_test(group: &str, v: bool) {
+    let mut table = subscription_table().lock().unwrap();
+    table
+        .entry(group.to_string())
+        .or_insert_with(|| SubscriptionGroupConfigSnapshot::new(group))
+        .consume_enable = v;
+}
+
+#[cfg(test)]
+fn set_broker_role_for_test(role: BrokerRole) {
+    BROKER_ROLE.store(role as i32, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn set_slave_read_enable_for_test(v: bool) {
+    SLAVE_READ_ENABLE.store(v, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn set_offset_check_in_slave_for_test(v: bool) {
+    OFFSET_CHECK_IN_SLAVE.store(v, Ordering::Relaxed);
+}
+
+/// 测试观察：拉取捎带提交写入的位点（无记录返回 `None`；
+/// 对齐 `ConsumerOffsetManager#queryOffset` 无记录 `-1` 语义，此处用 Option 表达）。
+#[cfg(test)]
+fn query_committed_offset_for_test(group: &str, topic: &str, queue_id: i32) -> Option<i64> {
+    consumer_offset_table()
+        .lock()
+        .unwrap()
+        .get(&(group.to_string(), topic.to_string(), queue_id))
+        .copied()
+}
+
+#[cfg(test)]
+fn register_topic_for_test(config: TopicConfig) {
+    topic_table()
+        .lock()
+        .unwrap()
+        .insert(config.topic_name.clone(), config);
 }
 
 // ---------------------------------------------------------------------------
 // PullMessageProcessor —— 对齐 org.apache.rocketmq.broker.processor.PullMessageProcessor
 // ---------------------------------------------------------------------------
 
+/// 对齐 TopicConfigManager.java:46 行 `SCHEDULE_TOPIC_QUEUE_NUM = 18`
+///（构造预置 SCHEDULE_TOPIC_XXXX 18 读/写队列，:124-131 行）。
+const SCHEDULE_TOPIC_QUEUE_NUMS: i32 = 18;
+
+/// broker 启动预置系统 topic（TopicConfigManager.java:55-150 行构造器）中与拉取
+/// 相关的两项：`RMQ_SYS_OFFSET_MOVED_EVENT` 1/1（:116-123 行）、
+/// `SCHEDULE_TOPIC_XXXX` 18/18（:124-131 行），默认读写权限。
+/// 拉取守卫按 `selectTopicConfig` 只查表（:152-154 行），此处补齐 Java
+/// 构造器预置，保证生产路径与 Java 同样“表里有”。
+/// 偏差：其余预置（SELF_TEST/BENCHMARK/cluster/broker/trace/reply）与拉取无关，
+/// 本文件不建（表里没有 → 拉取同样 TOPIC_NOT_EXIST，与 Java 一致，无行为差）。
+fn ensure_pull_system_topics() {
+    let mut table = topic_table().lock().unwrap();
+    table
+        .entry(topic_validator::RMQ_SYS_OFFSET_MOVED_EVENT.to_string())
+        .or_insert(TopicConfig {
+            topic_name: topic_validator::RMQ_SYS_OFFSET_MOVED_EVENT.to_string(),
+            read_queue_nums: 1,
+            write_queue_nums: 1,
+            perm: perm_name::PERM_READ | perm_name::PERM_WRITE,
+            filter_type: TopicFilterType::SingleTag,
+            sys_flag: 0,
+            order: false,
+        });
+    table
+        .entry(topic_validator::RMQ_SYS_SCHEDULE_TOPIC.to_string())
+        .or_insert(TopicConfig {
+            topic_name: topic_validator::RMQ_SYS_SCHEDULE_TOPIC.to_string(),
+            read_queue_nums: SCHEDULE_TOPIC_QUEUE_NUMS,
+            write_queue_nums: SCHEDULE_TOPIC_QUEUE_NUMS,
+            perm: perm_name::PERM_READ | perm_name::PERM_WRITE,
+            filter_type: TopicFilterType::SingleTag,
+            sys_flag: 0,
+            order: false,
+        });
+}
+
+/// channel 远端地址的日志占位 —— Java 各 warn/info 用
+/// `RemotingHelper.parseChannelRemoteAddr(channel)` / `channel.remoteAddress()`；
+/// std-only 无 channel，取请求 ext `clientHost`，缺省 `"unknown"`（见 deviations）。
+fn pull_remote_addr_for_log(request: &RemotingCommand) -> &str {
+    request.get_ext_field("clientHost").unwrap_or("unknown")
+}
+
+/// `GetMessageResult#getStatus().name()` —— Java 243 行
+/// `response.setRemark(getMessageResult.getStatus().name())` 原文。
+fn get_message_status_name(status: GetMessageStatus) -> &'static str {
+    match status {
+        GetMessageStatus::Found => "FOUND",
+        GetMessageStatus::NoMatchedMessage => "NO_MATCHED_MESSAGE",
+        GetMessageStatus::NoMessageInQueue => "NO_MESSAGE_IN_QUEUE",
+        GetMessageStatus::OffsetOverflowBadly => "OFFSET_OVERFLOW_BADLY",
+        GetMessageStatus::OffsetOverflowOne => "OFFSET_OVERFLOW_ONE",
+        GetMessageStatus::OffsetTooSmall => "OFFSET_TOO_SMALL",
+        GetMessageStatus::OffsetFoundNull => "OFFSET_FOUND_NULL",
+        GetMessageStatus::NoMatchedLogicQueue => "NO_MATCHED_LOGIC_QUEUE",
+        GetMessageStatus::MessageWasRemoving => "MESSAGE_WAS_REMOVING",
+    }
+}
+
+/// 对齐 `OffsetMovedEvent.java`
+/// （`consumerGroup / messageQueue{topic,brokerName,queueId} / offsetRequest /
+/// offsetNew`；`encode()` = fastjson 序列化）。
+/// 偏差：本机按同名字段手写 JSON（键顺序固定，字符串做 `"` `\` 转义）；
+/// 与 Java fastjson 输出逐字节一致性未经逐字节校验，见上报 deviations。
+struct OffsetMovedEvent {
+    consumer_group: String,
+    topic: String,
+    broker_name: String,
+    queue_id: i32,
+    offset_request: i64,
+    offset_new: i64,
+}
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+impl OffsetMovedEvent {
+    fn encode(&self) -> Vec<u8> {
+        format!(
+            "{{\"consumerGroup\":\"{}\",\"messageQueue\":{{\"brokerName\":\"{}\",\"queueId\":{},\"topic\":\"{}\"}},\"offsetNew\":{},\"offsetRequest\":{}}}",
+            escape_json_string(&self.consumer_group),
+            escape_json_string(&self.broker_name),
+            self.queue_id,
+            escape_json_string(&self.topic),
+            self.offset_new,
+            self.offset_request,
+        )
+        .into_bytes()
+    }
+}
+
+/// 对齐 `generateOffsetMovedEvent`（PullMessageProcessor.java:524-548 行）：
+/// 组装 `RMQ_SYS_OFFSET_MOVED_EVENT` 消息（tags/keys = 消费组，body = event
+/// 编码，queueId/sysFlag/reconsumeTimes = 0，born/storeHost = broker 地址，
+/// tagsCode 按 SINGLE_TAG 换算）后 `putMessage`。
+/// 偏差：bornHost 取 send 路径同款 `store_host_v4()` 回环占位（Java 用
+/// `RemotingUtil.string2SocketAddress(getBrokerAddr())`）；落盘后同步
+/// `dispatch_commit_log`（Java 靠 Reput 异步，std-only 同步 stand-in）。
+fn generate_offset_moved_event(ctx: &BrokerRequestContext, event: &OffsetMovedEvent) {
+    let mut ext = MessageExt::new(
+        topic_validator::RMQ_SYS_OFFSET_MOVED_EVENT,
+        event.encode(),
+        store_host_v4(),
+    );
+    ext.queue_id = 0;
+    ext.sys_flag = 0;
+    ext.born_timestamp = crate::common::message::now_millis();
+    ext.born_host = store_host_v4();
+    ext.store_host = store_host_v4();
+    ext.reconsume_times = 0;
+    ext.message.properties.insert(
+        message_const::PROPERTY_TAGS.to_string(),
+        event.consumer_group.clone(),
+    );
+    ext.message.properties.insert(
+        message_const::PROPERTY_KEYS.to_string(),
+        event.consumer_group.clone(),
+    );
+    let mut inner = MessageExtBrokerInner::from_ext(ext);
+    inner.bytes_props =
+        crate::common::message::encode_properties(&inner.message_ext.message.properties);
+    inner.tags_code =
+        crate::common::message::tags_string_to_tags_code(&event.consumer_group);
+    let _ = ctx.message_store.put_message(&mut inner);
+    ctx.message_store.dispatch_commit_log();
+}
+
+/// 拉取捎带提交 —— 对齐 PullMessageProcessor.java:464-471 行
+/// `ConsumerOffsetManager#commitOffset(parseChannelRemoteAddr, group, topic,
+/// queueId, commitOffset)`。clientHost 取日志同款占位。
+fn commit_pull_offset(group: &str, topic: &str, queue_id: i32, offset: i64) {
+    consumer_offset_table().lock().unwrap().insert(
+        (group.to_string(), topic.to_string(), queue_id),
+        offset,
+    );
+}
+
+/// 对齐 `PullMessageProcessor#processRequest`（PullMessageProcessor.java:92-473 行）。
+///
+/// 本任务（B1b）范围：前置守卫 103-150 行 → 位点映射 248-327 行 →
+/// OffsetMoved 纠偏事件 429-456 行 → 捎带提交 464-471 行。
+/// 范围外（后续任务，不在此实现，见注释 deviations/risks）：
+/// 订阅解析与过滤链 152-241 行（SUBSCRIPTION_* / FILTER_DATA_* / 长轮询挂起
+/// 411-425 行 `suspendPullRequest` / 消费统计钩子 329-407 行），本机恒按
+/// “无过滤器全量拉取”直调 `getMessage`，挂起场景直接返回 PULL_NOT_FOUND。
 pub fn pull_message_processor(
     ctx: &BrokerRequestContext,
     request: &RemotingCommand,
 ) -> RemotingCommand {
-    // Java: PullMessageRequestHeader
+    // Java 60-79 行 TopicConfigManager 构造预置（本机无 BrokerController 构造
+    // 器，拉取入口幂等补齐；只 `or_insert`，不覆盖已有配置）。
+    ensure_pull_system_topics();
+
+    // Java: PullMessageRequestHeader（`decodeCommandCustomHeader`；缺字段抛
+    // RemotingCommandException → SYSTEM_ERROR。本机沿用 B1a 的缺省值宽容解析，
+    // 见 deviations）。
+    let consumer_group = request.get_ext_field("consumerGroup").unwrap_or("");
     let topic = request.get_ext_field("topic").unwrap_or("");
     let queue_id: i32 = request
         .get_ext_field("queueId")
@@ -187,30 +1495,232 @@ pub fn pull_message_processor(
         .get_ext_field("maxMsgNums")
         .and_then(|s| s.parse().ok())
         .unwrap_or(32);
+    let sys_flag: i32 = request
+        .get_ext_field("sysFlag")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let commit_offset: i64 = request
+        .get_ext_field("commitOffset")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    // 长轮询挂起 411-425 行后续任务范围：此处只解析标志位供守卫/提交用。
+    let _has_suspend_flag = pull_sys_flag::has_suspend_flag(sys_flag);
+    let has_commit_offset_flag = pull_sys_flag::has_commit_offset_flag(sys_flag);
+    let _suspend_timeout_millis: i64 = request
+        .get_ext_field("suspendTimeoutMillis")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
+    // Java 103-107 行：broker 读权限守卫。
+    if !perm_name::is_readable(BROKER_PERMISSION.load(Ordering::Relaxed)) {
+        let mut resp = RemotingCommand::create_response(ResponseCode::NoPermission, request.opaque);
+        resp.remark = Some(format!(
+            "the broker[{}] pulling message is forbidden",
+            broker_name()
+        ));
+        return resp;
+    }
+
+    // Java 109-115 行：订阅组存在性（find 语义见 SubscriptionGroupManager
+    // 120-136 行：自动创建开或系统组则新建；本文件内存组表最小实现）。
+    let subscription = find_or_create_subscription_group(consumer_group);
+    let Some(subscription) = subscription else {
+        let mut resp =
+            RemotingCommand::create_response(ResponseCode::SubscriptionGroupNotExist, request.opaque);
+        resp.remark = Some(format!(
+            "subscription group [{}] does not exist, {}",
+            consumer_group,
+            faq_suggest_todo(SUBSCRIPTION_GROUP_NOT_EXIST_URL)
+        ));
+        return resp;
+    };
+
+    // Java 117-121 行：订阅组消费开关。
+    if !subscription.consume_enable {
+        let mut resp = RemotingCommand::create_response(ResponseCode::NoPermission, request.opaque);
+        resp.remark = Some(format!(
+            "subscription group no permission, {}",
+            consumer_group
+        ));
+        return resp;
+    }
+
+    // Java 129-135 行：topic 存在性（`selectTopicConfig` 只查表，不创建；
+    // 与发送侧 msgCheck 的自动创建不同）。
+    let topic_config = topic_table().lock().unwrap().get(topic).cloned();
+    let Some(topic_config) = topic_config else {
+        eprintln!(
+            "the topic {} not exist, consumer: {}",
+            topic,
+            pull_remote_addr_for_log(request)
+        );
+        let mut resp = RemotingCommand::create_response(ResponseCode::TopicNotExist, request.opaque);
+        resp.remark = Some(format!(
+            "topic[{}] not exist, apply first please! {}",
+            topic,
+            faq_suggest_todo(APPLY_TOPIC_URL)
+        ));
+        return resp;
+    };
+
+    // Java 137-140 行：topic 读权限。
+    if !perm_name::is_readable(topic_config.perm) {
+        let mut resp = RemotingCommand::create_response(ResponseCode::NoPermission, request.opaque);
+        resp.remark = Some(format!(
+            "the topic[{}] pulling message is forbidden",
+            topic
+        ));
+        return resp;
+    }
+
+    // Java 143-150 行：queueId 越界（`readQueueNums` 为界）。
+    if queue_id < 0 || queue_id >= topic_config.read_queue_nums {
+        let error_info = format!(
+            "queueId[{}] is illegal, topic:[{}] topicConfig.readQueueNums:[{}] consumer:[{}]",
+            queue_id,
+            topic,
+            topic_config.read_queue_nums,
+            pull_remote_addr_for_log(request)
+        );
+        eprintln!("{}", error_info);
+        let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        resp.remark = Some(error_info);
+        return resp;
+    }
+
+    // Java 239-241 行：getMessage（group + messageFilter；过滤链 152-238 行属
+    // 后续任务范围，本机传无过滤器全量拉取）。
     let result = ctx
         .message_store
         .get_message(topic, queue_id, queue_offset, max_msg_nums);
 
-    // Java: PullMessageProcessor#processRequest 的响应码映射
-    let code = match result.status {
-        GetMessageStatus::Found => ResponseCode::Success,
-        GetMessageStatus::NoMatchedMessage => ResponseCode::SubscriptionNotExist, // Java: NO_MATCHED_MSG
-        GetMessageStatus::NoMessageInQueue => ResponseCode::NoMessage,           // Java: NO_NEW_MSG 语义
-        GetMessageStatus::OffsetOverflowBadly
-        | GetMessageStatus::OffsetOverflowOne => ResponseCode::SystemError, // Java: OFFSET_OVERFLOW_*
-        GetMessageStatus::OffsetTooSmall => ResponseCode::SystemError,      // Java: OFFSET_TOO_SMALL
-    };
-    let mut resp = RemotingCommand::create_response(code, request.opaque);
-    // Java: PullMessageResponseHeader: suggestWhichBrokerId / nextBeginOffset /
-    //       minOffset / maxOffset / msgCount
+    // Java 242-252 行：remark 取状态名 + 响应头回填 + suggest 初值。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.remark = Some(get_message_status_name(result.status).to_string());
     resp.set_ext_field("nextBeginOffset", &result.next_begin_offset.to_string());
     resp.set_ext_field("minOffset", &result.min_offset.to_string());
     resp.set_ext_field("maxOffset", &result.max_offset.to_string());
+    // `msgCount` 非 Java 响应头字段（B1a 为单测可观测性附加，线外字段，保留兼容）。
     resp.set_ext_field("msgCount", &result.msg_found_list.len().to_string());
+    let mut suggest_which_broker_id = if result.suggest_pulling_from_slave {
+        subscription.which_broker_when_consume_slowly
+    } else {
+        mix_all::MASTER_ID
+    };
 
-    // Java: 消息体编码 —— 逐条 MessageDecoder.encode 后串接
-    if !result.msg_found_list.is_empty() {
+    // Java 254-264 行：slave 且未开 slave 读 → 重试 + 指回 master。
+    let role = broker_role();
+    let slave_read_enable = SLAVE_READ_ENABLE.load(Ordering::Relaxed);
+    if role == BrokerRole::Slave && !slave_read_enable {
+        resp.code = ResponseCode::PullRetryImmediately as i32;
+        suggest_which_broker_id = mix_all::MASTER_ID;
+    }
+
+    // Java 266-277 行：slave 读开关决定 suggest 最终值。
+    if slave_read_enable {
+        // 消费太慢则重定向到慢消费指定机，否则回订阅组归属机。
+        if result.suggest_pulling_from_slave {
+            suggest_which_broker_id = subscription.which_broker_when_consume_slowly;
+        } else {
+            suggest_which_broker_id = subscription.broker_id;
+        }
+    } else {
+        suggest_which_broker_id = mix_all::MASTER_ID;
+    }
+
+    // Java 279-327 行：位点响应码映射。
+    match result.status {
+        GetMessageStatus::Found => {
+            resp.code = ResponseCode::Success as i32;
+        }
+        GetMessageStatus::MessageWasRemoving => {
+            resp.code = ResponseCode::PullRetryImmediately as i32;
+        }
+        GetMessageStatus::NoMatchedLogicQueue | GetMessageStatus::NoMessageInQueue => {
+            if queue_offset != 0 {
+                resp.code = ResponseCode::PullOffsetMoved as i32;
+                eprintln!(
+                    "the broker store no queue data, fix the request offset {} to {}, Topic: {} QueueId: {} Consumer Group: {}",
+                    queue_offset,
+                    result.next_begin_offset,
+                    topic,
+                    queue_id,
+                    consumer_group
+                );
+            } else {
+                resp.code = ResponseCode::PullNotFound as i32;
+            }
+        }
+        GetMessageStatus::NoMatchedMessage => {
+            resp.code = ResponseCode::PullRetryImmediately as i32;
+        }
+        GetMessageStatus::OffsetFoundNull => {
+            resp.code = ResponseCode::PullNotFound as i32;
+        }
+        GetMessageStatus::OffsetOverflowBadly => {
+            resp.code = ResponseCode::PullOffsetMoved as i32;
+            eprintln!(
+                "the request offset: {} over flow badly, broker max offset: {}, consumer: {}",
+                queue_offset,
+                result.max_offset,
+                pull_remote_addr_for_log(request)
+            );
+        }
+        GetMessageStatus::OffsetOverflowOne => {
+            resp.code = ResponseCode::PullNotFound as i32;
+        }
+        GetMessageStatus::OffsetTooSmall => {
+            resp.code = ResponseCode::PullOffsetMoved as i32;
+            eprintln!(
+                "the request offset too small. group={}, topic={}, requestOffset={}, brokerMinOffset={}, clientIp={}",
+                consumer_group,
+                topic,
+                queue_offset,
+                result.min_offset,
+                pull_remote_addr_for_log(request)
+            );
+        }
+    }
+
+    // Java 429-456 行：OffsetMoved 纠偏事件。
+    if resp.code == ResponseCode::PullOffsetMoved as i32 {
+        if role != BrokerRole::Slave
+            || OFFSET_CHECK_IN_SLAVE.load(Ordering::Relaxed)
+        {
+            let event = OffsetMovedEvent {
+                consumer_group: consumer_group.to_string(),
+                topic: topic.to_string(),
+                broker_name: broker_name().to_string(),
+                queue_id,
+                offset_request: queue_offset,
+                offset_new: result.next_begin_offset,
+            };
+            generate_offset_moved_event(ctx, &event);
+            eprintln!(
+                "PULL_OFFSET_MOVED:correction offset. topic={}, groupId={}, requestOffset={}, newOffset={}, suggestBrokerId={}",
+                topic,
+                consumer_group,
+                event.offset_request,
+                event.offset_new,
+                suggest_which_broker_id
+            );
+        } else {
+            suggest_which_broker_id = subscription.broker_id;
+            resp.code = ResponseCode::PullRetryImmediately as i32;
+            eprintln!(
+                "PULL_OFFSET_MOVED:none correction. topic={}, groupId={}, requestOffset={}, suggestBrokerId={}",
+                topic, consumer_group, queue_offset, suggest_which_broker_id
+            );
+        }
+    }
+    resp.set_ext_field(
+        "suggestWhichBrokerId",
+        &suggest_which_broker_id.to_string(),
+    );
+
+    // Java 371-407 行：SUCCESS + 堆内传输时 response 体为编码后消息；
+    // 页缓存零拷贝（FileRegion）std-only 无实现，恒走堆内编码。
+    if resp.code == ResponseCode::Success as i32 && !result.msg_found_list.is_empty() {
         let mut body = Vec::new();
         for ext in &result.msg_found_list {
             let inner = MessageExtBrokerInner {
@@ -222,6 +1732,15 @@ pub fn pull_message_processor(
             body.extend_from_slice(&crate::common::message::MessageDecoder::encode(&inner));
         }
         resp.body = Some(body);
+    }
+
+    // Java 464-471 行：捎带提交（`brokerAllowSuspend` 本机恒 true——长轮询唤醒
+    // 路径传 false，hold 服务属后续任务范围；且须有提交位标志、且非 slave）。
+    let mut store_offset_enable = true;
+    store_offset_enable = store_offset_enable && has_commit_offset_flag;
+    store_offset_enable = store_offset_enable && role != BrokerRole::Slave;
+    if store_offset_enable {
+        commit_pull_offset(consumer_group, topic, queue_id, commit_offset);
     }
     resp
 }
@@ -355,8 +1874,13 @@ pub fn end_transaction_processor(
                 ResponseCode::MessageIllegal
             }
             PutMessageStatus::UnknownError => ResponseCode::SystemError,
-            // Java: FLUSH_DISK_TIMEOUT/FLUSH_SLAVE_TIMEOUT/SLAVE_NOT_AVAILABLE → SUCCESS；
-            // std-only 无刷盘超时模型，EndOfFile/MessageSizeExceeded 归 SYSTEM_ERROR。
+            // A6a 新增回码占位（B1a 细化全映射；Java 464-573 同名直转）
+            PutMessageStatus::FlushDiskTimeout => ResponseCode::FlushDiskTimeout,
+            PutMessageStatus::FlushSlaveTimeout => ResponseCode::FlushSlaveTimeout,
+            PutMessageStatus::SlaveNotAvailable => ResponseCode::SlaveNotAvailable,
+            PutMessageStatus::ServiceNotAvailable => ResponseCode::ServiceNotAvailable,
+            PutMessageStatus::CreateMappedFileFailed => ResponseCode::SystemError,
+            PutMessageStatus::OsPageCacheBusy => ResponseCode::SystemError,
             PutMessageStatus::EndOfFile | PutMessageStatus::MessageSizeExceeded => {
                 ResponseCode::SystemError
             }
@@ -409,6 +1933,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn ctx(name: &str) -> (Arc<BrokerRequestContext>, PathBuf) {
+        // 文件内全局发送态按测试隔离（单线程跑单测）。
+        reset_send_state_for_test();
         let dir = std::env::temp_dir().join(format!("arookieofc_mq_proc_{}", name));
         let _ = std::fs::remove_dir_all(&dir);
         let config = MessageStoreConfig {
@@ -464,9 +1990,18 @@ mod tests {
     #[test]
     fn send_illegal_message_rejected() {
         let (ctx, dir) = ctx("illegal");
+        // Java msgCheck 语义：空 topic 由 validateTopic 拒收
+        //（SYSTEM_ERROR + "The specified topic is blank."，非 MESSAGE_ILLEGAL）。
         let req = send_request("", 0, b"x"); // 空 topic
         let resp = send_message_processor(&ctx, &req);
-        assert_eq!(resp.code, ResponseCode::MessageIllegal as i32);
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("The specified topic is blank."));
+        // Java 语义：空 body 合法（bodyLen=0 落盘），不再拒收。
+        let empty = send_request("EmptyT", 0, b"");
+        assert_eq!(
+            send_message_processor(&ctx, &empty).code,
+            ResponseCode::Success as i32
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -490,12 +2025,23 @@ mod tests {
     #[test]
     fn pull_empty_queue_returns_no_message() {
         let (ctx, dir) = ctx("empty");
+        // B1b 守卫：topic 须先存在（只查表不创建），空队列 offset=0 → PULL_NOT_FOUND。
+        register_topic_for_test(TopicConfig {
+            topic_name: "NoMsgTopic".to_string(),
+            read_queue_nums: 1,
+            write_queue_nums: 1,
+            perm: perm_name::PERM_READ | perm_name::PERM_WRITE,
+            filter_type: TopicFilterType::SingleTag,
+            sys_flag: 0,
+            order: false,
+        });
         let mut pull = RemotingCommand::create_request(RequestCode::PullMessage);
         pull.set_ext_field("topic", "NoMsgTopic");
         pull.set_ext_field("queueId", "0");
         pull.set_ext_field("queueOffset", "0");
         let resp = pull_message_processor(&ctx, &pull);
-        assert_eq!(resp.code, ResponseCode::NoMessage as i32);
+        assert_eq!(resp.code, ResponseCode::PullNotFound as i32);
+        assert_eq!(resp.remark.as_deref(), Some("NO_MESSAGE_IN_QUEUE"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -519,7 +2065,7 @@ mod tests {
         pull.set_ext_field("queueId", "3");
         pull.set_ext_field("queueOffset", "0");
         let resp2 = pull_message_processor(&ctx, &pull);
-        assert_eq!(resp2.code, ResponseCode::NoMessage as i32, "原 topic 空");
+        assert_eq!(resp2.code, ResponseCode::PullNotFound as i32, "原 topic 空");
 
         // SCHEDULE topic 对应 level 队列可拉（delayLevel2QueueId(2)=1）
         let mut spull = RemotingCommand::create_request(RequestCode::PullMessage);
@@ -567,10 +2113,20 @@ mod tests {
         pull.set_ext_field("queueOffset", "0");
         assert_eq!(
             pull_message_processor(&ctx, &pull).code,
-            ResponseCode::NoMessage as i32
+            ResponseCode::PullNotFound as i32
         );
 
         // half topic queue 0 可拉，且备份属性完整
+        // （Java 从不预置 half topic 配置：单测显式建档模拟“表里有”）。
+        register_topic_for_test(TopicConfig {
+            topic_name: "RMQ_SYS_TRANS_HALF_TOPIC".to_string(),
+            read_queue_nums: 1,
+            write_queue_nums: 1,
+            perm: perm_name::PERM_READ | perm_name::PERM_WRITE,
+            filter_type: TopicFilterType::SingleTag,
+            sys_flag: 0,
+            order: false,
+        });
         let mut hpull = RemotingCommand::create_request(RequestCode::PullMessage);
         hpull.set_ext_field("topic", "RMQ_SYS_TRANS_HALF_TOPIC");
         hpull.set_ext_field("queueId", "0");
@@ -811,5 +2367,717 @@ mod tests {
         assert_eq!(RequestCode::CheckTransactionState as i32, 39);
         assert_eq!(RequestCode::from_i32(37), Some(RequestCode::EndTransaction));
         assert_eq!(RequestCode::from_i32(39), Some(RequestCode::CheckTransactionState));
+    }
+
+    /// 发送链新增用例的请求构造器（code 可选 10/310/320）。
+    fn send_request_with_code(
+        code: RequestCode,
+        topic: &str,
+        queue_id: i32,
+        body: &[u8],
+    ) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(code);
+        req.set_ext_field("topic", topic);
+        req.set_ext_field("queueId", &queue_id.to_string());
+        req.set_ext_field("producerGroup", "PG_TEST");
+        req.body = Some(body.to_vec());
+        req
+    }
+
+    /// 客户端 batch 帧编码器 —— 对齐 MessageDecoder#encodeMessage
+    ///（TOTALSIZE / MAGICCODE / BODYCRC / FLAG / BODY / PROPERTIES）。
+    fn encode_client_batch_item(flag: i32, body: &[u8], props: &str) -> Vec<u8> {
+        let mut f = Vec::new();
+        let total = (4 + 4 + 4 + 4 + 4 + body.len() + 2 + props.len()) as i32;
+        f.extend_from_slice(&total.to_be_bytes());
+        f.extend_from_slice(&0i32.to_be_bytes());
+        f.extend_from_slice(&0i32.to_be_bytes());
+        f.extend_from_slice(&flag.to_be_bytes());
+        f.extend_from_slice(&(body.len() as i32).to_be_bytes());
+        f.extend_from_slice(body);
+        f.extend_from_slice(&(props.len() as i16).to_be_bytes());
+        f.extend_from_slice(props.as_bytes());
+        f
+    }
+
+    fn send_back_request(group: &str, offset: i64, delay_level: i32) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::ConsumerSendMsgBack);
+        req.set_ext_field("group", group);
+        req.set_ext_field("offset", &offset.to_string());
+        req.set_ext_field("delayLevel", &delay_level.to_string());
+        req.set_ext_field("originMsgId", "");
+        req.set_ext_field("originTopic", "BackT");
+        req
+    }
+
+    /// msgCheck broker 权限守卫只拦 order topic（AbstractSendMessageProcessor 167-176 行）。
+    #[test]
+    fn msg_check_broker_permission_order_topic_guard() {
+        let (ctx, dir) = ctx("perm_guard");
+        register_topic_for_test(TopicConfig {
+            topic_name: "OrderT".to_string(),
+            read_queue_nums: 8,
+            write_queue_nums: 8,
+            perm: perm_name::PERM_READ | perm_name::PERM_WRITE,
+            filter_type: TopicFilterType::SingleTag,
+            sys_flag: 0,
+            order: true,
+        });
+        set_broker_permission_for_test(perm_name::PERM_READ);
+        let resp = send_message_processor(&ctx, &send_request("OrderT", 0, b"x"));
+        assert_eq!(resp.code, ResponseCode::NoPermission as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("the broker[broker-a] sending message is forbidden")
+        );
+        // 非 order topic 不受该守卫影响（同权限下可写）。
+        let resp2 = send_message_processor(&ctx, &send_request("PlainT", 0, b"x"));
+        assert_eq!(resp2.code, ResponseCode::Success as i32);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// preSend 拒绝窗口（SendMessageProcessor.java:690-697 行）。
+    #[test]
+    fn msg_check_reject_window_until_timestamp() {
+        let (ctx, dir) = ctx("reject_window");
+        set_start_accept_ts_for_test(crate::common::message::now_millis() + 60_000);
+        let resp = send_message_processor(&ctx, &send_request("T", 0, b"x"));
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        let remark = resp.remark.unwrap();
+        assert!(
+            remark.starts_with("broker unable to service, until "),
+            "remark={}",
+            remark
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// msgCheck：自动创建 + 越界 queueId（AbstractSendMessageProcessor 184-231 行）。
+    #[test]
+    fn msg_check_auto_create_topic_and_queue_bounds() {
+        let (ctx, dir) = ctx("autocreate");
+        let ok = send_message_processor(&ctx, &send_request("AutoT", 0, b"x"));
+        assert_eq!(ok.code, ResponseCode::Success as i32);
+        let bad = send_message_processor(&ctx, &send_request("AutoT", 8, b"x"));
+        assert_eq!(bad.code, ResponseCode::SystemError as i32);
+        let remark = bad.remark.unwrap();
+        assert!(remark.contains("request queueId[8] is illegal"), "{}", remark);
+        assert!(remark.contains("TopicConfig [topicName=AutoT"), "{}", remark);
+
+        // defaultTopic 缺失 → TOPIC_NOT_EXIST（:202-209 行原文 remark）。
+        let mut req = send_request("MissT", 0, b"x");
+        req.set_ext_field("defaultTopic", "NoSuchDefault");
+        let missing = send_message_processor(&ctx, &req);
+        assert_eq!(missing.code, ResponseCode::TopicNotExist as i32);
+        let remark = missing.remark.unwrap();
+        assert!(remark.contains("topic[MissT] not exist, apply first please!"), "{}", remark);
+        assert!(remark.contains("for further details."), "{}", remark);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// queueId<0 随机分配（SendMessageProcessor.java:277-283 行）。
+    #[test]
+    fn send_negative_queue_id_random_allocated() {
+        let (ctx, dir) = ctx("neg_qid");
+        let resp = send_message_processor(&ctx, &send_request("RandT", -1, b"x"));
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        let qid: i32 = resp.get_ext_field("queueId").unwrap().parse().unwrap();
+        assert!((0..8).contains(&qid), "qid={}", qid);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// V2 短字段头归一化（SendMessageRequestHeaderV2 57-72 行 a→…→m）。
+    #[test]
+    fn send_v2_short_fields_normalized() {
+        let (ctx, dir) = ctx("v2");
+        let mut req = RemotingCommand::create_request(RequestCode::SendMessageV2);
+        req.set_ext_field("a", "PG_TEST");
+        req.set_ext_field("b", "V2T");
+        req.set_ext_field("c", "TBW102");
+        req.set_ext_field("d", "8");
+        req.set_ext_field("e", "2");
+        req.set_ext_field("f", "0");
+        req.set_ext_field("g", &crate::common::message::now_millis().to_string());
+        req.set_ext_field("h", "0");
+        req.body = Some(b"v2".to_vec());
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        assert_eq!(resp.get_ext_field("queueId"), Some("2"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// handleRetryAndDLQ：重试 topic 原样 + 头部 maxReconsumeTimes=0 触发 DLQ
+    ///（SendMessageProcessor.java:343-386 行）。
+    #[test]
+    fn retry_topic_send_and_dlq_override() {
+        use crate::common::message::message_const;
+        let (ctx, dir) = ctx("retry_dlq");
+        let ok = send_message_processor(&ctx, &send_request("%RETRY%G1", 0, b"r"));
+        assert_eq!(ok.code, ResponseCode::Success as i32, "{:?}", ok.remark);
+        let got = ctx.message_store.get_message("%RETRY%G1", 0, 0, 10);
+        assert_eq!(got.msg_found_list.len(), 1);
+
+        let mut dlq = send_request("%RETRY%G1", 0, b"r2");
+        dlq.set_ext_field("maxReconsumeTimes", "0");
+        assert_eq!(
+            send_message_processor(&ctx, &dlq).code,
+            ResponseCode::Success as i32
+        );
+        let got_dlq = ctx.message_store.get_message("%DLQ%G1", 0, 0, 10);
+        assert_eq!(got_dlq.msg_found_list.len(), 1);
+        assert_eq!(
+            got_dlq.msg_found_list[0]
+                .message
+                .properties
+                .get(message_const::PROPERTY_DELAY_TIME_LEVEL),
+            Some(&"0".to_string())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// CONSUMER_SEND_MSG_BACK 主路径（115-262 行）：delay=1 →
+    /// SCHEDULE 备份，RETRY_TOPIC / ORIGIN_MESSAGE_ID / reconsume +1。
+    #[test]
+    fn send_back_happy_path_schedule_backup() {
+        use crate::common::message::message_const;
+        let (ctx, dir) = ctx("sendback_ok");
+        assert_eq!(
+            send_message_processor(&ctx, &send_request("BackT", 0, b"orig")).code,
+            ResponseCode::Success as i32
+        );
+        let stored = ctx.message_store.get_message("BackT", 0, 0, 10);
+        let offset = stored.msg_found_list[0].commit_log_offset;
+
+        let resp = send_message_processor(&ctx, &send_back_request("GB", offset, 1));
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        assert!(resp.remark.is_none());
+
+        let mut spull = RemotingCommand::create_request(RequestCode::PullMessage);
+        spull.set_ext_field("topic", "SCHEDULE_TOPIC_XXXX");
+        spull.set_ext_field("queueId", "0");
+        spull.set_ext_field("queueOffset", "0");
+        let sresp = pull_message_processor(&ctx, &spull);
+        assert_eq!(sresp.code, ResponseCode::Success as i32);
+        let body = sresp.body.unwrap();
+        let len = i32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+        let dm = crate::common::message::MessageDecoder::decode(&body[..len]).unwrap();
+        assert_eq!(dm.body, b"orig");
+        assert_eq!(dm.reconsume_times, 1);
+        assert_eq!(
+            dm.properties.get(message_const::PROPERTY_REAL_TOPIC),
+            Some(&"%RETRY%GB".to_string())
+        );
+        assert_eq!(
+            dm.properties.get(message_const::PROPERTY_RETRY_TOPIC),
+            Some(&"BackT".to_string())
+        );
+        assert!(!dm
+            .properties
+            .get(message_const::PROPERTY_ORIGIN_MESSAGE_ID)
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// retryQueueNums<=0 直接成功、不落盘（144-148 行）。
+    #[test]
+    fn send_back_zero_retry_queues_short_circuit() {
+        let (ctx, dir) = ctx("sendback_zero");
+        register_subscription_group_for_test("G0", 0, 16);
+        let resp = send_message_processor(&ctx, &send_back_request("G0", 0, 1));
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert!(resp.remark.is_none());
+        assert!(!topic_table().lock().unwrap().contains_key("%RETRY%G0"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 未知订阅组 + 关闭自动创建 → SUBSCRIPTION_GROUP_NOT_EXIST（128-135 行）。
+    #[test]
+    fn send_back_unknown_group_without_autocreate() {
+        let (ctx, dir) = ctx("sendback_nogroup");
+        set_auto_create_subscription_group_for_test(false);
+        let resp = send_message_processor(&ctx, &send_back_request("GX", 0, 1));
+        assert_eq!(resp.code, ResponseCode::SubscriptionGroupNotExist as i32);
+        let remark = resp.remark.unwrap();
+        assert!(remark.contains("subscription group not exist, GX"), "{}", remark);
+        assert!(remark.contains("for further details."), "{}", remark);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// offset 查不到 → SYSTEM_ERROR（164-171 行）。
+    #[test]
+    fn send_back_unknown_offset() {
+        let (ctx, dir) = ctx("sendback_badoff");
+        let resp = send_message_processor(&ctx, &send_back_request("G9", 999_999_999, 1));
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("look message by offset failed, 999999999")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// reconsume >= max → DLQ（178-196 行），delay 强制 0。
+    #[test]
+    fn send_back_max_reconsume_goes_dlq() {
+        use crate::common::message::message_const;
+        let (ctx, dir) = ctx("sendback_dlq");
+        register_subscription_group_for_test("GD", 1, 0);
+        assert_eq!(
+            send_message_processor(&ctx, &send_request("BackT", 0, b"dlq-me")).code,
+            ResponseCode::Success as i32
+        );
+        let stored = ctx.message_store.get_message("BackT", 0, 0, 10);
+        let offset = stored.msg_found_list[0].commit_log_offset;
+        let resp = send_message_processor(&ctx, &send_back_request("GD", offset, 5));
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        let got = ctx.message_store.get_message("%DLQ%GD", 0, 0, 10);
+        assert_eq!(got.msg_found_list.len(), 1);
+        assert_eq!(got.msg_found_list[0].message.body, b"dlq-me");
+        assert_eq!(
+            got.msg_found_list[0]
+                .message
+                .properties
+                .get(message_const::PROPERTY_DELAY_TIME_LEVEL),
+            Some(&"0".to_string())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// sendBack 权限守卫：broker 不可写（137-142 行）/ topic 不可写（156-163 行）。
+    #[test]
+    fn send_back_permission_guards() {
+        let (ctx, dir) = ctx("sendback_perm");
+        set_broker_permission_for_test(perm_name::PERM_READ);
+        let resp = send_message_processor(&ctx, &send_back_request("GP", 0, 1));
+        assert_eq!(resp.code, ResponseCode::NoPermission as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("the broker[broker-a] sending message is forbidden")
+        );
+        set_broker_permission_for_test(perm_name::PERM_READ | perm_name::PERM_WRITE);
+        register_topic_for_test(TopicConfig {
+            topic_name: "%RETRY%GT".to_string(),
+            read_queue_nums: 1,
+            write_queue_nums: 1,
+            perm: perm_name::PERM_READ,
+            filter_type: TopicFilterType::SingleTag,
+            sys_flag: 0,
+            order: false,
+        });
+        let resp2 = send_message_processor(&ctx, &send_back_request("GT", 0, 1));
+        assert_eq!(resp2.code, ResponseCode::NoPermission as i32);
+        assert_eq!(
+            resp2.remark.as_deref(),
+            Some("the topic[%RETRY%GT] sending message is forbidden")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 批量主路径（575-620 行）：两条客户端帧 → 逐条落盘，msgId 逗号拼接。
+    #[test]
+    fn batch_happy_path_two_messages() {
+        let (ctx, dir) = ctx("batch_ok");
+        let mut body = encode_client_batch_item(0, b"b1", "TAGS\u{1}TagA");
+        body.extend_from_slice(&encode_client_batch_item(0, b"b2", "TAGS\u{1}TagA"));
+        let mut req = send_request_with_code(RequestCode::SendBatchMessage, "BatchT", -1, &body);
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        let qid: i32 = resp.get_ext_field("queueId").unwrap().parse().unwrap();
+        assert!((0..8).contains(&qid), "qid={}", qid);
+        assert!(resp.get_ext_field("msgId").unwrap().contains(','));
+        assert!(resp.get_ext_field("queueOffset").is_some());
+
+        let mut pull = RemotingCommand::create_request(RequestCode::PullMessage);
+        pull.set_ext_field("topic", "BatchT");
+        pull.set_ext_field("queueId", &qid.to_string());
+        pull.set_ext_field("queueOffset", "0");
+        pull.set_ext_field("maxMsgNums", "10");
+        let presp = pull_message_processor(&ctx, &pull);
+        assert_eq!(presp.code, ResponseCode::Success as i32);
+        assert_eq!(presp.get_ext_field("msgCount"), Some("2"));
+        req.body = None;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 批量 topic 超长：Java 同样先经 preSend→msgCheck→validateTopic
+    ///（TOPIC_MAX_LENGTH=127）拒收，批量内 581-585 行检查是防御性兜底。
+    #[test]
+    fn batch_topic_too_long_rejected() {
+        let (ctx, dir) = ctx("batch_long");
+        let long = "T".repeat(128);
+        let body = encode_client_batch_item(0, b"x", "");
+        let resp = send_message_processor(
+            &ctx,
+            &send_request_with_code(RequestCode::SendBatchMessage, &long, 0, &body),
+        );
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert!(resp.remark.unwrap().contains("longer than topic max length"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 批量空 body 非法（解帧无条目）。
+    #[test]
+    fn batch_empty_body_rejected() {
+        let (ctx, dir) = ctx("batch_empty");
+        let resp = send_message_processor(
+            &ctx,
+            &send_request_with_code(RequestCode::SendBatchMessage, "BatchT", 0, b""),
+        );
+        assert_eq!(resp.code, ResponseCode::MessageIllegal as i32);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 批量拒绝事务/delay（asyncPutMessages 738-743 行 → MESSAGE_ILLEGAL）。
+    #[test]
+    fn batch_transaction_and_delay_rejected() {
+        let (ctx, dir) = ctx("batch_reject");
+        let illegal = "the message is illegal, maybe msg body or properties length not matched. msg body length limit 128k, msg properties length limit 32k.";
+        let mut trans =
+            send_request_with_code(RequestCode::SendBatchMessage, "BatchT", 0, b"\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        trans.set_ext_field("properties", "TRAN_MSG\u{1}true");
+        let r1 = send_message_processor(&ctx, &trans);
+        assert_eq!(r1.code, ResponseCode::MessageIllegal as i32);
+        assert_eq!(r1.remark.as_deref(), Some(illegal));
+
+        let mut delay = send_request_with_code(RequestCode::SendBatchMessage, "BatchT", 0, b"");
+        delay.set_ext_field("properties", "DELAY\u{1}3");
+        // 空 body 先触发解帧分支同样为 MESSAGE_ILLEGAL；补一条合法帧再验 delay 分支
+        let frame = encode_client_batch_item(0, b"x", "");
+        delay.body = Some(frame);
+        let r2 = send_message_processor(&ctx, &delay);
+        assert_eq!(r2.code, ResponseCode::MessageIllegal as i32);
+        assert_eq!(r2.remark.as_deref(), Some(illegal));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// handlePutMessageResult 全映射直测（464-573 行）。
+    #[test]
+    fn put_result_mapping_full_coverage() {
+        use crate::store::commit_log::{PutMessageResult, PutMessageStatus};
+        fn map(status: PutMessageStatus) -> RemotingCommand {
+            let mut r = RemotingCommand::create_response(ResponseCode::Success, 7);
+            apply_put_message_result(
+                &mut r,
+                &PutMessageResult { status, wrote_offset: 100, queue_offset: 7 },
+                3,
+                "MID",
+                7,
+            );
+            r
+        }
+        let ok = map(PutMessageStatus::Ok);
+        assert_eq!(ok.code, ResponseCode::Success as i32);
+        assert!(ok.remark.is_none());
+        assert_eq!(ok.get_ext_field("msgId"), Some("MID"));
+        assert_eq!(ok.get_ext_field("queueId"), Some("3"));
+        assert_eq!(ok.get_ext_field("queueOffset"), Some("7"));
+
+        for (status, code) in [
+            (PutMessageStatus::FlushDiskTimeout, ResponseCode::FlushDiskTimeout),
+            (PutMessageStatus::FlushSlaveTimeout, ResponseCode::FlushSlaveTimeout),
+            (PutMessageStatus::SlaveNotAvailable, ResponseCode::SlaveNotAvailable),
+        ] {
+            let r = map(status);
+            assert_eq!(r.code, code as i32);
+            assert!(r.remark.is_none());
+            assert_eq!(r.get_ext_field("queueOffset"), Some("7"));
+        }
+
+        let r = map(PutMessageStatus::CreateMappedFileFailed);
+        assert_eq!(r.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            r.remark.as_deref(),
+            Some("create mapped file failed, server is busy or broken.")
+        );
+        for status in [PutMessageStatus::MessageIllegal, PutMessageStatus::PropertiesSizeExceeded, PutMessageStatus::MessageSizeExceeded] {
+            let r = map(status);
+            assert_eq!(r.code, ResponseCode::MessageIllegal as i32);
+            assert!(r.remark.unwrap().contains("msg body length limit 128k"));
+        }
+        let r = map(PutMessageStatus::ServiceNotAvailable);
+        assert_eq!(r.code, ResponseCode::ServiceNotAvailable as i32);
+        assert!(r.remark.unwrap().contains("diskUtil"));
+        let r = map(PutMessageStatus::OsPageCacheBusy);
+        assert_eq!(r.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            r.remark.as_deref(),
+            Some("[PC_SYNCHRONIZED]broker busy, start flow control for a while")
+        );
+        for status in [PutMessageStatus::UnknownError, PutMessageStatus::EndOfFile] {
+            let r = map(status);
+            assert_eq!(r.code, ResponseCode::SystemError as i32);
+            assert_eq!(r.remark.as_deref(), Some("UNKNOWN_ERROR"));
+        }
+    }
+
+    /// unitMode + 缺省 defaultTopic 时 retry 兜底 sysFlag=2（186-201 行）。
+    #[test]
+    fn unit_mode_retry_autocreate_sysflag() {
+        let (ctx, dir) = ctx("unit_retry");
+        let mut req = send_request("%RETRY%GU", 0, b"u");
+        req.set_ext_field("unitMode", "true");
+        req.set_ext_field("defaultTopic", "No Such Default");
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        let cfg = topic_table().lock().unwrap().get("%RETRY%GU").cloned().unwrap();
+        assert_eq!(cfg.sys_flag, 2);
+        let got = ctx.message_store.get_message("%RETRY%GU", 0, 0, 10);
+        assert_eq!(got.msg_found_list.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 发送链 RequestCode 数值（SendMessageProcessor.java:91-104 行）。
+    #[test]
+    fn send_request_codes_match_java() {
+        assert_eq!(RequestCode::SendMessage as i32, 10);
+        assert_eq!(RequestCode::ConsumerSendMsgBack as i32, 36);
+        assert_eq!(RequestCode::SendMessageV2 as i32, 310);
+        assert_eq!(RequestCode::SendBatchMessage as i32, 320);
+        assert_eq!(RequestCode::from_i32(36), Some(RequestCode::ConsumerSendMsgBack));
+        assert_eq!(RequestCode::from_i32(310), Some(RequestCode::SendMessageV2));
+        assert_eq!(RequestCode::from_i32(320), Some(RequestCode::SendBatchMessage));
+    }
+
+    // ------------------------------------------------------------------
+    // B1b 拉取守卫与位点用例（PullMessageProcessor.java:103-150 / 248-327 /
+    // 429-456 / 464-471 行）
+    // ------------------------------------------------------------------
+
+    /// B1b 拉取请求构造器（ext 字段名对齐 PullMessageRequestHeader.java）。
+    fn pull_request(group: &str, topic: &str, queue_id: i32, queue_offset: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::PullMessage);
+        req.set_ext_field("consumerGroup", group);
+        req.set_ext_field("topic", topic);
+        req.set_ext_field("queueId", &queue_id.to_string());
+        req.set_ext_field("queueOffset", &queue_offset.to_string());
+        req.set_ext_field("maxMsgNums", "32");
+        req
+    }
+
+    /// B1b 读写 topic 建档（perm 读写，read/write 队列数可配）。
+    fn register_rw_topic_for_test(topic: &str, read_queues: i32) {
+        register_topic_for_test(TopicConfig {
+            topic_name: topic.to_string(),
+            read_queue_nums: read_queues,
+            write_queue_nums: read_queues,
+            perm: perm_name::PERM_READ | perm_name::PERM_WRITE,
+            filter_type: TopicFilterType::SingleTag,
+            sys_flag: 0,
+            order: false,
+        });
+    }
+
+    /// 前置守卫：broker 无读权限 → NO_PERMISSION（103-107 行）。
+    #[test]
+    fn pull_guard_broker_not_readable() {
+        let (ctx, dir) = ctx("pull_perm");
+        register_rw_topic_for_test("PT", 1);
+        set_broker_permission_for_test(perm_name::PERM_WRITE);
+        let resp = pull_message_processor(&ctx, &pull_request("G", "PT", 0, 0));
+        assert_eq!(resp.code, ResponseCode::NoPermission as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("the broker[broker-a] pulling message is forbidden")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 前置守卫：关闭自动创建时未知订阅组 → SUBSCRIPTION_GROUP_NOT_EXIST
+    ///（109-115 行；内存组表最小实现，见 deviations）。
+    #[test]
+    fn pull_guard_subscription_group_not_exist() {
+        let (ctx, dir) = ctx("pull_nogroup");
+        register_rw_topic_for_test("PT", 1);
+        set_auto_create_subscription_group_for_test(false);
+        let resp = pull_message_processor(&ctx, &pull_request("GX2", "PT", 0, 0));
+        assert_eq!(resp.code, ResponseCode::SubscriptionGroupNotExist as i32);
+        let remark = resp.remark.unwrap();
+        assert!(remark.contains("subscription group [GX2] does not exist"), "{}", remark);
+        assert!(remark.contains("for further details."), "{}", remark);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 前置守卫：订阅组禁用消费 → NO_PERMISSION（117-121 行）。
+    #[test]
+    fn pull_guard_consume_disabled() {
+        let (ctx, dir) = ctx("pull_disabled");
+        register_rw_topic_for_test("PT", 1);
+        register_subscription_group_for_test("GD", 1, 16);
+        set_consume_enable_for_test("GD", false);
+        let resp = pull_message_processor(&ctx, &pull_request("GD", "PT", 0, 0));
+        assert_eq!(resp.code, ResponseCode::NoPermission as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("subscription group no permission, GD")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 前置守卫：topic 不存在 → TOPIC_NOT_EXIST（129-135 行，只查表不创建）。
+    #[test]
+    fn pull_guard_topic_not_exist() {
+        let (ctx, dir) = ctx("pull_notopic");
+        let resp = pull_message_processor(&ctx, &pull_request("G", "NoSuchT", 0, 0));
+        assert_eq!(resp.code, ResponseCode::TopicNotExist as i32);
+        let remark = resp.remark.unwrap();
+        assert!(remark.contains("topic[NoSuchT] not exist, apply first please!"), "{}", remark);
+        assert!(remark.contains("for further details."), "{}", remark);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 前置守卫：topic 无读权限 → NO_PERMISSION（137-140 行）。
+    #[test]
+    fn pull_guard_topic_not_readable() {
+        let (ctx, dir) = ctx("pull_topicperm");
+        register_topic_for_test(TopicConfig {
+            topic_name: "PT".to_string(),
+            read_queue_nums: 1,
+            write_queue_nums: 1,
+            perm: perm_name::PERM_WRITE,
+            filter_type: TopicFilterType::SingleTag,
+            sys_flag: 0,
+            order: false,
+        });
+        let resp = pull_message_processor(&ctx, &pull_request("G", "PT", 0, 0));
+        assert_eq!(resp.code, ResponseCode::NoPermission as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("the topic[PT] pulling message is forbidden")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 前置守卫：queueId 越界 → SYSTEM_ERROR（143-150 行，`readQueueNums` 为界）。
+    #[test]
+    fn pull_guard_queue_id_out_of_range() {
+        let (ctx, dir) = ctx("pull_qid");
+        register_rw_topic_for_test("PT", 2);
+        for bad in [2, 99, -1] {
+            let resp = pull_message_processor(&ctx, &pull_request("G", "PT", bad, 0));
+            assert_eq!(resp.code, ResponseCode::SystemError as i32, "qid={}", bad);
+            let remark = resp.remark.unwrap();
+            assert!(remark.contains(&format!("queueId[{}] is illegal", bad)), "{}", remark);
+            assert!(remark.contains("topic:[PT] topicConfig.readQueueNums:[2]"), "{}", remark);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 位点映射：offset == max → PULL_NOT_FOUND（OFFSET_OVERFLOW_ONE，315-316 行）；
+    /// offset > max → PULL_OFFSET_MOVED（OFFSET_OVERFLOW_BADLY，309-314 行）+ 事件落盘。
+    #[test]
+    fn pull_offset_overflow_mapping_and_event() {
+        let (ctx, dir) = ctx("pull_overflow");
+        for i in 0..2 {
+            assert_eq!(
+                send_message_processor(&ctx, &send_request("MoveT", 0, format!("m{}", i).as_bytes())).code,
+                ResponseCode::Success as i32
+            );
+        }
+        // offset == max(2) → PULL_NOT_FOUND，无纠偏事件。
+        let one = pull_message_processor(&ctx, &pull_request("G", "MoveT", 0, 2));
+        assert_eq!(one.code, ResponseCode::PullNotFound as i32);
+        assert_eq!(one.remark.as_deref(), Some("OFFSET_OVERFLOW_ONE"));
+        assert_eq!(one.get_ext_field("nextBeginOffset"), Some("2"));
+        assert_eq!(one.get_ext_field("suggestWhichBrokerId"), Some("0"));
+
+        // offset > max → PULL_OFFSET_MOVED，RMQ_SYS_OFFSET_MOVED_EVENT 落盘一条。
+        let bad = pull_message_processor(&ctx, &pull_request("G", "MoveT", 0, 9));
+        assert_eq!(bad.code, ResponseCode::PullOffsetMoved as i32);
+        assert_eq!(bad.remark.as_deref(), Some("OFFSET_OVERFLOW_BADLY"));
+
+        let mut ev = RemotingCommand::create_request(RequestCode::PullMessage);
+        ev.set_ext_field("consumerGroup", "G");
+        ev.set_ext_field("topic", "OFFSET_MOVED_EVENT");
+        ev.set_ext_field("queueId", "0");
+        ev.set_ext_field("queueOffset", "0");
+        let ere = pull_message_processor(&ctx, &ev);
+        assert_eq!(ere.code, ResponseCode::Success as i32, "{:?}", ere.remark);
+        let body = ere.body.expect("纠偏事件必须落盘");
+        let len = i32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+        let dm = crate::common::message::MessageDecoder::decode(&body[..len]).unwrap();
+        let payload = String::from_utf8(dm.body.clone()).unwrap();
+        assert!(payload.contains("\"consumerGroup\":\"G\""), "{}", payload);
+        assert!(payload.contains("\"offsetRequest\":9"), "{}", payload);
+        assert_eq!(
+            dm.properties.get(crate::common::message::message_const::PROPERTY_KEYS),
+            Some(&"G".to_string())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 位点映射：空队列 offset != 0 → PULL_OFFSET_MOVED（286-301 行）。
+    #[test]
+    fn pull_empty_queue_nonzero_offset_moves() {
+        let (ctx, dir) = ctx("pull_moved");
+        register_rw_topic_for_test("EmptyT", 1);
+        let resp = pull_message_processor(&ctx, &pull_request("G2", "EmptyT", 0, 3));
+        assert_eq!(resp.code, ResponseCode::PullOffsetMoved as i32);
+        assert_eq!(resp.remark.as_deref(), Some("NO_MESSAGE_IN_QUEUE"));
+        assert_eq!(resp.get_ext_field("nextBeginOffset"), Some("0"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 捎带提交：有 COMMIT 位随拉取提交（464-471 行）；无位不提交；slave 不提交。
+    #[test]
+    fn pull_commit_offset_piggyback() {
+        let (ctx, dir) = ctx("pull_commit");
+        register_rw_topic_for_test("CT", 1);
+        // 有位 → 提交 commitOffset。
+        let mut flagged = pull_request("GC", "CT", 0, 0);
+        flagged.set_ext_field("sysFlag", "1");
+        flagged.set_ext_field("commitOffset", "7");
+        let r = pull_message_processor(&ctx, &flagged);
+        assert_eq!(r.code, ResponseCode::PullNotFound as i32);
+        assert_eq!(query_committed_offset_for_test("GC", "CT", 0), Some(7));
+
+        // 无位 → 不提交。
+        let mut plain = pull_request("GP", "CT", 0, 0);
+        plain.set_ext_field("commitOffset", "9");
+        pull_message_processor(&ctx, &plain);
+        assert_eq!(query_committed_offset_for_test("GP", "CT", 0), None);
+
+        // slave → 不提交（464-467 行角色守卫）。
+        set_broker_role_for_test(BrokerRole::Slave);
+        let mut on_slave = pull_request("GS", "CT", 0, 0);
+        on_slave.set_ext_field("sysFlag", "1");
+        on_slave.set_ext_field("commitOffset", "3");
+        pull_message_processor(&ctx, &on_slave);
+        assert_eq!(query_committed_offset_for_test("GS", "CT", 0), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// slave 纠偏降级：slave + 未开 offsetCheckInSlave → PULL_RETRY_IMMEDIATELY
+    ///（447-453 行）；打开开关 → 正常纠偏 + 事件（430-446 行）。
+    #[test]
+    fn pull_slave_offset_moved_downgrade() {
+        let (ctx, dir) = ctx("pull_slavedown");
+        register_rw_topic_for_test("ST", 1);
+        set_broker_role_for_test(BrokerRole::Slave);
+        let down = pull_message_processor(&ctx, &pull_request("G", "ST", 0, 5));
+        assert_eq!(down.code, ResponseCode::PullRetryImmediately as i32);
+        assert_eq!(down.get_ext_field("suggestWhichBrokerId"), Some("0"));
+
+        set_offset_check_in_slave_for_test(true);
+        let moved = pull_message_processor(&ctx, &pull_request("G", "ST", 0, 5));
+        assert_eq!(moved.code, ResponseCode::PullOffsetMoved as i32);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// slave 读开关：slave + slaveReadEnable 开 + 命中 → SUCCESS，
+    /// suggest 回订阅组归属机（266-274 行）。
+    #[test]
+    fn pull_slave_read_enable_suggest() {
+        let (ctx, dir) = ctx("pull_slaveread");
+        assert_eq!(
+            send_message_processor(&ctx, &send_request("SRT", 0, b"x")).code,
+            ResponseCode::Success as i32
+        );
+        set_broker_role_for_test(BrokerRole::Slave);
+        set_slave_read_enable_for_test(true);
+        let resp = pull_message_processor(&ctx, &pull_request("G", "SRT", 0, 0));
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        assert_eq!(resp.get_ext_field("suggestWhichBrokerId"), Some("0"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

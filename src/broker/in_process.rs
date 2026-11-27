@@ -74,6 +74,25 @@ impl InProcessBroker {
             }
             crate::store::commit_log::PutMessageStatus::EndOfFile => Err("END_OF_FILE".to_string()),
             crate::store::commit_log::PutMessageStatus::UnknownError => Err("UNKNOWN".to_string()),
+            // Java PutMessageStatus 新增回码（A6a 落地；单机恒不返回，走 Err 透传码名）
+            crate::store::commit_log::PutMessageStatus::FlushDiskTimeout => {
+                Err("FLUSH_DISK_TIMEOUT".to_string())
+            }
+            crate::store::commit_log::PutMessageStatus::FlushSlaveTimeout => {
+                Err("FLUSH_SLAVE_TIMEOUT".to_string())
+            }
+            crate::store::commit_log::PutMessageStatus::SlaveNotAvailable => {
+                Err("SLAVE_NOT_AVAILABLE".to_string())
+            }
+            crate::store::commit_log::PutMessageStatus::ServiceNotAvailable => {
+                Err("SERVICE_NOT_AVAILABLE".to_string())
+            }
+            crate::store::commit_log::PutMessageStatus::CreateMappedFileFailed => {
+                Err("CREATE_MAPEDFILE_FAILED".to_string())
+            }
+            crate::store::commit_log::PutMessageStatus::OsPageCacheBusy => {
+                Err("OS_PAGE_CACHE_BUSY".to_string())
+            }
         }
     }
 
@@ -89,6 +108,11 @@ impl InProcessBroker {
             GetMessageStatus::OffsetOverflowBadly => PullStatus::OffsetIllegal,
             GetMessageStatus::OffsetOverflowOne => PullStatus::OffsetIllegal,
             GetMessageStatus::OffsetTooSmall => PullStatus::OffsetIllegal,
+            // Java GetMessageStatus 新增状态（A6b 落地）：OFFSET_FOUND_NULL→纠偏；
+            // NO_MATCHED_LOGIC_QUEUE/MESSAGE_WAS_REMOVING→按无匹配处理
+            GetMessageStatus::OffsetFoundNull => PullStatus::OffsetIllegal,
+            GetMessageStatus::NoMatchedLogicQueue => PullStatus::NoMatchedMsg,
+            GetMessageStatus::MessageWasRemoving => PullStatus::NoMatchedMsg,
         };
         PullResult {
             pull_status: status,

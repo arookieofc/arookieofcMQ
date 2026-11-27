@@ -25,6 +25,7 @@
 //! * CQ_STORE_UNIT_SIZE`，文件字节数必须是 20 的倍数，索引单元永不跨文件）。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::commit_log::MessageStoreConfig;
 use super::mapped_file_queue::MappedFileQueue;
@@ -48,6 +49,13 @@ pub struct ConsumeQueue {
     store_path: PathBuf,
     /// Java: ConsumeQueue#mappedFileQueue —— 索引文件队列
     mapped_file_queue: MappedFileQueue,
+    /// Java: ConsumeQueue#minLogicOffset —— 逻辑最小字节偏移（volatile long）
+    /// （deleteExpiredFile / correctMinOffset 推进；删文件前恒 0）。
+    /// `&self` 方法需推进，故用原子量（对齐 Java volatile 语义）。
+    min_logic_offset: AtomicI64,
+    /// Java: ConsumeQueue#mappedFileSize —— 单索引文件字节数
+    /// （rollNextFile 计算文件内单元数用；= units_per_file * UNIT_SIZE）。
+    units_per_file: usize,
 }
 
 impl ConsumeQueue {
@@ -77,6 +85,8 @@ impl ConsumeQueue {
             queue_id,
             store_path: queue_dir,
             mapped_file_queue,
+            min_logic_offset: AtomicI64::new(0),
+            units_per_file,
         }
     }
 
@@ -183,6 +193,11 @@ impl ConsumeQueue {
             return None;
         }
         let byte_offset = queue_offset * UNIT_SIZE as i64;
+        // Java: ConsumeQueue#getIndexBuffer 491-502 行：
+        // `if (offset >= this.getMinLogicOffset())` —— 已删除区间不可读。
+        if byte_offset < self.min_logic_offset.load(Ordering::SeqCst) {
+            return None;
+        }
         let files = self.mapped_file_queue.get_files();
         let f = files.iter().find(|f| {
             byte_offset >= f.file_from_offset
@@ -214,10 +229,115 @@ impl ConsumeQueue {
 
     /// Java: ConsumeQueue#getMinOffsetInQueue()（getMinLogicOffset/UNIT_SIZE）
     ///
-    /// 本版无按 offset 删除索引单元的路径（Java 的 deleteExpiredCommitLog
-    /// 才会推进 minOffset），故恒为 0 —— 对齐无过期删除状态下的 Java 值。
+    /// 真实语义（对齐 Java 375-377 行）：`minLogicOffset` 字节偏移除以单元数；
+    /// `correctMinOffset`（过期删除 / 重启恢复时）推进它；无删除路径时恒 0。
     pub fn min_offset_in_queue(&self) -> i64 {
-        0
+        self.min_logic_offset.load(Ordering::SeqCst) / UNIT_SIZE as i64
+    }
+
+    /// Java: ConsumeQueue#correctMinOffset(long phyMinOffset)（339-373 行）
+    ///
+    /// 在首个索引文件中顺序扫描，首个 `offsetPy >= phyMinOffset` 的单元位置
+    /// 即新的 `minLogicOffset`（`fileFromOffset + i`）。找不到则保持原值
+    /// （Java 同款：循环走完不命中就不改）。
+    ///
+    /// 由过期删除（deleteExpiredFile）与启动恢复
+    /// （DefaultMessageStore#recoverTopicQueueTable 1453 行）调用。
+    pub fn correct_min_offset(&self, phy_min_offset: i64) {
+        let files = self.mapped_file_queue.get_files();
+        let Some(first) = files.first() else {
+            return;
+        };
+        let size = first.file_size();
+        let mut pos = 0usize;
+        while pos + UNIT_SIZE <= size {
+            let unit = match first.read_bytes(pos, UNIT_SIZE) {
+                Ok(u) => u,
+                Err(_) => return,
+            };
+            let offset_py = get_i64(&unit, 0);
+            if offset_py >= phy_min_offset {
+                self.min_logic_offset
+                    .store(first.file_from_offset + pos as i64, Ordering::SeqCst);
+                return;
+            }
+            pos += UNIT_SIZE;
+        }
+        // 首文件无一单元满足（全早于 phyMinOffset）—— Java 同款保持原值。
+    }
+
+    /// Java: ConsumeQueue#rollNextFile(long index)（526-530 行）
+    ///
+    /// `index + totalUnitsInFile - index % totalUnitsInFile`
+    /// （index 为逻辑队列偏移；totalUnitsInFile = 单文件字节数 / 20）。
+    /// getMessage 索引越界（OFFSET_FOUND_NULL）时 nextBeginOffset 跳到下个文件头。
+    pub fn roll_next_file(&self, index: i64) -> i64 {
+        let total = self.units_per_file.max(1) as i64;
+        index + total - index % total
+    }
+
+    /// Java: ConsumeQueue#getOffsetInQueueByTime(long timestamp)（155-222 行）
+    ///
+    /// 按 `storeTimestamp` 在逻辑队列上二分，返回最接近时间戳的队列偏移。
+    /// 偏差 1（文件预选省略）：Java 先按 `MappedFile#getMappedFileByTime`
+    /// 选文件再在文件内二分；std-only 版无文件时间索引（MappedFile 未记录
+    /// 时间戳），改为在 `[minOffset, maxOffset)` 全局逻辑区间直接二分，
+    /// 比较器与最近邻回退规则与 Java 循环体一致。
+    /// 偏差 2（commitlog 下界跳过省略）：Java 对 `phyOffset < minPhysicOffset`
+    /// 的单元按"偏小"继续；本移植 commitlog 无截断下界，
+    /// `store_time_of` 返回 None（索引悬空）时按 Java `storeTime < 0 → return 0` 处理。
+    pub fn get_offset_in_queue_by_time(
+        &self,
+        timestamp: i64,
+        store_time_of: impl Fn(i64, i32) -> Option<i64>,
+    ) -> i64 {
+        let min = self.min_offset_in_queue();
+        let max = self.max_offset_in_queue();
+        if max <= min {
+            return 0;
+        }
+        let mut low = min;
+        let mut high = max - 1;
+        let mut target: i64 = -1;
+        let mut left_offset: i64 = -1;
+        let mut right_offset: i64 = -1;
+        let mut left_value: i64 = -1;
+        let mut right_value: i64 = -1;
+        while high >= low {
+            let mid = (low + high) / 2;
+            let Some((phy_offset, phy_size, _tags)) = self.get_index_buffer(mid) else {
+                return 0;
+            };
+            let Some(store_time) = store_time_of(phy_offset, phy_size) else {
+                return 0;
+            };
+            if store_time == timestamp {
+                target = mid;
+                break;
+            } else if store_time > timestamp {
+                high = mid - 1;
+                right_offset = mid;
+                right_value = store_time;
+            } else {
+                low = mid + 1;
+                left_offset = mid;
+                left_value = store_time;
+            }
+        }
+        if target != -1 {
+            return target;
+        }
+        if left_value == -1 {
+            return right_offset;
+        }
+        if right_value == -1 {
+            return left_offset;
+        }
+        if (timestamp - left_value).abs() > (right_value - timestamp).abs() {
+            right_offset
+        } else {
+            left_offset
+        }
     }
 
     /// Java: ConsumeQueue#truncateDirty(long phyOffset)
@@ -233,6 +353,7 @@ impl ConsumeQueue {
     /// Java: ConsumeQueue#destroy() —— 删除全部索引文件。
     pub fn destroy(&self) {
         self.mapped_file_queue.destroy();
+        self.min_logic_offset.store(0, Ordering::SeqCst);
     }
 
     // -----------------------------------------------------------------------
@@ -467,5 +588,77 @@ mod tests {
         assert_eq!(cq.max_offset_in_queue(), 0);
         assert_eq!(cq.get_index_buffer(0), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java: ConsumeQueue#getMinOffsetInQueue —— 无删除时恒 0
+    /// （对齐无过期删除状态下的 Java 值）
+    #[test]
+    fn min_offset_starts_at_zero() {
+        let (config, dir) = test_config("minzero", 300_000);
+        let mut cq = ConsumeQueue::new("TopicM", 0, &dir, config);
+        assert_eq!(cq.min_offset_in_queue(), 0);
+        cq.put_message_position_index(1, 100, 50);
+        cq.put_message_position_index(2, 150, 50);
+        assert_eq!(cq.min_offset_in_queue(), 0, "无删除推进时恒 0");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java: ConsumeQueue#correctMinOffset —— 首个 offsetPy >= phyMin 的单元
+    /// 即新 minLogicOffset；已删除区间经 getIndexBuffer 不可读
+    #[test]
+    fn correct_min_offset_advances_and_hides_deleted() {
+        let (config, dir) = test_config("correctmin", 300_000);
+        let mut cq = ConsumeQueue::new("TopicN", 0, &dir, config);
+        cq.put_message_position_index(1, 100, 50);
+        cq.put_message_position_index(2, 150, 50);
+        cq.put_message_position_index(3, 200, 50);
+
+        cq.correct_min_offset(150);
+        assert_eq!(cq.min_offset_in_queue(), 1);
+        assert_eq!(cq.get_index_buffer(0), None, "已删除区间不可读");
+        assert_eq!(cq.get_index_buffer(1), Some((150, 50, 2)));
+
+        // 全早于下界 → 保持原值（Java 同款不改）
+        cq.correct_min_offset(9999);
+        assert_eq!(cq.min_offset_in_queue(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java: ConsumeQueue#rollNextFile —— 跳到下个文件头
+    #[test]
+    fn roll_next_file_jumps_to_file_head() {
+        let (config, dir) = test_config("rollnext", 4);
+        let cq = ConsumeQueue::new("TopicR", 0, &dir, config);
+        assert_eq!(cq.roll_next_file(0), 4);
+        assert_eq!(cq.roll_next_file(1), 4);
+        assert_eq!(cq.roll_next_file(4), 8);
+        assert_eq!(cq.roll_next_file(7), 8);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java: ConsumeQueue#getOffsetInQueueByTime —— 二分命中 / 最近邻回退
+    #[test]
+    fn offset_in_queue_by_time_binary_search() {
+        let (config, dir) = test_config("bytime", 300_000);
+        let mut cq = ConsumeQueue::new("TopicT", 0, &dir, config);
+        // store_time 依次 1000/2000/3000/4000（lookup 桩按 phys 反查）
+        for i in 0..4i64 {
+            assert!(cq.put_message_position_index(i, 100 + i * 50, 50));
+        }
+        let lookup = |phy: i64, _size: i32| Some((phy - 100) / 50 * 1000 + 1000);
+
+        assert_eq!(cq.get_offset_in_queue_by_time(1000, lookup), 0);
+        assert_eq!(cq.get_offset_in_queue_by_time(3000, lookup), 2);
+        // 非命中 → 最近邻（2500 距 2000/3000 等距，Java 取左）
+        assert_eq!(cq.get_offset_in_queue_by_time(2500, lookup), 1);
+        // 早于首条 → 右邻；晚于末条 → 左邻
+        assert_eq!(cq.get_offset_in_queue_by_time(100, lookup), 0);
+        assert_eq!(cq.get_offset_in_queue_by_time(99999, lookup), 3);
+        // 空队列 → 0（Java: mappedFile 为 null → 0）
+        let (config2, dir2) = test_config("bytime_empty", 300_000);
+        let cq2 = ConsumeQueue::new("TopicTE", 0, &dir2, config2);
+        assert_eq!(cq2.get_offset_in_queue_by_time(1234, |_, _| None), 0);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

@@ -1,4 +1,4 @@
-//! client 侧 39/40/220 入口 —— 1:1 对齐
+//! client 侧 39/40/220/221/307/309/326 入口 —— 1:1 对齐
 //! org.apache.rocketmq.client.impl.ClientRemotingProcessor
 //! + MQClientInstance#selectProducer 的注册表部分。
 //!（其余 requestCode 分支随消费侧另行移植。）
@@ -7,6 +7,10 @@
 //! - 39 CHECK_TRANSACTION_STATE → checkTransactionState（回查）
 //! - 40 NOTIFY_CONSUMER_IDS_CHANGED → notifyConsumerIdsChanged（立即 rebalance）
 //! - 220 RESET_CONSUMER_CLIENT_OFFSET → resetOffset（按表重置消费位点）
+//! - 221 GET_CONSUMER_STATUS_FROM_CLIENT → getConsumeStatus（已废弃，回 GetConsumerStatusBody）
+//! - 307 GET_CONSUMER_RUNNING_INFO → getConsumerRunningInfo（含 jstack 开关）
+//! - 309 CONSUME_MESSAGE_DIRECTLY → consumeMessageDirectly（回 ConsumeMessageDirectlyResult）
+//! - 326 PUSH_REPLY_MESSAGE_TO_CLIENT → receiveReplyMessage（回执落位 + 未来唤醒占位）
 //!
 //! 调用链（承接 broker 39 → 回到 broker 37）：
 //! Java:  NettyRemotingClient 注册 ClientRemotingProcessor
@@ -24,20 +28,27 @@
 //! 220 = RESET_CONSUMER_CLIENT_OFFSET（122 行），client 侧 resetOffset 分支码；
 //! 27 = TRIGGER_DELETE_FILES（broker 本地删文件码，与 client reset 无关）；
 //! 221 = GET_CONSUMER_STATUS_FROM_CLIENT（124 行，已废弃 getConsumeStatus 分支，
-//! 本轮仅加码、分支未移植）；38 = GET_CONSUMER_LIST_BY_GROUP（与 221 无关）。
+//! 本文件已移植）；38 = GET_CONSUMER_LIST_BY_GROUP（与 221 无关）；
+//! 307 = GET_CONSUMER_RUNNING_INFO（144 行）；309 = CONSUME_MESSAGE_DIRECTLY（147 行）；
+//! 326 = PUSH_REPLY_MESSAGE_TO_CLIENT（190 行）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::rebalance::MessageQueue;
 use crate::client::transaction::TransactionMQProducer;
-use crate::common::message::{message_const, MessageDecoder, MessageExt};
+use crate::common::message::{
+    decode_properties, message_const, message_sys_flag, MessageDecoder, MessageExt,
+};
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 use crate::remoting::net::ProcessorFn;
 use crate::store::transaction::CheckTransactionStateRequestHeader;
 
 /// Java: ClientRemotingProcessor（checkTransactionState / notifyConsumerIdsChanged /
-/// resetOffset 三分支；
+/// resetOffset / getConsumeStatus / getConsumerRunningInfo / consumeMessageDirectly /
+/// receiveReplyMessage 七分支；
 /// producer 注册表对齐 MQClientInstance#producerTable / selectProducer）。
 pub struct ClientRemotingProcessor {
     /// Java: MQClientInstance#producerTable（group → MQProducerInner）；
@@ -63,6 +74,39 @@ pub struct ClientRemotingProcessor {
     /// topic 一致；group/timestamp/isForce 头字段 Java 侧仅记日志，本项目同）。
     /// 未注册或表为空时 220 分支无回调 + 返回 SUCCESS 空响应。
     on_reset_offset: Mutex<Option<Arc<dyn Fn(&str, i32, i64) + Send + Sync>>>,
+    /// Java: MQClientInstance#getConsumerStatus(topic, group) 的 executor-free 等价物
+    ///（ClientRemotingProcessor.java 171 行；221 分支，已废弃 unprecedented 仍需回包）。
+    ///
+    /// 偏差：Java 经 consumerTable 按 group 路由到 consumer 取位点表
+    ///（无 consumer 时回空 map）；本项目无 consumer 注册表，改为回调取表
+    ///（topic, group）→ offset 条目。未注册回调 → 空表 SUCCESS
+    ///（对齐 Java 无 consumer 时的空表形态）。
+    on_get_consume_status: Mutex<Option<Arc<dyn Fn(&str, &str) -> Vec<(MessageQueue, i64)> + Send + Sync>>>,
+    /// Java: MQClientInstance#consumerRunningInfo(group) 的 executor-free 等价物
+    ///（ClientRemotingProcessor.java 185 行；307 分支）。
+    ///
+    /// 偏差：Java 按 group 查 consumerTable，未命中回 SYSTEM_ERROR；
+    /// 本项目无 consumer 注册表，改为回调（group → Option<ConsumerRunningInfo>）；
+    /// 未注册或回 None → SYSTEM_ERROR + 同文 remark（沿用 on_rebalance/on_reset_offset 回调模式）。
+    on_consumer_running_info:
+        Mutex<Option<Arc<dyn Fn(&str) -> Option<ConsumerRunningInfo> + Send + Sync>>>,
+    /// Java: MQClientInstance#consumeMessageDirectly(msg, group, brokerName) 的
+    /// executor-free 等价物（ClientRemotingProcessor.java 212-214 行；309 分支）。
+    ///
+    /// 偏差：Java 按 group 路由到 consumer 直接消费（无 consumer 时回 null →
+    /// SYSTEM_ERROR）；本项目无 consumer 注册表，改为回调
+    ///（msg, group, brokerName）→ Option<ConsumeMessageDirectlyResult>；
+    /// 未注册或回 None → SYSTEM_ERROR + 同文 remark（沿用既有回调模式）。
+    on_consume_message_directly: Mutex<
+        Option<Arc<dyn Fn(&MessageExt, &str, Option<&str>) -> Option<ConsumeMessageDirectlyResult> + Send + Sync>>,
+    >,
+    /// Java: processReplyMessage（ClientRemotingProcessor.java 275-291 行，
+    /// RequestFutureTable 唤醒链）的 executor-free 占位。
+    ///
+    /// 偏差：Java 按 CORRELATION_ID 查 RequestFutureTable 唤醒等待线程并触发
+    /// RequestCallback.onSuccess；本项目无该表，改为回调（&MessageExt），由宿主
+    /// 接入自己的 future 表。未注册 → 记 warn（对齐 Java 未命中分支的 warn），仍回 SUCCESS。
+    on_reply_message: Mutex<Option<Arc<dyn Fn(&MessageExt) + Send + Sync>>>,
 }
 
 impl ClientRemotingProcessor {
@@ -73,6 +117,10 @@ impl ClientRemotingProcessor {
             broker_addr: broker_addr.to_string(),
             on_rebalance: Mutex::new(None),
             on_reset_offset: Mutex::new(None),
+            on_get_consume_status: Mutex::new(None),
+            on_consumer_running_info: Mutex::new(None),
+            on_consume_message_directly: Mutex::new(None),
+            on_reply_message: Mutex::new(None),
         }
     }
 
@@ -84,6 +132,35 @@ impl ClientRemotingProcessor {
     /// 注册 220 分支的逐条目重置回调（topic, queueId, offset）。
     pub fn set_on_reset_offset(&self, cb: Arc<dyn Fn(&str, i32, i64) + Send + Sync>) {
         *self.on_reset_offset.lock().unwrap() = Some(cb);
+    }
+
+    /// 注册 221 分支的位点表回调（topic, group）→ offset 条目（对齐 getConsumerStatus 取表点）。
+    pub fn set_on_get_consume_status(
+        &self,
+        cb: Arc<dyn Fn(&str, &str) -> Vec<(MessageQueue, i64)> + Send + Sync>,
+    ) {
+        *self.on_get_consume_status.lock().unwrap() = Some(cb);
+    }
+
+    /// 注册 307 分支的运行信息回调（group → 运行信息；None 表无该 group）。
+    pub fn set_on_consumer_running_info(
+        &self,
+        cb: Arc<dyn Fn(&str) -> Option<ConsumerRunningInfo> + Send + Sync>,
+    ) {
+        *self.on_consumer_running_info.lock().unwrap() = Some(cb);
+    }
+
+    /// 注册 309 分支的直接消费回调（msg, group, brokerName）→ 结果；None 表无该 group。
+    pub fn set_on_consume_message_directly(
+        &self,
+        cb: Arc<dyn Fn(&MessageExt, &str, Option<&str>) -> Option<ConsumeMessageDirectlyResult> + Send + Sync>,
+    ) {
+        *self.on_consume_message_directly.lock().unwrap() = Some(cb);
+    }
+
+    /// 注册 326 分支的回执到达回调（RequestFutureTable 唤醒链的占位，由宿主接入 future 表）。
+    pub fn set_on_reply_message(&self, cb: Arc<dyn Fn(&MessageExt) + Send + Sync>) {
+        *self.on_reply_message.lock().unwrap() = Some(cb);
     }
 
     /// Java: MQClientInstance#registerProducer（producerTable.put；此处键为 producer_group()）。
@@ -207,12 +284,262 @@ impl ClientRemotingProcessor {
         null_equiv()
     }
 
+    /// Java: getConsumeStatus（ClientRemotingProcessor.java 164-177 行，@Deprecated）——
+    /// header 解码（GetConsumerStatusRequestHeader：topic/group @CFNotNull）→
+    /// mqClientFactory.getConsumerStatus(topic, group) → GetConsumerStatusBody{messageQueueTable} →
+    /// SUCCESS + body；header 异常上浮到 netty 层（此处无异常通道，缺字段记 SYSTEM_ERROR）。
+    /// 此处：offset 表经 on_get_consume_status 回调（executor-free 等价）；
+    /// 未注册回调 → 空表 SUCCESS（对齐 Java consumerTable 无该 group 时回空 map 的形态）。
+    /// 缺 topic/group（@CFNotNull，含空串）→ SYSTEM_ERROR + remark（对齐 Java checkFields
+    /// 抛 RemotingCommandException → netty 映射 SYSTEM_ERROR；remark 取精简文，偏差已注）。
+    pub fn get_consume_status(&self, request: &RemotingCommand) -> RemotingCommand {
+        let (topic, group) = match (
+            request.get_ext_field("topic"),
+            request.get_ext_field("group"),
+        ) {
+            (Some(t), Some(g)) if !t.is_empty() && !g.is_empty() => (t.to_string(), g.to_string()),
+            _ => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some("topic or group is null".to_string());
+                return resp;
+            }
+        };
+        let table = match self.on_get_consume_status.lock().unwrap().clone() {
+            Some(cb) => cb(&topic, &group),
+            None => Vec::new(),
+        };
+        let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+        resp.body = Some(encode_get_consumer_status_body(&GetConsumerStatusBody {
+            message_queue_table: table,
+        }));
+        resp
+    }
+
+    /// Java: getConsumerRunningInfo（ClientRemotingProcessor.java 179-201 行）——
+    /// header（GetConsumerRunningInfoRequestHeader：consumerGroup @CFNotNull，
+    /// jstackEnable 布尔缺省 false）→ mqClientFactory.consumerRunningInfo(group)；
+    /// 命中 → jstack 开关置栈串 → SUCCESS + body；未命中 → SYSTEM_ERROR +
+    /// remark "The Consumer Group <...> not exist in this consumer"。
+    /// 此处：经 on_consumer_running_info 回调；未注册或回 None → SYSTEM_ERROR 同文 remark；
+    /// group 缺失时记 `<null>`（对齐 Java 字符串拼接 null 语义）。
+    /// 偏差：jstack 为 std-only 占位串（Java 取全线程栈 Thread.getAllStackTraces +
+    /// UtilAll.jstack；Rust std-only 无栈采集能力——偏差已注并上报 deviations）。
+    pub fn get_consumer_running_info(&self, request: &RemotingCommand) -> RemotingCommand {
+        let group = request.get_ext_field("consumerGroup").unwrap_or("null");
+        // Java: Boolean.parseBoolean 语义（大小写不敏感的 "true"；缺省 false）。
+        let jstack_enable = request
+            .get_ext_field("jstackEnable")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let info = self
+            .on_consumer_running_info
+            .lock()
+            .unwrap()
+            .clone()
+            .and_then(|cb| cb(group));
+        match info {
+            Some(mut info) => {
+                if jstack_enable {
+                    info.jstack = Some(format!(
+                        "std-only jstack placeholder(group={}, threads=n/a)",
+                        group
+                    ));
+                }
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+                resp.body = Some(encode_consumer_running_info(&info));
+                resp
+            }
+            None => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some(format!(
+                    "The Consumer Group <{}> not exist in this consumer",
+                    group
+                ));
+                resp
+            }
+        }
+    }
+
+    /// Java: consumeMessageDirectly（ClientRemotingProcessor.java 203-224 行）——
+    /// header（ConsumeMessageDirectlyResultRequestHeader：consumerGroup @CFNotNull，
+    /// brokerName 可空）+ body 解码 MessageExt →
+    /// mqClientFactory.consumeMessageDirectly(msg, group, brokerName)；
+    /// 非空 → SUCCESS + result.encode()；空 → SYSTEM_ERROR + 同文 remark。
+    /// 此处：经 on_consume_message_directly 回调；未注册或回 None → SYSTEM_ERROR 同文 remark
+    ///（沿用既有回调模式）；group 缺失/空串 → 同文 remark 且 group 记 `<null>`
+    ///（Java 侧为 checkFields 抛错 → SYSTEM_ERROR；码一致、remark 取 not-exist 形，偏差已注）。
+    /// body 缺失或解码失败 → SYSTEM_ERROR + "decode message failed"（Java 侧 NPE/解码异常
+    /// 上浮到 netty 层；此处无异常通道，显式 SYSTEM_ERROR——偏差已注）。
+    pub fn consume_message_directly(&self, request: &RemotingCommand) -> RemotingCommand {
+        let not_exist = |group: &str| {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(format!(
+                "The Consumer Group <{}> not exist in this consumer",
+                group
+            ));
+            resp
+        };
+        let group = match request.get_ext_field("consumerGroup") {
+            Some(g) if !g.is_empty() => g.to_string(),
+            _ => return not_exist("null"),
+        };
+        let broker_name = request.get_ext_field("brokerName");
+        let decoded = match request.body.as_deref() {
+            Some(bytes) => MessageDecoder::decode(bytes),
+            None => None,
+        };
+        let msg = match decoded {
+            Some(dm) => MessageExt::from_decoded(&dm),
+            None => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some("decode message failed".to_string());
+                return resp;
+            }
+        };
+        let result = self
+            .on_consume_message_directly
+            .lock()
+            .unwrap()
+            .clone()
+            .and_then(|cb| cb(&msg, &group, broker_name));
+        match result {
+            Some(r) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+                resp.body = Some(encode_consume_message_directly_result(&r));
+                resp
+            }
+            None => not_exist(&group),
+        }
+    }
+
+    /// Java: receiveReplyMessage（ClientRemotingProcessor.java 226-273 行）——
+    /// 入口即记 receiveTime；header（ReplyMessageRequestHeader）→ 组装 MessageExt
+    ///（topic/queueId/storeTimestamp/bornHost/storeHost/sysFlag/flag/properties/
+    /// bornTimestamp/reconsumeTimes）→ COMPRESSED_FLAG 置位则 UtilAll.uncompress
+    ///（失败仅 warn、沿用原 body）→ body/flag/属性落位 →
+    /// ARRIVE_TIME（MessageConst.PROPERTY_REPLY_MESSAGE_ARRIVE_TIME）回填 receiveTime →
+    /// bornTimestamp/reconsumeTimes 落位 → processReplyMessage（按 CORRELATION_ID 查
+    /// RequestFutureTable：命中则 putResponse/remove/回调 onSuccess；未命中 warn）→
+    /// SUCCESS + remark null；catch 全异常 → SYSTEM_ERROR + "process reply message fail"。
+    /// 此处：
+    /// - COMPRESSED_FLAG 置位 → SYSTEM_ERROR + "std-only 无 zip..." remark（Java 为 warn 后
+    ///   沿用原 body；std-only 无解压能力，静默透传压缩体会污染下游，故显式报错——偏差已注并上报）。
+    /// - RequestFutureTable 唤醒链经 on_reply_message 回调占位（executor-free 等价）；
+    ///   未注册 → 记 warn（对齐 Java 未命中分支的 warn），仍回 SUCCESS。
+    /// - bornHost/storeHost 仅支持字面 IP:port 解析（Java RemotingUtil 可解主机名；
+    ///   std-only 无 DNS——偏差已注）；缺失地址取 0.0.0.0:0 占位（Java 为 null——偏差已注）。
+    /// - 数值字段缺失取 0 默认（Java 侧为 null 对象，基本路径等价，偏差已注）；
+    ///   present-but-garbage 或地址非法 → SYSTEM_ERROR + "process reply message fail"
+    ///  （对齐 Java catch 全异常分支）。
+    pub fn receive_reply_message(&self, request: &RemotingCommand) -> RemotingCommand {
+        let fail = || {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some("process reply message fail".to_string());
+            resp
+        };
+        // Java: long receiveTime = System.currentTimeMillis()（226-230 行，入口即记）。
+        let receive_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let parse_i32 = |key: &str| -> Result<i32, ()> {
+            match request.get_ext_field(key) {
+                None => Ok(0),
+                Some(v) => v.parse::<i32>().map_err(|_| ()),
+            }
+        };
+        let parse_i64 = |key: &str| -> Result<i64, ()> {
+            match request.get_ext_field(key) {
+                None => Ok(0),
+                Some(v) => v.parse::<i64>().map_err(|_| ()),
+            }
+        };
+        let topic = request.get_ext_field("topic").unwrap_or("").to_string();
+        let (queue_id, store_timestamp, sys_flag, flag, born_timestamp, reconsume_times) = match (
+            parse_i32("queueId"),
+            parse_i64("storeTimestamp"),
+            parse_i32("sysFlag"),
+            parse_i32("flag"),
+            parse_i64("bornTimestamp"),
+            parse_i32("reconsumeTimes"),
+        ) {
+            (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f)) => (a, b, c, d, e, f),
+            _ => return fail(),
+        };
+        // Java 248-254 行：COMPRESSED_FLAG 置位则解压，失败 warn 后沿用原 body；
+        // 此处 std-only 无 zip，显式 SYSTEM_ERROR（见方法注释）。
+        if (sys_flag & message_sys_flag::COMPRESSED_FLAG) == message_sys_flag::COMPRESSED_FLAG {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(
+                "std-only 无 zip：遇到 COMPRESSED_FLAG 置位，无法解压（对齐 MessageDecoder.java:351-353），请上层处理压缩体"
+                    .to_string(),
+            );
+            return resp;
+        }
+        let body = request.body.clone().unwrap_or_default();
+        let placeholder = SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), 0);
+        let parse_addr = |key: &str| -> Result<SocketAddr, ()> {
+            match request.get_ext_field(key) {
+                None => Ok(SocketAddr::V4(placeholder)),
+                Some(s) => s.parse::<SocketAddr>().map_err(|_| ()),
+            }
+        };
+        let (born_host, store_host) = match (parse_addr("bornHost"), parse_addr("storeHost")) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => return fail(),
+        };
+        // Java: MessageDecoder.string2messageProperties(header.getProperties())（257 行）。
+        let mut properties = match request.get_ext_field("properties") {
+            None => HashMap::new(),
+            Some(s) => decode_properties(s.as_bytes()),
+        };
+        let mut msg = MessageExt::new(&topic, body, placeholder);
+        msg.queue_id = queue_id;
+        msg.store_timestamp = store_timestamp;
+        msg.set_born_socket_addr(born_host);
+        msg.set_store_socket_addr(store_host);
+        msg.message.flag = flag;
+        msg.message.properties = properties.drain().collect();
+        // Java 258 行：ARRIVE_TIME 回填 receiveTime。
+        msg.message.properties.insert(
+            message_const::PROPERTY_REPLY_MESSAGE_ARRIVE_TIME.to_string(),
+            receive_time.to_string(),
+        );
+        msg.born_timestamp = born_timestamp;
+        msg.reconsume_times = reconsume_times;
+        // Java: processReplyMessage（275-291 行）——按 CORRELATION_ID 唤醒 future 表，此处回调占位。
+        let correlation = msg
+            .message
+            .properties
+            .get(message_const::PROPERTY_CORRELATION_ID)
+            .cloned()
+            .unwrap_or_default();
+        match self.on_reply_message.lock().unwrap().clone() {
+            Some(cb) => cb(&msg),
+            None => eprintln!(
+                "receive reply message, but not matched any request, CorrelationId: {} , reply from host: {}",
+                correlation,
+                msg.born_socket_addr()
+            ),
+        }
+        RemotingCommand::create_response(ResponseCode::Success, request.opaque)
+    }
+
     /// Java: processRequest（ClientRemotingProcessor.java 67-92 行 switch）的已移植部分。
     ///
     /// 39 → checkTransactionState；40 → notifyConsumerIdsChanged；
-    /// 220 → resetOffset；其余（含 221 getConsumeStatus 等）尚未移植，
-    /// 暂按 Java default 分支返回 null 等价（SUCCESS 空响应）。
-    /// 注意：220 是否 oneway 由发送方决定；oneway 时 net 层抑制写出，
+    /// 220 → resetOffset；221 → getConsumeStatus；307 → getConsumerRunningInfo；
+    /// 309 → consumeMessageDirectly；326 → receiveReplyMessage；
+    /// 其余未知码按 Java default 分支返回 null 等价（SUCCESS 空响应）。
+    /// 注意：220/221 等是否 oneway 由发送方决定；oneway 时 net 层抑制写出，
     /// 与 Java 恒 return null 线上等价。
     pub fn process_request(&self, request: &RemotingCommand) -> RemotingCommand {
         match request.code {
@@ -223,13 +550,25 @@ impl ClientRemotingProcessor {
                 self.notify_consumer_ids_changed(request)
             }
             c if c == RequestCode::ResetConsumerClientOffset as i32 => self.reset_offset(request),
+            c if c == RequestCode::GetConsumerStatusFromClient as i32 => {
+                self.get_consume_status(request)
+            }
+            c if c == RequestCode::GetConsumerRunningInfo as i32 => {
+                self.get_consumer_running_info(request)
+            }
+            c if c == RequestCode::ConsumeMessageDirectly as i32 => {
+                self.consume_message_directly(request)
+            }
+            c if c == RequestCode::PushReplyMessageToClient as i32 => {
+                self.receive_reply_message(request)
+            }
             _ => RemotingCommand::create_response(ResponseCode::Success, request.opaque),
         }
     }
 
     /// 注册为 RemotingServer client 侧处理器的闭包工厂
     /// （Java: NettyRemotingClient#registerProcessor(..., processor, executor)；
-    /// 同一闭包分别注册到 39/40/220 码下，内部分发对齐 processRequest switch）。
+    /// 同一闭包分别注册到 39/40/220/221/307/309/326 码下，内部分发对齐 processRequest switch）。
     pub fn as_processor(self: &Arc<Self>) -> ProcessorFn {
         let this = Arc::clone(self);
         Arc::new(move |req: &RemotingCommand| this.process_request(req))
@@ -730,6 +1069,380 @@ impl JsonCursor {
     }
 }
 
+// ---------------------------------------------------------------------------
+// GetConsumerStatusBody 编解码 —— 1:1 对齐
+// org.apache.rocketmq.common.protocol.body.GetConsumerStatusBody
+// （221 getConsumeStatus 回包体，已废弃但仍需回包）
+// ---------------------------------------------------------------------------
+
+/// Java: `GetConsumerStatusBody{messageQueueTable: Map<MessageQueue, Long>}`。
+///
+/// 线字节形态与 ResetOffsetBody 同构（fastjson 私有形态）：
+/// `{"messageQueueTable":{<mq-json>:<offset>,...}}`，`<mq-json>` 字段字母序
+/// brokerName/queueId/topic，裸对象作键；空表 → `{"messageQueueTable":{}}`。
+/// 解码宽容度与 ResetOffsetBody 同（裸键/加引号键串、未知字段忽略、重复键后写覆盖）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetConsumerStatusBody {
+    /// 对齐 Java `messageQueueTable`（Java 为 HashMap，序未定义；此处 Vec 保线序，
+    /// 解码遇重复键按 HashMap 语义“后写覆盖先写”合并）。
+    pub message_queue_table: Vec<(MessageQueue, i64)>,
+}
+
+/// Java: `GetConsumerStatusBody.encode()`（`RemotingSerializable.encode` → fastjson 紧凑串）。
+/// HashMap 迭代序（Java 未排序）；此处按切片序写出，线序由调用方决定。
+pub fn encode_get_consumer_status_body(body: &GetConsumerStatusBody) -> Vec<u8> {
+    let mut s = String::from("{\"messageQueueTable\":{");
+    let mut first = true;
+    for (mq, offset) in body.message_queue_table.iter() {
+        if !first {
+            s.push(',');
+        }
+        first = false;
+        s.push_str("{\"brokerName\":\"");
+        s.push_str(&escape_json_string(&mq.broker_name));
+        s.push_str("\",\"queueId\":");
+        s.push_str(&mq.queue_id.to_string());
+        s.push_str(",\"topic\":\"");
+        s.push_str(&escape_json_string(&mq.topic));
+        s.push_str("\"}:");
+        s.push_str(&offset.to_string());
+    }
+    s.push_str("}}");
+    s.into_bytes()
+}
+
+/// Java: `GetConsumerStatusBody.decode(bytes, GetConsumerStatusBody.class)`。
+/// 接受/拒绝规则与 [`decode_reset_offset_body`] 同（外层键名换为 `messageQueueTable`）。
+pub fn decode_get_consumer_status_body(bytes: &[u8]) -> Result<GetConsumerStatusBody, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("body is not utf-8: {}", e))?;
+    let mut c = JsonCursor::new(text);
+    c.ws();
+    c.expect('{')?;
+    let mut table = Vec::new();
+    c.ws();
+    if c.eat('}') {
+        c.ws();
+        c.expect_end()?;
+        return Ok(GetConsumerStatusBody {
+            message_queue_table: table,
+        });
+    }
+    loop {
+        let key = c.parse_string()?;
+        c.ws();
+        c.expect(':')?;
+        c.ws();
+        if key == "messageQueueTable" {
+            if c.eat_literal("null") {
+                // 显式 null 表 → 空表（与 220 ResetOffsetBody 同例，偏差见该函数注释）。
+            } else {
+                c.expect('{')?;
+                c.ws();
+                if !c.eat('}') {
+                    loop {
+                        c.ws();
+                        let mq = if c.peek_is('{') {
+                            let raw = c.capture_object()?;
+                            parse_mq_object(&raw)?
+                        } else if c.peek_is('"') {
+                            let inner = c.parse_string()?;
+                            parse_mq_object(&inner)?
+                        } else {
+                            return Err("messageQueueTable key must be a MessageQueue object".to_string());
+                        };
+                        c.ws();
+                        c.expect(':')?;
+                        c.ws();
+                        let offset = c.parse_long()?;
+                        match table.iter_mut().find(|(m, _)| *m == mq) {
+                            Some(slot) => slot.1 = offset,
+                            None => table.push((mq, offset)),
+                        }
+                        c.ws();
+                        if c.eat(',') {
+                            continue;
+                        }
+                        c.expect('}')?;
+                        break;
+                    }
+                }
+            }
+        } else {
+            c.skip_value()?;
+        }
+        c.ws();
+        if c.eat(',') {
+            c.ws();
+            if c.peek_is('}') {
+                return Err("trailing comma in GetConsumerStatusBody".to_string());
+            }
+            continue;
+        }
+        c.expect('}')?;
+        break;
+    }
+    c.ws();
+    c.expect_end()?;
+    Ok(GetConsumerStatusBody {
+        message_queue_table: table,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ConsumerRunningInfo 编解码 —— 精简版 1:1（子集）
+// org.apache.rocketmq.common.protocol.body.ConsumerRunningInfo
+// （307 getConsumerRunningInfo 回包体）
+// ---------------------------------------------------------------------------
+
+/// Java: `ConsumerRunningInfo` 的 std-only 精简版。
+///
+/// Java 全量字段（ConsumerRunningInfo.java）：`properties`（Properties）、
+/// `subscriptionSet`（Set\<SubscriptionData\>）、`statusTable`
+///（TreeMap\<String, ConsumeStatus\>）、`jstack`（String）。
+/// 此处仅建模 `properties` + `jstack`；`subscriptionSet` 恒写 `[]`、
+/// `statusTable` 恒写 `{}`（解码侧忽略），ConsumeStatus/SubscriptionData 明细不建模——
+/// 偏差已注并上报 deviations。
+///
+/// 线字节（字母序写出；Java fastjson 为声明序 properties/subscriptionSet/statusTable/jstack——
+/// 顺序偏差已注）：
+/// `{"jstack":"...","properties":{"k":"v"},"statusTable":{},"subscriptionSet":[]}`；
+/// `jstack` 为 None 时省略该键（对齐 fastjson 默认忽略 null：WriteMapNullValue 关闭）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumerRunningInfo {
+    /// 对齐 Java `properties`（BTreeMap 保写出序确定；解码接受任意序）。
+    pub properties: BTreeMap<String, String>,
+    /// 对齐 Java `jstack`（307 分支 jstackEnable=true 时由调用方回填；None 表无栈串）。
+    pub jstack: Option<String>,
+}
+
+impl ConsumerRunningInfo {
+    /// 空运行信息（properties 空、jstack 无；对齐 Java new 出的空壳，再由回调填充）。
+    pub fn empty() -> Self {
+        Self {
+            properties: BTreeMap::new(),
+            jstack: None,
+        }
+    }
+}
+
+/// Java: `ConsumerRunningInfo.encode()` 的精简版（`RemotingSerializable.encode` → fastjson）。
+pub fn encode_consumer_running_info(info: &ConsumerRunningInfo) -> Vec<u8> {
+    let mut s = String::from("{");
+    let mut first = true;
+    if let Some(jstack) = info.jstack.as_deref() {
+        s.push_str("\"jstack\":\"");
+        s.push_str(&escape_json_string(jstack));
+        s.push('"');
+        first = false;
+    }
+    if !first {
+        s.push(',');
+    }
+    s.push_str("\"properties\":{");
+    let mut pfirst = true;
+    for (k, v) in info.properties.iter() {
+        if !pfirst {
+            s.push(',');
+        }
+        pfirst = false;
+        s.push('"');
+        s.push_str(&escape_json_string(k));
+        s.push_str("\":\"");
+        s.push_str(&escape_json_string(v));
+        s.push('"');
+    }
+    // 精简版占位：恒空（见结构体注释的偏差说明）。
+    s.push_str("},\"statusTable\":{},\"subscriptionSet\":[]}");
+    s.into_bytes()
+}
+
+/// Java: `ConsumerRunningInfo.decode(bytes, ConsumerRunningInfo.class)` 的精简版。
+/// 接受：缺 `properties`（视为空）、缺/`null` 的 `jstack`（视为 None）、
+/// `statusTable`/`subscriptionSet` 任意形态（跳过）；未知顶层字段忽略。
+/// 拒绝：截断/错字 JSON、非字符串的 properties 值、非字符串的 jstack、顶层尾随垃圾。
+pub fn decode_consumer_running_info(bytes: &[u8]) -> Result<ConsumerRunningInfo, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("body is not utf-8: {}", e))?;
+    let mut c = JsonCursor::new(text);
+    c.ws();
+    c.expect('{')?;
+    let mut properties = BTreeMap::new();
+    let mut jstack: Option<String> = None;
+    c.ws();
+    if c.eat('}') {
+        c.ws();
+        c.expect_end()?;
+        return Ok(ConsumerRunningInfo { properties, jstack });
+    }
+    loop {
+        let key = c.parse_string()?;
+        c.ws();
+        c.expect(':')?;
+        c.ws();
+        match key.as_str() {
+            "properties" => {
+                if c.eat_literal("null") {
+                    // null properties → 空（fastjson 语义宽容；Java 侧为 null，此处空表等价）。
+                } else {
+                    c.expect('{')?;
+                    c.ws();
+                    if !c.eat('}') {
+                        loop {
+                            let k = c.parse_string()?;
+                            c.ws();
+                            c.expect(':')?;
+                            c.ws();
+                            let v = c.parse_string()?;
+                            properties.insert(k, v);
+                            c.ws();
+                            if c.eat(',') {
+                                c.ws();
+                                if c.peek_is('}') {
+                                    return Err("trailing comma in properties".to_string());
+                                }
+                                continue;
+                            }
+                            c.expect('}')?;
+                            break;
+                        }
+                    }
+                }
+            }
+            "jstack" => {
+                if c.eat_literal("null") {
+                    jstack = None;
+                } else {
+                    jstack = Some(c.parse_string()?);
+                }
+            }
+            _ => c.skip_value()?,
+        }
+        c.ws();
+        if c.eat(',') {
+            c.ws();
+            if c.peek_is('}') {
+                return Err("trailing comma in ConsumerRunningInfo".to_string());
+            }
+            continue;
+        }
+        c.expect('}')?;
+        break;
+    }
+    c.ws();
+    c.expect_end()?;
+    Ok(ConsumerRunningInfo { properties, jstack })
+}
+
+// ---------------------------------------------------------------------------
+// ConsumeMessageDirectlyResult 编解码 —— 精简版 1:1（子集）
+// org.apache.rocketmq.common.protocol.body.ConsumeMessageDirectlyResult
+// （309 consumeMessageDirectly 回包体）
+// ---------------------------------------------------------------------------
+
+/// Java: `ConsumeMessageDirectlyResult`（ConsumeMessageDirectlyResult.java）。
+///
+/// Java 字段：`order`（boolean，默认 false）、`autoCommit`（boolean，默认 true）、
+/// `consumeResult`（ConsumeConcurrentlyStatus 枚举：CONSUME_SUCCESS/RECONSUME_LATER）、
+/// `remark`（String）。`consumeResult` 此处按字符串透传（未知枚举不断言，由调用方约定，
+/// 回调侧只产生 Java 枚举名）。
+///
+/// 线字节（字母序写出；Java fastjson 为声明序 order/autoCommit/consumeResult/remark——
+/// 顺序偏差已注）：
+/// `{"autoCommit":true,"consumeResult":"CONSUME_SUCCESS","order":false,"remark":"..."}`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumeMessageDirectlyResult {
+    /// 对齐 Java `order`。
+    pub order: bool,
+    /// 对齐 Java `autoCommit`。
+    pub auto_commit: bool,
+    /// 对齐 Java `consumeResult`（枚举名透传，如 "CONSUME_SUCCESS"）。
+    pub consume_result: String,
+    /// 对齐 Java `remark`。
+    pub remark: String,
+}
+
+/// Java: `ConsumeMessageDirectlyResult.encode()`（`RemotingSerializable.encode` → fastjson）。
+pub fn encode_consume_message_directly_result(r: &ConsumeMessageDirectlyResult) -> Vec<u8> {
+    let mut s = String::from("{\"autoCommit\":");
+    s.push_str(if r.auto_commit { "true" } else { "false" });
+    s.push_str(",\"consumeResult\":\"");
+    s.push_str(&escape_json_string(&r.consume_result));
+    s.push_str("\",\"order\":");
+    s.push_str(if r.order { "true" } else { "false" });
+    s.push_str(",\"remark\":\"");
+    s.push_str(&escape_json_string(&r.remark));
+    s.push_str("\"}");
+    s.into_bytes()
+}
+
+/// Java: `ConsumeMessageDirectlyResult.decode(bytes, ConsumeMessageDirectlyResult.class)`。
+/// 四键缺一不可（`order`/`autoCommit` 须为 true/false 字面量）；未知字段忽略；
+/// 截断/错字/类型不符/尾随垃圾均拒绝（调用方记 warn + SYSTEM_ERROR）。
+pub fn decode_consume_message_directly_result(
+    bytes: &[u8],
+) -> Result<ConsumeMessageDirectlyResult, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("body is not utf-8: {}", e))?;
+    let mut c = JsonCursor::new(text);
+    c.ws();
+    c.expect('{')?;
+    let mut order: Option<bool> = None;
+    let mut auto_commit: Option<bool> = None;
+    let mut consume_result: Option<String> = None;
+    let mut remark: Option<String> = None;
+    c.ws();
+    if c.eat('}') {
+        return Err("empty ConsumeMessageDirectlyResult".to_string());
+    }
+    loop {
+        let key = c.parse_string()?;
+        c.ws();
+        c.expect(':')?;
+        c.ws();
+        match key.as_str() {
+            "order" | "autoCommit" => {
+                let v = if c.eat_literal("true") {
+                    true
+                } else if c.eat_literal("false") {
+                    false
+                } else {
+                    return Err(format!("{} must be true/false", key));
+                };
+                if key == "order" {
+                    order = Some(v);
+                } else {
+                    auto_commit = Some(v);
+                }
+            }
+            "consumeResult" => consume_result = Some(c.parse_string()?),
+            "remark" => remark = Some(c.parse_string()?),
+            _ => c.skip_value()?,
+        }
+        c.ws();
+        if c.eat(',') {
+            c.ws();
+            if c.peek_is('}') {
+                return Err("trailing comma in ConsumeMessageDirectlyResult".to_string());
+            }
+            continue;
+        }
+        c.expect('}')?;
+        break;
+    }
+    c.ws();
+    c.expect_end()?;
+    match (order, auto_commit, consume_result, remark) {
+        (Some(order), Some(auto_commit), Some(consume_result), Some(remark)) => {
+            Ok(ConsumeMessageDirectlyResult {
+                order,
+                auto_commit,
+                consume_result,
+                remark,
+            })
+        }
+        _ => Err("ConsumeMessageDirectlyResult missing order/autoCommit/consumeResult/remark"
+            .to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,5 +1823,384 @@ mod tests {
         unknown.code = 9999;
         let r3 = proc.process_request(&unknown);
         assert_eq!(r3.code, ResponseCode::Success as i32);
+    }
+
+    // ------------------------------------------------------------------
+    // 221 / 307 / 309 / 326 分支测试 —— 对齐 ClientRemotingProcessor 164-258 行
+    // ------------------------------------------------------------------
+
+    fn status_request(topic: Option<&str>, group: Option<&str>) -> RemotingCommand {
+        // Java: GetConsumerStatusRequestHeader{topic, group}（@CFNotNull）
+        let mut req = RemotingCommand::create_request(RequestCode::GetConsumerStatusFromClient);
+        if let Some(t) = topic {
+            req.set_ext_field("topic", t);
+        }
+        if let Some(g) = group {
+            req.set_ext_field("group", g);
+        }
+        req
+    }
+
+    fn running_request(group: Option<&str>, jstack: Option<&str>) -> RemotingCommand {
+        // Java: GetConsumerRunningInfoRequestHeader{consumerGroup, jstackEnable}
+        let mut req = RemotingCommand::create_request(RequestCode::GetConsumerRunningInfo);
+        if let Some(g) = group {
+            req.set_ext_field("consumerGroup", g);
+        }
+        if let Some(j) = jstack {
+            req.set_ext_field("jstackEnable", j);
+        }
+        req
+    }
+
+    fn direct_request(
+        group: Option<&str>,
+        broker: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> RemotingCommand {
+        // Java: ConsumeMessageDirectlyResultRequestHeader{consumerGroup, brokerName} + 消息体
+        let mut req = RemotingCommand::create_request(RequestCode::ConsumeMessageDirectly);
+        if let Some(g) = group {
+            req.set_ext_field("consumerGroup", g);
+        }
+        if let Some(b) = broker {
+            req.set_ext_field("brokerName", b);
+        }
+        req.body = body;
+        req
+    }
+
+    fn reply_request(sys_flag: &str, with_addrs: bool) -> RemotingCommand {
+        // Java: ReplyMessageRequestHeader 全字段（键名与 Java 字段名一致）
+        use crate::common::message::encode_properties;
+        let mut req = RemotingCommand::create_request(RequestCode::PushReplyMessageToClient);
+        req.set_ext_field("topic", "ReplyTopic");
+        req.set_ext_field("queueId", "7");
+        req.set_ext_field("storeTimestamp", "1720000000001");
+        if with_addrs {
+            req.set_ext_field("bornHost", "127.0.0.1:10911");
+            req.set_ext_field("storeHost", "127.0.0.1:10911");
+        }
+        req.set_ext_field("sysFlag", sys_flag);
+        req.set_ext_field("flag", "5");
+        let mut props = HashMap::new();
+        props.insert(
+            message_const::PROPERTY_CORRELATION_ID.to_string(),
+            "corr-1".to_string(),
+        );
+        props.insert("K".to_string(), "V".to_string());
+        req.set_ext_field(
+            "properties",
+            &String::from_utf8(encode_properties(&props)).unwrap(),
+        );
+        req.set_ext_field("bornTimestamp", "1720000000000");
+        req.set_ext_field("reconsumeTimes", "2");
+        req.body = Some(b"reply-body".to_vec());
+        req
+    }
+
+    fn direct_body(group: &str) -> Vec<u8> {
+        let mut m = half_msg(group);
+        m.queue_id = 4;
+        MessageDecoder::encode(&MessageExtBrokerInner::from_ext(m))
+    }
+
+    /// 221 金字节：外层键 messageQueueTable，MQ 键形态与 220 同（裸对象 + 字母序）。
+    #[test]
+    fn status_body_golden_bytes() {
+        let body = GetConsumerStatusBody {
+            message_queue_table: vec![(mq("TopicA", "broker-a", 0), 123)],
+        };
+        assert_eq!(
+            String::from_utf8(encode_get_consumer_status_body(&body)).unwrap(),
+            "{\"messageQueueTable\":{{\"brokerName\":\"broker-a\",\"queueId\":0,\"topic\":\"TopicA\"}:123}}"
+        );
+        let empty = encode_get_consumer_status_body(&GetConsumerStatusBody {
+            message_queue_table: Vec::new(),
+        });
+        assert_eq!(String::from_utf8(empty).unwrap(), "{\"messageQueueTable\":{}}");
+    }
+
+    /// 221：无回调 → 空表 SUCCESS（对齐 Java 无 consumer 时的空 map）。
+    #[test]
+    fn status_no_callback_returns_empty_success() {
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        let resp = proc.get_consume_status(&status_request(Some("TopicA"), Some("CID_TEST")));
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        let body = decode_get_consumer_status_body(&resp.body.unwrap()).unwrap();
+        assert!(body.message_queue_table.is_empty());
+    }
+
+    /// 221：回调表 → SUCCESS + 自家编码往返；缺 group → SYSTEM_ERROR。
+    /// Java: getConsumeStatus（164-177 行，已废弃）。
+    #[test]
+    fn status_callback_table_roundtrip() {
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        proc.set_on_get_consume_status(Arc::new(|t: &str, g: &str| {
+            assert_eq!(t, "TopicA");
+            assert_eq!(g, "CID_TEST");
+            vec![(mq("TopicA", "broker-a", 0), 11), (mq("TopicA", "broker-a", 1), 22)]
+        }));
+        let resp = proc.get_consume_status(&status_request(Some("TopicA"), Some("CID_TEST")));
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        let body = decode_get_consumer_status_body(&resp.body.unwrap()).unwrap();
+        assert_eq!(
+            body.message_queue_table,
+            vec![(mq("TopicA", "broker-a", 0), 11), (mq("TopicA", "broker-a", 1), 22)]
+        );
+        // 缺 group（@CFNotNull）→ SYSTEM_ERROR
+        let bad = proc.get_consume_status(&status_request(Some("TopicA"), None));
+        assert_eq!(bad.code, ResponseCode::SystemError as i32);
+        let bad2 = proc.get_consume_status(&status_request(None, Some("CID_TEST")));
+        assert_eq!(bad2.code, ResponseCode::SystemError as i32);
+    }
+
+    /// 307：无 group/未注册 → SYSTEM_ERROR + 原文 remark。
+    /// Java: getConsumerRunningInfo 未命中分支（195-198 行）。
+    #[test]
+    fn running_no_group_returns_system_error() {
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        let resp = proc.get_consumer_running_info(&running_request(Some("CID_MISS"), None));
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The Consumer Group <CID_MISS> not exist in this consumer")
+        );
+        // 缺 consumerGroup → <null>（对齐 Java 字符串拼接 null 语义）
+        let resp2 = proc.get_consumer_running_info(&running_request(None, None));
+        assert_eq!(resp2.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            resp2.remark.as_deref(),
+            Some("The Consumer Group <null> not exist in this consumer")
+        );
+    }
+
+    /// 307：jstack 开关 → 开则回填占位串，关则无 jstack 键；往返解码一致。
+    /// Java: getConsumerRunningInfo jstack 分支（187-191 行）。
+    #[test]
+    fn running_jstack_switch() {
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        proc.set_on_consumer_running_info(Arc::new(|g: &str| {
+            assert_eq!(g, "CID_TEST");
+            let mut info = ConsumerRunningInfo::empty();
+            info.properties
+                .insert("consumerGroup".to_string(), "CID_TEST".to_string());
+            Some(info)
+        }));
+        let on = proc.get_consumer_running_info(&running_request(Some("CID_TEST"), Some("true")));
+        assert_eq!(on.code, ResponseCode::Success as i32);
+        let info_on = decode_consumer_running_info(&on.body.unwrap()).unwrap();
+        assert!(info_on.jstack.unwrap().contains("CID_TEST"));
+        assert_eq!(
+            info_on.properties.get("consumerGroup").map(String::as_str),
+            Some("CID_TEST")
+        );
+        let off = proc.get_consumer_running_info(&running_request(Some("CID_TEST"), None));
+        assert_eq!(off.code, ResponseCode::Success as i32);
+        let raw = String::from_utf8(off.body.unwrap()).unwrap();
+        assert!(!raw.contains("jstack"), "jstack 关闭时不得出现 jstack 键，得: {}", raw);
+        let info_off = decode_consumer_running_info(raw.as_bytes()).unwrap();
+        assert_eq!(info_off.jstack, None);
+    }
+
+    /// 309 金字节：字母序四键（顺序与 Java 声明序的偏差见注释）。
+    #[test]
+    fn direct_result_golden_bytes() {
+        let r = ConsumeMessageDirectlyResult {
+            order: false,
+            auto_commit: true,
+            consume_result: "CONSUME_SUCCESS".to_string(),
+            remark: "ok".to_string(),
+        };
+        assert_eq!(
+            String::from_utf8(encode_consume_message_directly_result(&r)).unwrap(),
+            "{\"autoCommit\":true,\"consumeResult\":\"CONSUME_SUCCESS\",\"order\":false,\"remark\":\"ok\"}"
+        );
+        let back =
+            decode_consume_message_directly_result(br#"{"autoCommit":true,"consumeResult":"CONSUME_SUCCESS","order":false,"remark":"ok"}"#)
+                .unwrap();
+        assert_eq!(back, r);
+    }
+
+    /// 309：命中回调 → SUCCESS + 结果往返；回调可见 msg/group/brokerName。
+    /// Java: consumeMessageDirectly 命中分支（215-217 行）。
+    #[test]
+    fn direct_happy_path() {
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        proc.set_on_consume_message_directly(Arc::new(
+            |msg: &MessageExt, group: &str, broker: Option<&str>| {
+                assert_eq!(group, "CID_TEST");
+                assert_eq!(broker, Some("broker-a"));
+                assert_eq!(msg.queue_id, 4);
+                Some(ConsumeMessageDirectlyResult {
+                    order: false,
+                    auto_commit: true,
+                    consume_result: "CONSUME_SUCCESS".to_string(),
+                    remark: "ok".to_string(),
+                })
+            },
+        ));
+        let req = direct_request(Some("CID_TEST"), Some("broker-a"), Some(direct_body("PID_X")));
+        let resp = proc.consume_message_directly(&req);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        let r = decode_consume_message_directly_result(&resp.body.unwrap()).unwrap();
+        assert_eq!(r.consume_result, "CONSUME_SUCCESS");
+        assert_eq!(r.remark, "ok");
+    }
+
+    /// 309：未注册/坏体/缺 group → SYSTEM_ERROR（Java 空结果 218-221 行 + 解码异常分支）。
+    #[test]
+    fn direct_missing_group_and_bad_body() {
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        // 未注册回调 → SYSTEM_ERROR 同文 remark
+        let req = direct_request(Some("CID_MISS"), Some("broker-a"), Some(direct_body("PID_X")));
+        let resp = proc.consume_message_directly(&req);
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The Consumer Group <CID_MISS> not exist in this consumer")
+        );
+        // 缺 group → <null> 同文
+        let req2 = direct_request(None, None, Some(direct_body("PID_X")));
+        let resp2 = proc.consume_message_directly(&req2);
+        assert_eq!(resp2.code, ResponseCode::SystemError as i32);
+        assert!(resp2.remark.unwrap().contains("<null>"));
+        // 坏体 → decode message failed
+        let req3 = direct_request(Some("CID_TEST"), None, Some(b"bad".to_vec()));
+        let resp3 = proc.consume_message_directly(&req3);
+        assert_eq!(resp3.code, ResponseCode::SystemError as i32);
+        assert_eq!(resp3.remark.as_deref(), Some("decode message failed"));
+        // 无体 → decode message failed
+        let req4 = direct_request(Some("CID_TEST"), None, None);
+        let resp4 = proc.consume_message_directly(&req4);
+        assert_eq!(resp4.code, ResponseCode::SystemError as i32);
+    }
+
+    /// 326：正常回执 → SUCCESS + ARRIVE_TIME 回填 + 属性/关联号透传 + 回调恰一次。
+    /// Java: receiveReplyMessage 成功路径（247-266 行）+ processReplyMessage（275-291 行）。
+    #[test]
+    fn reply_happy_path_backfills_arrive_time() {
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        let got: Arc<Mutex<Vec<MessageExt>>> = Arc::new(Mutex::new(Vec::new()));
+        let g = Arc::clone(&got);
+        proc.set_on_reply_message(Arc::new(move |m: &MessageExt| {
+            g.lock().unwrap().push(m.clone());
+        }));
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap();
+        let resp = proc.receive_reply_message(&reply_request("0", true));
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert_eq!(resp.remark, None);
+        let msgs = got.lock().unwrap();
+        assert_eq!(msgs.len(), 1);
+        let m = &msgs[0];
+        assert_eq!(m.message.topic, "ReplyTopic");
+        assert_eq!(m.queue_id, 7);
+        assert_eq!(m.store_timestamp, 1720000000001);
+        assert_eq!(m.message.flag, 5);
+        assert_eq!(m.born_timestamp, 1720000000000);
+        assert_eq!(m.reconsume_times, 2);
+        assert_eq!(
+            m.message.properties.get(message_const::PROPERTY_CORRELATION_ID).map(String::as_str),
+            Some("corr-1")
+        );
+        let arrive: i64 = m
+            .message
+            .properties
+            .get(message_const::PROPERTY_REPLY_MESSAGE_ARRIVE_TIME)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(arrive >= before, "ARRIVE_TIME 须回填入口 receiveTime");
+        assert_eq!(m.message.body, b"reply-body".to_vec());
+    }
+
+    /// 326：COMPRESSED_FLAG 置位 → SYSTEM_ERROR + "std-only 无 zip"（Java 为 warn 沿用原体，
+    /// 此处显式报错，偏差已注）；垃圾数字段 → "process reply message fail"。
+    #[test]
+    fn reply_compressed_flag_is_explicit_error() {
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        proc.set_on_reply_message(Arc::new(move |_: &MessageExt| {
+            h.fetch_add(1, Ordering::SeqCst);
+        }));
+        let resp = proc.receive_reply_message(&reply_request("1", true));
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert!(
+            resp.remark.unwrap().contains("std-only 无 zip"),
+            "COMPRESSED_FLAG 须报明确的 std-only 无 zip 错误"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        // 垃圾 queueId → catch 全异常等价
+        let mut bad = reply_request("0", true);
+        bad.set_ext_field("queueId", "not-a-number");
+        let resp2 = proc.receive_reply_message(&bad);
+        assert_eq!(resp2.code, ResponseCode::SystemError as i32);
+        assert_eq!(resp2.remark.as_deref(), Some("process reply message fail"));
+    }
+
+    /// 326：未注册回调 → 仍 SUCCESS（对齐 Java 未命中 warn 后 SUCCESS）；缺地址取占位。
+    #[test]
+    fn reply_no_callback_still_success() {
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        let resp = proc.receive_reply_message(&reply_request("0", false));
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+    }
+
+    /// 分发器：221/307/309/326 经 process_request 与直调一致；未知码仍 SUCCESS 空响应。
+    /// Java: processRequest switch（67-92 行）+ default return null。
+    #[test]
+    fn process_request_dispatches_new_branches() {
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        proc.set_on_get_consume_status(Arc::new(|_: &str, _: &str| {
+            vec![(mq("TopicA", "broker-a", 0), 5)]
+        }));
+        let r = proc.process_request(&status_request(Some("TopicA"), Some("G")));
+        assert_eq!(r.code, ResponseCode::Success as i32);
+        assert!(r.body.is_some());
+
+        proc.set_on_consumer_running_info(Arc::new(|_: &str| {
+            Some(ConsumerRunningInfo::empty())
+        }));
+        let r2 = proc.process_request(&running_request(Some("G"), None));
+        assert_eq!(r2.code, ResponseCode::Success as i32);
+
+        proc.set_on_consume_message_directly(Arc::new(
+            |_: &MessageExt, _: &str, _: Option<&str>| {
+                Some(ConsumeMessageDirectlyResult {
+                    order: true,
+                    auto_commit: false,
+                    consume_result: "RECONSUME_LATER".to_string(),
+                    remark: "retry".to_string(),
+                })
+            },
+        ));
+        let r3 = proc.process_request(&direct_request(
+            Some("G"),
+            None,
+            Some(direct_body("PID_X")),
+        ));
+        assert_eq!(r3.code, ResponseCode::Success as i32);
+        let back = decode_consume_message_directly_result(&r3.body.unwrap()).unwrap();
+        assert_eq!(back.consume_result, "RECONSUME_LATER");
+
+        let got: Arc<Mutex<Vec<MessageExt>>> = Arc::new(Mutex::new(Vec::new()));
+        let g = Arc::clone(&got);
+        proc.set_on_reply_message(Arc::new(move |m: &MessageExt| {
+            g.lock().unwrap().push(m.clone());
+        }));
+        let r4 = proc.process_request(&reply_request("0", true));
+        assert_eq!(r4.code, ResponseCode::Success as i32);
+        assert_eq!(got.lock().unwrap().len(), 1);
+
+        // default 未知码保持 SUCCESS 空响应
+        let mut unknown = RemotingCommand::create_request(RequestCode::HeartBeat);
+        unknown.code = 61234;
+        let r5 = proc.process_request(&unknown);
+        assert_eq!(r5.code, ResponseCode::Success as i32);
+        assert!(r5.body.is_none());
     }
 }

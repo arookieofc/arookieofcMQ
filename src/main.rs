@@ -382,8 +382,8 @@ fn main() {
     pull_real.set_ext_field("queueId", "1");
     pull_real.set_ext_field("queueOffset", "0");
     let real_resp = client.invoke_sync(pull_real).expect("拉取失败");
-    assert_eq!(real_resp.code, ResponseCode::NoMessage as i32);
-    println!("🚫 原 topic TopicTest/queueId=1 → NO_NEW_MSG（消息暂存 SCHEDULE）");
+    assert_eq!(real_resp.code, ResponseCode::PullNotFound as i32);
+    println!("🚫 原 topic TopicTest/queueId=1 → PULL_NOT_FOUND（消息暂存 SCHEDULE）");
 
     // SCHEDULE topic queueId=0（delayLevel2QueueId(1)）能拉到
     let mut pull_sched = RemotingCommand::create_request(RequestCode::PullMessage);

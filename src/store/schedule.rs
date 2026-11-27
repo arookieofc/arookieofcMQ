@@ -16,6 +16,7 @@
 //! `deliver_once` 供上层按同样节奏驱动。
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use crate::common::message::{
     message_const, MessageExt, MessageExtBrokerInner,
@@ -28,6 +29,10 @@ pub const FIRST_DELAY_TIME_MILLIS: u64 = 1000;
 pub const DELAY_FOR_A_WHILE_MILLIS: u64 = 100;
 /// Java: DELAY_FOR_A_PERIOD —— 异常退避间隔（10s）
 pub const DELAY_FOR_A_PERIOD_MILLIS: u64 = 10_000;
+/// Java: `MessageStoreConfig#getFlushDelayOffsetInterval` 默认 `1000 * 10` ——
+/// offsetTable 落盘节流间隔（ScheduleMessageService.start 定时 persist 用）。
+/// 偏差：MessageStoreConfig 归属它文件不可动，此处以关联常量固化，数值与 Java 一致。
+pub const FLUSH_DELAY_OFFSET_INTERVAL_MILLIS: u64 = 10_000;
 
 /// Java: MessageStoreConfig.messageDelayLevel 默认值
 pub const DEFAULT_MESSAGE_DELAY_LEVEL: &str = "1s 5s 10s 30s 1m 2m 3m 4m 5m 6m 7m 8m 9m 10m 20m 30m 1h 2h";
@@ -40,6 +45,46 @@ pub fn delay_level_to_queue_id(delay_level: i32) -> i32 {
 /// Java: `ScheduleMessageService#queueId2DelayLevel`
 pub fn queue_id_to_delay_level(queue_id: i32) -> i32 {
     queue_id + 1
+}
+
+/// `DelayOffsetSerializeWrapper` JSON（`{"offsetTable":{"1":100}}`）的
+/// std-only 解析（无 serde/fastjson）：成功返回 level→offset 表，
+/// 结构/数字非法返回 None（调用方按 Java 走 loadBak 路径）。
+/// 顶层仅识别 `"offsetTable"` 对象，其余键忽略（对齐 fromJson 的未知字段容忍）。
+fn parse_delay_offset_json(json: &str) -> Option<HashMap<i32, i64>> {
+    let s = json.trim();
+    let body = s.strip_prefix('{')?.strip_suffix('}')?.trim();
+    // 找 "offsetTable" 键，其值为花括号配平的对象（后随未知键不影响解析）
+    let key = "\"offsetTable\"";
+    let key_pos = body.find(key)?;
+    let after_key = body[key_pos + key.len()..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    let obj_start = after_colon.find('{')?;
+    let mut depth = 0;
+    let mut end = None;
+    for (i, c) in after_colon[obj_start..].char_indices() {
+        if c == '{' {
+            depth += 1;
+        } else if c == '}' {
+            depth -= 1;
+            if depth == 0 {
+                end = Some(obj_start + i);
+                break;
+            }
+        }
+    }
+    let obj = after_colon[obj_start + 1..end?].trim();
+    let mut table = HashMap::new();
+    if obj.is_empty() {
+        return Some(table);
+    }
+    for pair in obj.split(',') {
+        let (k, v) = pair.split_once(':')?;
+        let level: i32 = k.trim().trim_matches('"').parse().ok()?;
+        let offset: i64 = v.trim().parse().ok()?;
+        table.insert(level, offset);
+    }
+    Some(table)
 }
 
 /// `deliver_once` 的返回 —— 对应 Java `executeOnTimeup` 三个出口处的
@@ -68,6 +113,17 @@ pub struct ScheduleMessageService {
     offset_table: HashMap<i32, i64>,
     /// Java: maxDelayLevel（parseDelayLevel 时记录）
     max_delay_level: i32,
+    /// Java: `defaultMessageStore.getMessageStoreConfig().getMessageDelayLevel()` ——
+    /// load 阶段重解析用的级别串（Java 每次 parse 都从配置重读）；
+    /// `new()` 传入后保存，`load()` 复用同一串。
+    level_string: String,
+    /// Java: `StorePathConfigHelper#getDelayOffsetStorePath(root)` 的 root 部分 ——
+    /// `<root>/config/delayOffset.json`（StorePathConfigHelper.java:52-54）。
+    /// 由持有方（CommitLog::new / DefaultMessageStore::new）经
+    /// `set_store_root_dir` 装配；空即未装配（单测直构），persist/load 跳过落盘。
+    store_path_root_dir: PathBuf,
+    /// 上次 persist 的毫秒戳（Java: 定时 persist 的节流；此处 `maybe_persist` 用）
+    last_persist_millis: i64,
 }
 
 impl ScheduleMessageService {
@@ -78,9 +134,18 @@ impl ScheduleMessageService {
             delay_level_table: HashMap::new(),
             offset_table: HashMap::new(),
             max_delay_level: 0,
+            level_string: message_delay_level.to_string(),
+            store_path_root_dir: PathBuf::new(),
+            last_persist_millis: 0,
         };
         svc.parse_delay_level(message_delay_level);
         svc
+    }
+
+    /// Java: 服务持有 store 引用取 root（`getStorePathRootDir`）——
+    /// 此处由持有方显式装配（CommitLog::new / DefaultMessageStore::new）。
+    pub fn set_store_root_dir(&mut self, root: PathBuf) {
+        self.store_path_root_dir = root;
     }
 
     pub fn max_delay_level(&self) -> i32 {
@@ -92,11 +157,19 @@ impl ScheduleMessageService {
         self.delay_level_table.get(&level).copied()
     }
 
-    /// Java: `ScheduleMessageService#parseDelayLevel`
+    /// Java: `ScheduleMessageService#parseDelayLevel`（232-262 行）——
+    /// 逐 token 整串解析，任一非法即整体失败（`catch → return false`），
+    /// 但失败前已写入的条目与 `maxDelayLevel` 保留（Java 原文顺序的自然结果）。
     ///
-    /// 按 "1s 5s 10s 30s 1m ..." 解析；单位 s/m/h/d → 毫秒乘数。
-    /// 任一 token 非法即中止（Java catch → return false，本版静默保留
-    /// 已解析的条目并返回 false 语义由调用方检查 delay_level_table 为空）。
+    /// 与 Java 原文逐行对齐的失败点顺序：
+    /// 1. `value.substring(len-1)` —— 空 token（连续空格/空串）此处即抛，
+    ///    `maxDelayLevel` **不**推进，直接 false；
+    /// 2. `timeUnitTable.get(ch)` —— 未知单位得 null，本版此处先按 Java 把
+    ///    `maxDelayLevel` 推进（`if (level > maxDelayLevel)` 在乘法之前），
+    ///    随后在 `tu * num` 的取值处失败（Java 为 NPE）→ false；
+    /// 3. `Long.parseLong(...)` —— 数字非法 → false（同样已推进 max）。
+    /// 级别序号 `level = i + 1` 按 `split(' ')` 的原下标（含空 token 占位），
+    /// 与 Java `levelArray[i]` 的 `i + 1` 一致。
     fn parse_delay_level(&mut self, level_string: &str) -> bool {
         // Java: timeUnitTable
         let time_unit_table: HashMap<&str, i64> = [
@@ -109,39 +182,189 @@ impl ScheduleMessageService {
         .collect();
 
         for (i, value) in level_string.split(' ').enumerate() {
-            if value.is_empty() {
-                continue;
-            }
-            // Java: ch = value.substring(value.length()-1)
-            let Some(ch) = value.chars().last() else {
-                continue;
+            // Java 246 行：substring(len-1) —— 空串此处抛 → false（不推进 max）
+            let ch = match value.chars().last() {
+                Some(c) => c,
+                None => return false,
             };
-            let Some(&tu) = time_unit_table.get(ch.to_string().as_str()) else {
-                continue; // Java: tu=null → NPE → catch → 整体失败；此处跳过
-            };
-            let num: i64 = match value[..value.len() - 1].parse() {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
+            let tu = time_unit_table.get(ch.to_string().as_str()).copied();
+            // Java 249-252 行：maxDelayLevel 先推进（乘法/NPE 在其后）
             let level = (i + 1) as i32;
             if level > self.max_delay_level {
                 self.max_delay_level = level;
             }
+            // Java 253-254 行：parseLong 失败 → false；tu=null → NPE → false
+            let num: i64 = match value.get(..value.len() - 1).and_then(|s| s.parse().ok()) {
+                Some(n) => n,
+                None => return false,
+            };
+            let tu = match tu {
+                Some(t) => t,
+                None => return false,
+            };
             self.delay_level_table.insert(level, tu * num);
         }
         !self.delay_level_table.is_empty()
     }
 
-    /// Java: `ScheduleMessageService#computeDeliverTimestamp`
+    /// Java: `ScheduleMessageService#computeDeliverTimestamp`（104-111 行）。
     ///
-    /// 级别不存在（越界）→ 立即投递（storeTimestamp）。
+    /// 级别不存在（越界）→ `storeTimestamp + 1000`（立即投递，非 storeTimestamp 本身）。
     pub fn compute_deliver_timestamp(&self, delay_level: i32, store_timestamp: i64) -> i64 {
         match self.delay_level_table.get(&delay_level) {
             Some(&delay) => store_timestamp + delay,
-            None => store_timestamp,
+            None => store_timestamp + 1000,
         }
     }
 
+    /// Java: `StorePathConfigHelper#getDelayOffsetStorePath(root)` ——
+    /// `<root>/config/delayOffset.json`（StorePathConfigHelper.java:52-54 行）。
+    pub fn delay_offset_path(&self) -> PathBuf {
+        self.store_path_root_dir
+            .join("config")
+            .join("delayOffset.json")
+    }
+
+    /// Java: `ScheduleMessageService#encode(prettyFormat)`（222-226 行）——
+    /// `DelayOffsetSerializeWrapper{offsetTable}` 的 JSON（`{"offsetTable":{"1":100}}`，
+    /// 整型键按 JSON 对象键写成字符串；prettyFormat 只影响空白，本版恒紧凑，
+    /// 线格式与 `toJson(false)` 一致）。级别按升序写出（确定性）。
+    pub fn encode(&self) -> String {
+        let mut levels: Vec<(&i32, &i64)> = self.offset_table.iter().collect();
+        levels.sort_by_key(|(k, _)| **k);
+        let body = levels
+            .iter()
+            .map(|(k, v)| format!("\"{}\":{}", k, v))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{\"offsetTable\":{{{}}}}}", body)
+    }
+
+    /// Java: `ScheduleMessageService#decode`（215-220 行）——
+    /// `DelayOffsetSerializeWrapper.fromJson` 后 `offsetTable.putAll`（合并，非替换）。
+    /// 空白串 → 无操作 true（Java: fromJson 得 null → 保留原表）；
+    /// 结构/数字非法 → false（Java: 抛异常 → ConfigManager.load 走 loadBak）。
+    pub fn decode(&mut self, json_string: &str) -> bool {
+        if json_string.trim().is_empty() {
+            return true;
+        }
+        match parse_delay_offset_json(json_string) {
+            Some(table) => {
+                self.offset_table.extend(table);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Java: `ConfigManager#persist`（ConfigManager.java:68-77 行）——
+    /// `encode(true)` 写主文件（只写主文件，不写 .bak）。
+    /// root 未装配（单测直构）→ 跳过，返回 false（Java 无此分支，std-only 护栏）。
+    pub fn persist(&self) -> bool {
+        if self.store_path_root_dir.as_os_str().is_empty() {
+            return false;
+        }
+        let path = self.delay_offset_path();
+        if let Some(dir) = path.parent() {
+            if std::fs::create_dir_all(dir).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(&path, self.encode()).is_ok()
+    }
+
+    /// Java: `ScheduleMessageService#load`（166-171 行）——
+    /// `super.load()`（ConfigManager.load/loadBak：缺文件 → 空表 true；
+    /// 损坏 → .bak 回退，.bak 缺失 → 空表 true，.bak 也坏 → false）
+    /// `&& parseDelayLevel()`（级别串非法 → false）。
+    ///
+    /// 偏差：Java `load()` 尾段还含 `correctDelayOffset()`，但该步需
+    /// `findConsumeQueue` 的 CQ 边界——本移植服务不持有 store，
+    /// 由 `DefaultMessageStore::load` 在 CQ 就绪后补调 `correct_delay_offset`
+    /// （见该处 A6a 注释）；`CommitLog::load` 调用的本函数只做文件+解析。
+    pub fn load(&mut self) -> bool {
+        if !self.load_delay_offset_file() {
+            return false;
+        }
+        let level_string = self.level_string.clone();
+        self.parse_delay_level(&level_string)
+    }
+
+    /// Java: `ConfigManager#load/loadBak` 的文件部分（ConfigManager.java:38-65 行）。
+    fn load_delay_offset_file(&mut self) -> bool {
+        if self.store_path_root_dir.as_os_str().is_empty() {
+            return true; // 未装配 root：空表 true（首启语义）
+        }
+        let path = self.delay_offset_path();
+        match std::fs::read_to_string(&path) {
+            Ok(s) if !s.is_empty() => {
+                if self.decode(&s) {
+                    return true;
+                }
+                // 主文件损坏 → loadBak
+            }
+            _ => {} // 缺文件/空文件 → loadBak（空文件 Java 同样走 loadBak）
+        }
+        // Java loadBak：.bak 存在且非空才 decode；缺失 → 空表 true，损坏 → false
+        match std::fs::read_to_string(path.with_extension("json.bak")) {
+            Ok(s) if !s.is_empty() => self.decode(&s),
+            _ => true,
+        }
+    }
+
+    /// Java: `ScheduleMessageService#correctDelayOffset`（177-207 行）——
+    /// 每个 level 的落盘 offset 按其 SCHEDULE CQ 的 `[minOffset, maxOffset]` 钳位：
+    /// offset 缺失（null）或 CQ 不存在 → `continue` 跳过；越界写回并记 error 日志
+    /// （此处无日志框架，静默修正）；catch → false。
+    ///
+    /// `queue_bounds(queueId)` 由持有 store 的调用方提供
+    /// （`delayLevel2QueueId(level)` 换算在调用方侧或本函数内——此处内聚换算，
+    /// 闭包直接收 queueId；返回 CQ 的 (min, max)，CQ 不存在给 None）。
+    /// 偏差：std-only 闭包无异常路径，恒返回 true（保留签名对齐 Java 的 boolean）。
+    pub fn correct_delay_offset(
+        &mut self,
+        mut queue_bounds: impl FnMut(i32) -> Option<(i64, i64)>,
+    ) -> bool {
+        let levels: Vec<i32> = self.delay_level_table.keys().copied().collect();
+        for level in levels {
+            let current = match self.offset_table.get(&level) {
+                Some(&o) => o,
+                None => continue, // Java: currentDelayOffset == null → continue
+            };
+            let (cq_min, cq_max) = match queue_bounds(delay_level_to_queue_id(level)) {
+                Some(b) => b,
+                None => continue, // Java: cq == null → continue
+            };
+            let mut corrected = current;
+            if current < cq_min {
+                corrected = cq_min;
+            }
+            if current > cq_max {
+                corrected = cq_max;
+            }
+            if corrected != current {
+                self.offset_table.insert(level, corrected);
+            }
+        }
+        true
+    }
+
+    /// Java: `ScheduleMessageService#start` 的定时 persist
+    /// （`scheduleAtFixedRate(persist, 10s, flushDelayOffsetInterval)`）——
+    /// 同步 `deliver_once` 驱动下的对等节流：距上次 persist ≥
+    /// `FLUSH_DELAY_OFFSET_INTERVAL_MILLIS`(10s) 才落盘并更新戳。
+    /// root 未装配 → 跳过（false），不影响投递语义。
+    pub fn maybe_persist(&mut self, now_millis: i64) -> bool {
+        if now_millis - self.last_persist_millis < FLUSH_DELAY_OFFSET_INTERVAL_MILLIS as i64 {
+            return false;
+        }
+        if self.persist() {
+            self.last_persist_millis = now_millis;
+            true
+        } else {
+            false
+        }
+    }
     /// Java: `DeliverDelayedMessageTimerTask#correctDeliverTimestamp`
     ///
     /// `deliverTimestamp > now + levelDelay`（时钟回拨/重投场景）→ now。
@@ -255,6 +478,8 @@ impl ScheduleMessageService {
                                     // Java: putMessage != PUT_OK →
                                     //   updateOffset(nextOffset) + schedule(DELAY_FOR_A_PERIOD)
                                     self.offset_table.insert(delay_level, next_offset);
+                                    // Java: start 的定时 persist 对等节流（10s）
+                                    self.maybe_persist(now_millis);
                                     return DeliverOnceOutcome {
                                         next_offset,
                                         next_delay_millis: DELAY_FOR_A_PERIOD_MILLIS,
@@ -276,6 +501,7 @@ impl ScheduleMessageService {
                     // Java: countdown > 0 → updateOffset(nextOffset) +
                     //   schedule(new Task(delayLevel, nextOffset), countdown)
                     self.offset_table.insert(delay_level, next_offset);
+                    self.maybe_persist(now_millis);
                     return DeliverOnceOutcome {
                         next_offset,
                         next_delay_millis: countdown.max(1) as u64,
@@ -287,6 +513,7 @@ impl ScheduleMessageService {
         // Java: for 结束 → updateOffset(nextOffset) + schedule(DELAY_FOR_A_WHILE)
         let next_offset = start_offset + i;
         self.offset_table.insert(delay_level, next_offset);
+        self.maybe_persist(now_millis);
         DeliverOnceOutcome {
             next_offset,
             next_delay_millis: DELAY_FOR_A_WHILE_MILLIS,
@@ -330,8 +557,8 @@ mod tests {
         assert_eq!(svc.compute_deliver_timestamp(1, 1000), 2000, "level1 +1s");
         assert_eq!(
             svc.compute_deliver_timestamp(99, 1000),
-            1000,
-            "越界级别 → storeTimestamp（立即投递）"
+            2000,
+            "Java 109-111 行：越界级别 → storeTimestamp + 1000（立即投递）"
         );
     }
 
@@ -572,5 +799,129 @@ mod tests {
             queue_id_to_delay_level(delay_level_to_queue_id(5)),
             5
         );
+    }
+
+    /// Java parseDelayLevel 232-262 行：任一 token 非法 → 整体 false；
+    /// 已写入的条目与 maxDelayLevel 保留（原文顺序的自然结果）。
+    #[test]
+    fn parse_delay_level_fails_fast_on_illegal_token() {
+        // 未知单位：level1 已写入、max=1 已推进，随后整体 false
+        let svc = ScheduleMessageService::new("1s 5x 10s");
+        assert_eq!(svc.max_delay_level(), 2, "失败点 level=2 先推进 max");
+        assert_eq!(svc.delay_level_millis(1), Some(1000), "失败前条目保留");
+        assert_eq!(svc.delay_level_millis(2), None);
+        assert_eq!(svc.delay_level_millis(3), None);
+        // 非法数字：同上（level2 推进 max 后 false）
+        let svc2 = ScheduleMessageService::new("1s abz");
+        assert_eq!(svc2.max_delay_level(), 2);
+        assert_eq!(svc2.delay_level_millis(1), Some(1000));
+        // 空 token（连续空格）：substring 即抛，max 不推进
+        let svc3 = ScheduleMessageService::new("1s  5s");
+        assert_eq!(svc3.max_delay_level(), 1, "空 token 在 max 推进前抛");
+        assert_eq!(svc3.delay_level_millis(1), Some(1000));
+        // 空串：split 得 [""]，首 token 即抛
+        let svc4 = ScheduleMessageService::new("");
+        assert_eq!(svc4.max_delay_level(), 0);
+    }
+
+    /// Java ConfigManager.load/loadBak：delayOffset.json 缺失（首启）→ 空表 true；
+    /// 存在 → 恢复 offsetTable；损坏 → .bak 回退。
+    #[test]
+    fn load_missing_file_gives_empty_table_true() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_sched_missing");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        svc.set_store_root_dir(dir.clone());
+        assert!(svc.load(), "缺文件首启必须 true");
+        assert_eq!(svc.get_offset(1), 0, "空表");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// persist → 新实例 load：offsetTable 落盘恢复（delayOffset.json 金子）。
+    #[test]
+    fn persist_and_load_roundtrip() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_sched_rt");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        svc.set_store_root_dir(dir.clone());
+        svc.update_offset(1, 100);
+        svc.update_offset(18, 7);
+        assert!(svc.persist());
+        // 金子：{"offsetTable":{"1":100,"18":7}}（键升序）
+        let raw = std::fs::read_to_string(dir.join("config").join("delayOffset.json")).unwrap();
+        assert_eq!(raw, "{\"offsetTable\":{\"1\":100,\"18\":7}}");
+        // 新实例 load 恢复
+        let mut svc2 = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        svc2.set_store_root_dir(dir.clone());
+        assert!(svc2.load());
+        assert_eq!(svc2.get_offset(1), 100);
+        assert_eq!(svc2.get_offset(18), 7);
+        assert_eq!(svc2.get_offset(2), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 主文件损坏 → .bak 回退；.bak 也坏 → false。
+    #[test]
+    fn load_corrupt_falls_back_to_bak() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_sched_bak");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("config").join("delayOffset.json"), "{broken").unwrap();
+        std::fs::write(
+            dir.join("config").join("delayOffset.json.bak"),
+            "{\"offsetTable\":{\"3\":42}}",
+        )
+        .unwrap();
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        svc.set_store_root_dir(dir.clone());
+        assert!(svc.load(), ".bak 回退成功");
+        assert_eq!(svc.get_offset(3), 42);
+        // .bak 同样损坏 → false
+        std::fs::write(dir.join("config").join("delayOffset.json.bak"), "xx").unwrap();
+        let mut svc2 = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        svc2.set_store_root_dir(dir.clone());
+        assert!(!svc2.load(), ".bak 也坏必须 false");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Java correctDelayOffset 177-207 行：越界钳位到 [min,max]；
+    /// offset 缺失 / CQ 不存在 → continue。
+    #[test]
+    fn correct_delay_offset_clamps_to_queue_bounds() {
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        svc.update_offset(1, 5); // CQ=[10,20] → 钳到 10
+        svc.update_offset(2, 99); // CQ=[10,20] → 钳到 20
+        svc.update_offset(3, 15); // 范围内 → 不动
+        svc.update_offset(5, 7); // CQ 不存在 → 跳过
+                                             // level 4 无 offset → 跳过
+        assert!(svc.correct_delay_offset(|queue_id| {
+            match queue_id {
+                0 | 1 | 2 => Some((10, 20)),
+                _ => None, // CQ 不存在
+            }
+        }));
+        assert_eq!(svc.get_offset(1), 10);
+        assert_eq!(svc.get_offset(2), 20);
+        assert_eq!(svc.get_offset(3), 15);
+        assert_eq!(svc.get_offset(5), 7);
+    }
+
+    /// maybe_persist 节流：10s 内只落一次；root 未装配恒 false。
+    #[test]
+    fn maybe_persist_throttles_to_10s() {
+        let mut bare = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        assert!(!bare.maybe_persist(20_000), "root 未装配跳过");
+        let dir = std::env::temp_dir().join("arookieofc_mq_sched_thr");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        svc.set_store_root_dir(dir.clone());
+        svc.update_offset(1, 3);
+        assert!(svc.maybe_persist(10_000), "首次达阈落盘");
+        svc.update_offset(1, 4);
+        assert!(!svc.maybe_persist(15_000), "5s 后节流跳过");
+        assert!(svc.maybe_persist(20_000), "10s 后再次落盘");
+        let raw = std::fs::read_to_string(dir.join("config").join("delayOffset.json")).unwrap();
+        assert_eq!(raw, "{\"offsetTable\":{\"1\":4}}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
