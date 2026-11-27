@@ -235,9 +235,29 @@ impl BrokerOuterAPI {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::namesrv::kvconfig::KVConfigManager;
     use crate::namesrv::processor::{namesrv_request_processor, NamesrvRequestContext};
     use std::sync::Arc;
     use crate::namesrv::route::RouteInfoManager;
+
+    /// 测试 ctx（kv 落盘走独占 temp 文件，互不干扰）。
+    fn test_ctx() -> NamesrvRequestContext {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "arookieofcMQ-kvctx-outer-{}-{}.json",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_file(&p);
+        NamesrvRequestContext {
+            route_info_manager: Arc::new(RouteInfoManager::new()),
+            kv_config_manager: Arc::new(KVConfigManager::new(
+                p.to_string_lossy().into_owned(),
+            )),
+        }
+    }
 
     /// 协议级联测（不起 TCP）：BrokerOuterAPI 构造的请求被
     /// namesrv 处理器正确消费——两侧 extFields 契约一致。
@@ -254,9 +274,7 @@ mod tests {
         request.set_ext_field("brokerId", "0");
         request.set_ext_field("topicConfigList", "TopicTest:4:4,OrderTopic:2:2");
 
-        let ctx = NamesrvRequestContext {
-            route_info_manager: Arc::new(RouteInfoManager::new()),
-        };
+        let ctx = test_ctx();
         let resp = namesrv_request_processor(&ctx, &request);
         assert_eq!(resp.code, ResponseCode::Success as i32);
 
@@ -286,9 +304,7 @@ mod tests {
         request.set_ext_field("brokerId", "0");
         request.body = Some(dv.encode());
 
-        let ctx = NamesrvRequestContext {
-            route_info_manager: Arc::new(RouteInfoManager::new()),
-        };
+        let ctx = test_ctx();
         // 未注册过的 broker → changed=true（Java: prev==null）
         let resp = namesrv_request_processor(&ctx, &request);
         assert_eq!(resp.code, ResponseCode::Success as i32);

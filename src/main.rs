@@ -43,11 +43,19 @@ fn main() {
     // ========== 1. NameServer（Java: NamesrvStartup → NamesrvController）==========
     let namesrv = RemotingServer::bind("127.0.0.1:9876").expect("端口 9876 绑定失败");
     let namesrv = Arc::new(namesrv);
-    // Java: namesrvController.routeInfoManager（processor 与 housekeeping 共享）
+    // Java: namesrvController.routeInfoManager / kvConfigManager（processor 与 housekeeping 共享）
     let route_manager = Arc::new(RouteInfoManager::new());
+    // Java: NamesrvController#initialize 内 kvConfigManager.load()；
+    // KVConfigManager::new 只存路径（对齐 NamesrvConfig#getKvConfigPath），
+    // 此处显式 load（对齐 initialize；缺文件 warn 后空表运行）。
+    let kv_manager = Arc::new(arookieofcMQ::namesrv::kvconfig::KVConfigManager::new(
+        "namesrv-kvconfig.json",
+    ));
+    kv_manager.load();
     {
         let ctx = Arc::new(NamesrvRequestContext {
             route_info_manager: route_manager.clone(),
+            kv_config_manager: kv_manager.clone(),
         });
         // Java: namesrvController.getRemotingServer().registerProcessor(
         //       RequestCode.REGISTER_BROKER / GET_ROUTEINFO_BY_TOPIC, processor)
@@ -380,5 +388,6 @@ fn main() {
 
     // ---- 清理（Java: shutdown 钩子; 服务器线程因 accept 循环不返回, 进程直接退出）----
     let _ = std::fs::remove_dir_all(store_dir);
+    let _ = std::fs::remove_file("namesrv-kvconfig.json");
     println!("\n✨ 三角色全链路演示完成（client → namesrv 路由 → broker → 协议帧 → processor → store → 拉回）");
 }
