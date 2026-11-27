@@ -16,9 +16,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::commit_log::{CommitLog, MessageStoreConfig};
+use super::commit_log::{CommitLog, MessageStoreConfig, PutMessageStatus};
 use super::consume_queue::ConsumeQueue;
-use super::schedule::ScheduleMessageService;
+use super::schedule::{
+    delay_level_to_queue_id, DeliverOnceOutcome, ScheduleMessageService,
+};
 use crate::common::message::{MessageDecoder, MessageExt, MessageExtBrokerInner};
 
 // ---------------------------------------------------------------------------
@@ -67,16 +69,18 @@ pub struct DefaultMessageStore {
     /// 分发游标（Java: ReputMessageService#reputFromOffset）
     reput_from_offset: Mutex<i64>,
     /// Java: scheduleMessageService —— dispatch 的延迟消息 tagsCode
-    /// 改写与投递线程共用同一延迟级别表。
-    pub schedule_message_service: ScheduleMessageService,
+    /// 改写与投递线程共用同一延迟级别表；Mutex 对应 Java 的
+    /// ConcurrentHashMap 内部并发（投递线程与请求线程共享）。
+    pub schedule_message_service: Mutex<ScheduleMessageService>,
 }
 
 impl DefaultMessageStore {
     /// Java: new DefaultMessageStore(config, ...)
     pub fn new(config: MessageStoreConfig) -> Self {
         let commit_log = CommitLog::new(config.clone());
-        let schedule_message_service =
-            ScheduleMessageService::new(crate::store::schedule::DEFAULT_MESSAGE_DELAY_LEVEL);
+        let schedule_message_service = Mutex::new(ScheduleMessageService::new(
+            crate::store::schedule::DEFAULT_MESSAGE_DELAY_LEVEL,
+        ));
         Self {
             config,
             commit_log,
@@ -221,14 +225,14 @@ impl DefaultMessageStore {
                             .get(crate::common::message::message_const::PROPERTY_DELAY_TIME_LEVEL)
                         {
                             if let Ok(mut level) = t.parse::<i32>() {
-                                let max_level = self.schedule_message_service.max_delay_level();
+                                let svc = self.schedule_message_service.lock().unwrap();
+                                let max_level = svc.max_delay_level();
                                 if level > max_level {
                                     level = max_level;
                                 }
                                 if level > 0 {
-                                    tags_code = self
-                                        .schedule_message_service
-                                        .compute_deliver_timestamp(level, msg.store_timestamp);
+                                    tags_code =
+                                        svc.compute_deliver_timestamp(level, msg.store_timestamp);
                                 }
                             }
                         }
@@ -254,6 +258,52 @@ impl DefaultMessageStore {
             }
         }
         *reput = (*reput).max(pos).min(max);
+    }
+
+    /// Java: `DeliverDelayedMessageTimerTask#executeOnTimeup` 的真实 store 驱动。
+    ///
+    /// 对应 Java 调用链（ScheduleMessageService 302-355 行）：
+    /// `defaultMessageStore.findConsumeQueue(RMQ_SYS_SCHEDULE_TOPIC,
+    /// delayLevel2QueueId(delayLevel))` 取索引 → `getIndexBuffer(offset)`
+    /// 读 (commitLogOffset, size, tagsCode) → `lookMessageByOffset` 回读
+    /// 消息 → 到期 `messageTimeup` + `writeMessageStore.putMessage`。
+    ///
+    /// 由投递线程调用（Java: 每个 level 一个 `DeliverDelayedMessageTimerTask`；
+    /// 返回的 `next_delay_millis` 即 `timer.schedule(task, delay)` 的参数）。
+    /// 写闭包只做 `commit_log.put_message`；投递出的 RealTopic 消息在
+    /// `deliver_once` 返回、锁释放后由一次 `dispatch_commit_log` 统一分发
+    /// （Java: reput 线程随后分发；std-only 同步 stand-in。分开两步是为避免
+    /// `dispatch` 内部再次锁延迟表导致的自锁）。
+    pub fn deliver_delayed_for_level(
+        &self,
+        delay_level: i32,
+        now_millis: i64,
+    ) -> DeliverOnceOutcome {
+        use crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC;
+
+        let queue_id = delay_level_to_queue_id(delay_level);
+        let cq = self.find_consume_queue(RMQ_SYS_SCHEDULE_TOPIC, queue_id);
+        let outcome = {
+            let mut svc = self.schedule_message_service.lock().unwrap();
+            svc.deliver_once(
+                delay_level,
+                now_millis,
+                |queue_offset| {
+                    let (phys_offset, _size, tags_code) =
+                        cq.lock().unwrap().get_index_buffer(queue_offset)?;
+                    let msg = self.commit_log.get_message(phys_offset);
+                    Some((phys_offset, tags_code, msg))
+                },
+                |inner| {
+                    let mut restored = inner.clone();
+                    self.commit_log.put_message(&mut restored).status
+                        == PutMessageStatus::Ok
+                },
+            )
+        };
+        // Java: reput 线程随后分发；幂等、无新消息时是空转。
+        self.dispatch_commit_log();
+        outcome
     }
 
     /// Java: getMessage(group, topic, queueId, offset, maxMsgNums) → GetMessageResult
@@ -446,7 +496,7 @@ mod tests {
         let entries = vec![Some((0i64, deliver_ts, Some(msg_ext.clone()))), None];
         let mut it = entries.into_iter();
         let mut written = Vec::new();
-        let next = svc.deliver_once(
+        let outcome = svc.deliver_once(
             1,
             deliver_ts, // now = deliverTimestamp → countdown = 0 到期
             |_off| it.next().flatten(),
@@ -461,7 +511,7 @@ mod tests {
                     == crate::store::commit_log::PutMessageStatus::Ok
             },
         );
-        assert_eq!(next, 1, "投递一条推进 offset");
+        assert_eq!(outcome.next_offset, 1, "投递一条推进 offset");
         assert_eq!(written.len(), 1);
         assert_eq!(written[0], ("RealTopic".to_string(), 3), "还原真实 topic/queueId");
 
@@ -471,6 +521,56 @@ mod tests {
         assert_eq!(result.status, GetMessageStatus::Found);
         assert_eq!(result.msg_found_list.len(), 1, "投递回写的一条");
         assert_eq!(result.msg_found_list[0].message.body, b"delayed-body");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `deliver_delayed_for_level` 真实驱动：写延迟消息 → dispatch →
+    /// 未到期时 outcome 要求等待 → 到期时刻再调一次 → RealTopic 可拉取。
+    /// （Java: DeliverDelayedMessageTimerTask countdown>0 重排 / 到期投递）
+    #[test]
+    fn deliver_delayed_for_level_drives_real_store() {
+        use crate::common::message::now_millis;
+
+        let (store, dir) = store("delay_drive");
+        let mut m = inner_msg("RealTopic", 3, b"driven-body");
+        m.message_ext.message.set_delay_time_level(1); // 1s 级
+        store.put_message(&mut m);
+        store.dispatch_commit_log();
+
+        // 未到期：刚写入即扫，countdown≈1000 → 不投递
+        let early = store.deliver_delayed_for_level(1, now_millis());
+        assert_eq!(early.next_offset, 0, "未到期停在 offset 0");
+        assert!(
+            early.next_delay_millis > 0 && early.next_delay_millis <= 1000,
+            "重排等待 countdown，实得 {}",
+            early.next_delay_millis
+        );
+        let not_yet = store.get_message("RealTopic", 3, 0, 10);
+        assert_eq!(
+            not_yet.status,
+            GetMessageStatus::NoMessageInQueue,
+            "未到期真实 topic 仍为空"
+        );
+
+        // 到期：投递时间戳取自 SCHEDULE 索引 tagsCode 槽
+        let sched_cq = store.find_consume_queue(
+            crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC,
+            0,
+        );
+        let deliver_ts = sched_cq
+            .lock()
+            .unwrap()
+            .get_index_buffer(0)
+            .expect("SCHEDULE 索引必须存在")
+            .2;
+        let due = store.deliver_delayed_for_level(1, deliver_ts);
+        assert_eq!(due.next_offset, 1, "到期投递推进");
+        assert_eq!(due.next_delay_millis, 100, "扫尽 → DELAY_FOR_A_WHILE");
+
+        let result = store.get_message("RealTopic", 3, 0, 10);
+        assert_eq!(result.status, GetMessageStatus::Found);
+        assert_eq!(result.msg_found_list.len(), 1);
+        assert_eq!(result.msg_found_list[0].message.body, b"driven-body");
         let _ = std::fs::remove_dir_all(dir);
     }
 
