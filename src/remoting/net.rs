@@ -79,7 +79,8 @@ pub const CLIENT_ASYNC_PERMITS: usize = 65535;
 /// 偏差注记（C1 复核，仍准确）：B1 注记"无 SemaphoreAsync、无界线程"中
 /// "无界线程"指 per-call 线程模型（std-only 无 netty eventLoop，已知前提）；
 /// 本轮补齐许可门后，排队有界（async/oneway 双门），回调队列仍为无界 mpsc
-///（见 `CallbackExecutor` 文档）。
+///（见 `CallbackExecutor` 文档）。另：`Condvar::notify_one` 唤醒顺序实现定义，
+/// 非 Java fair-semaphore 严格 FIFO——仅高争用排队顺序可观测，常规语义等价。
 pub struct Semaphore {
     state: Mutex<usize>,
     cvar: Condvar,
