@@ -737,8 +737,10 @@ impl HaClient {
             if !append(frame.master_offset, &body) {
                 return Ok(());
             }
-            // Java: 每批分发后上报新位点。
-            stream.write_all(&encode_slave_report(frame.master_offset + len as i64))?;
+            // Java 原文：HAConnection$ReadSocketService#run → dispatchReadRequest 后上报 slaveOffset
+            //（canonical 4.9.2，masterOffset+size 累加段）：Java long 加法按 JLS §15.18.2 恒回绕，
+            // 永不抛异常；Rust debug 下裸 i64 加法在 MAX+1 时 panic，故用 wrapping_add 对齐 Java。
+            stream.write_all(&encode_slave_report(frame.master_offset.wrapping_add(len as i64)))?;
             stream.flush()?;
         }
     }
@@ -1045,5 +1047,20 @@ mod tests {
         handle.join().unwrap();
         svc.shutdown();
         assert_eq!(*received.lock().unwrap(), payload);
+    }
+
+    /// 整数溢出回归：master_offset=i64::MAX + len=1 回绕为 i64::MIN，不断言 panic。
+    /// Java 原文：HAConnection$ReadSocketService#run 上报累加（canonical 4.9.2）按 JLS §15.18.2
+    /// long 恒回绕；Rust 侧须用 wrapping_add 对齐，MAX+1 回绕 MIN 且编码往返一致。
+    #[test]
+    fn slave_report_offset_wrapping_add_matches_java() {
+        // 与 serve 内上报行表达式逐字同形：frame.master_offset.wrapping_add(len as i64)。
+        let master_offset = i64::MAX;
+        let len = 1usize;
+        let next = master_offset.wrapping_add(len as i64);
+        assert_eq!(next, i64::MIN, "须与 Java long 回绕一致");
+        let bytes = encode_slave_report(next);
+        assert_eq!(&bytes, &i64::MIN.to_be_bytes());
+        assert_eq!(decode_slave_report(&bytes), Some(i64::MIN));
     }
 }

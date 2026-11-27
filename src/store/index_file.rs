@@ -20,7 +20,7 @@
 //!   +32 hashSlotCount    i32（= hashSlotNum）
 //!   +36 indexCount       i32（已写条目数）
 //! 槽数组（hashSlotNum × 4 字节 i32，0 = INVALID_INDEX = 空）：
-//!   slotAbs = 40 + (keyHash % hashSlotNum) * 4，存最新条目号（0-based）
+//!   slotAbs = 40 + (keyHash % hashSlotNum) * 4，存最新条目号（1-based；0 恒为空）
 //! 条目数组（indexNum × 20 字节）：
 //!   +0  keyHash    i32（indexKeyHashMethod(topic#key)，Java String.hashCode→非负化）
 //!   +4  phyOffset  i64（commitlog 物理偏移）
@@ -161,17 +161,22 @@ impl IndexFile {
         f.set_begin_phy_offset(begin_phy_offset);
         f.set_end_phy_offset(begin_phy_offset);
         f.set_hash_slot_count(hash_slot_num as i32);
-        f.set_index_count(0);
+        // Java 正本：`IndexHeader#indexCount = new AtomicInteger(1)`
+        //（release-4.9.2 store/index/IndexHeader.java 构造器；0 = INVALID_INDEX 恒为空，
+        // 首个有效条目号为 1，putKey 先写当前 tally 再 inc）。
+        f.set_index_count(1);
         f
     }
 
     /// Java: `new IndexFile(...)` 已存在分支（按头恢复；此处由调用方传入
     /// 已落盘的逐字节镜像，长度须与槽数/条目数自洽）。
+    /// Java 正本恢复语义：`IndexHeader#load` 若 `indexCount <= 0` 则钳回 1
+    ///（release-4.9.2 store/index/IndexHeader.java load 方法；空镜像/旧盘 0 值打开后首条仍写 1 号位）。
     pub fn open(
         file_name: &str,
         hash_slot_num: usize,
         index_num: usize,
-        image: Vec<u8>,
+        mut image: Vec<u8>,
     ) -> Result<Self, String> {
         let expect = Self::file_total_size(hash_slot_num, index_num);
         if image.len() != expect {
@@ -182,6 +187,12 @@ impl IndexFile {
                 hash_slot_num,
                 index_num
             ));
+        }
+        let count =
+            i32::from_be_bytes(image[INDEX_COUNT_POS..INDEX_COUNT_POS + 4].try_into().unwrap());
+        if count <= 0 {
+            image[INDEX_COUNT_POS..INDEX_COUNT_POS + 4]
+                .copy_from_slice(&1i32.to_be_bytes());
         }
         Ok(Self {
             file_name: file_name.to_string(),
@@ -309,14 +320,14 @@ impl IndexFile {
     }
 
     /// Java: `IndexFile#putKey(key, phyOffset, storeTimestamp)`
-    ///（canonical IndexFile.java）：
+    ///（release-4.9.2 store/index/IndexFile.java putKey 方法）：
     /// 槽值校验（`<=INVALID` 或 `>indexCount` 置无效）→ 秒级 timeDiff →
-    /// 首条回填 beginTimestamp → 槽写当前号 → 条目写
+    /// 首条回填 beginTimestamp → 槽写当前 tally → 条目写
     /// `(keyHash, phyOffset, timeDiff, prevSlot)` → endPhyOffset/endTimestamp
     /// 取大 → indexCount++。满回 false（调用方轮转）。
     ///
-    /// Java 一致的边界：首条目的槽值恒为 0（= INVALID_INDEX），故文件首条
-    /// 经 query 不可达（槽 0 被视为空；`query_offset` 守卫复刻此行为）。
+    /// Java 正本边界：indexCount 初值 1，先写后 inc，故首条槽值/条目号恒为 1
+    ///（0 = INVALID_INDEX 恒为空；`queryOffset` 的 `indexCount<=1` 守卫仅拒空文件）。
     pub fn put_key(&mut self, key: &str, phy_offset: i64, store_timestamp: i64) -> bool {
         if self.index_count() < self.index_num {
             let key_hash = index_key_hash_method(key);
@@ -331,7 +342,9 @@ impl IndexFile {
             let mut time_diff = store_timestamp - self.begin_timestamp();
             time_diff /= 1000;
 
-            if self.index_count() == 0 {
+            // Java 正本：`IndexFile#putKey` 首条判定为 `indexCount == 1`
+            //（release-4.9.2 store/index/IndexFile.java putKey 方法；初值 1，下同）。
+            if self.index_count() == 1 {
                 self.set_begin_timestamp(store_timestamp);
             }
 
@@ -625,7 +638,9 @@ mod tests {
         assert_eq!(be64(16), 100, "beginPhyOffset @16");
         assert_eq!(be64(24), 100, "endPhyOffset @24");
         assert_eq!(be32(32), 8, "hashSlotCount @32");
-        assert_eq!(be32(36), 0, "indexCount @36");
+        // Java 正本：`IndexHeader#indexCount` 初值 1
+        //（release-4.9.2 store/index/IndexHeader.java 构造器 `new AtomicInteger(1)`）。
+        assert_eq!(be32(36), 1, "indexCount @36");
         // 槽 0 位置 = 40；条目 0 位置 = 40 + 8*4 = 72。
         assert_eq!(f.slot_abs_pos(0), 40);
         assert_eq!(f.index_abs_pos(0), 72);
@@ -651,8 +666,10 @@ mod tests {
         assert_eq!(i32::MIN.wrapping_abs() < 0, true);
     }
 
-    /// putKey 槽链布线：首条槽值恒 0（Java 一致，= INVALID）；次条同槽时
-    /// 槽指最新号、条目 prev 回指；query 的 indexCount<=1/槽无效守卫复刻。
+    /// putKey 槽链布线（Java 正本 1 基：`IndexHeader#indexCount` 初值 1，
+    /// release-4.9.2 store/index/IndexHeader.java 构造器；`IndexFile#putKey` 先写后 inc）：
+    /// 首条槽值/条目号恒为 1，次条同槽时槽指最新号、条目 prev 回指；
+    /// query 的 `indexCount<=1` 守卫仅拒空文件（`IndexFile#queryOffset` 方法）。
     #[test]
     fn slot_chain_wiring_matches_java() {
         // 文件 beginTimestamp 预置为首条 ts（Java 首条 putKey 回填同值；
@@ -662,37 +679,39 @@ mod tests {
         let slot = (h as usize) % 8;
 
         assert!(f.put_key("T#k", 10, 5000));
-        assert_eq!(f.read_slot(slot), 0, "首条槽值恒 0（Java 一致）");
-        assert_eq!(f.read_entry(0), (h, 10, 0, 0));
+        assert_eq!(f.read_slot(slot), 1, "首条槽值恒 1（Java 正本 1 基）");
+        assert_eq!(f.read_entry(1), (h, 10, 0, 0));
         assert_eq!(f.begin_timestamp(), 5000, "首条回填 beginTimestamp");
-        // 单条时 query 为空（Java `indexCount <= 1` 守卫）。
-        assert!(f.query_offset("T", "k", 10, 0, i64::MAX).phy_offsets.is_empty());
+        // 单条时 query 即命中（count=2，`indexCount<=1` 守卫仅拒空文件）。
+        let one = f.query_offset("T", "k", 10, 0, i64::MAX);
+        assert_eq!(one.phy_offsets, vec![10]);
 
         assert!(f.put_key("T#k", 20, 6000));
-        assert_eq!(f.read_slot(slot), 1, "槽指最新条目号");
-        assert_eq!(f.read_entry(1), (h, 20, 1, 0), "timeDiff 秒级 + prev 指旧槽值");
-        // 首条被 0 槽值遮蔽：仅次条可达（Java 一致）。
+        assert_eq!(f.read_slot(slot), 2, "槽指最新条目号");
+        assert_eq!(f.read_entry(2), (h, 20, 1, 1), "timeDiff 秒级 + prev 指旧槽值");
+        // 两条 newest-first 全可达。
         let got = f.query_offset("T", "k", 10, 0, i64::MAX);
-        assert_eq!(got.phy_offsets, vec![20]);
+        assert_eq!(got.phy_offsets, vec![20, 10]);
         assert_eq!(got.index_last_update_timestamp, 6000);
         assert_eq!(got.index_last_update_phyoffset, 20);
     }
 
-    /// 时间范围扫描 newest-first；maxNum 截断；越界返回空。
+    /// 时间范围扫描 newest-first；maxNum 截断；越界返回空（Java 正本 1 基，
+    /// release-4.9.2 store/index/IndexFile.java queryOffset 方法；首条可达）。
     #[test]
     fn query_time_range_scan_newest_first() {
         let mut f = IndexFile::create("scan", 8, 16, 0, 1000);
-        // 首条 ts 即文件 begin；后续 ts 递增（entry0 注定被遮蔽，见上）。
+        // 首条 ts 即文件 begin；后续 ts 递增（1 基下四条全可达）。
         for (i, ts) in [1000i64, 2000, 3000, 4000].iter().enumerate() {
             assert!(f.put_key("T#k", (i + 1) as i64, *ts));
         }
         let all = f.query_offset("T", "k", 100, 0, i64::MAX);
-        assert_eq!(all.phy_offsets, vec![4, 3, 2], "newest-first，首条不可达");
+        assert_eq!(all.phy_offsets, vec![4, 3, 2, 1], "newest-first，四条全可达");
         let one = f.query_offset("T", "k", 1, 0, i64::MAX);
         assert_eq!(one.phy_offsets, vec![4]);
         let mid = f.query_offset("T", "k", 100, 2500, 3500);
         assert_eq!(mid.phy_offsets, vec![3]);
-        assert!(f.query_offset("T", "k", 100, 0, 1500).phy_offsets.is_empty());
+        assert!(f.query_offset("T", "k", 100, 0, 1500).phy_offsets == vec![1]);
         assert!(f.query_offset("T", "other", 100, 0, i64::MAX).phy_offsets.is_empty());
         assert!(f.query_offset("T", "k", 0, 0, i64::MAX).phy_offsets.is_empty());
     }
@@ -710,12 +729,11 @@ mod tests {
         assert!(!f.is_write_full());
     }
 
-    /// build_index：uniq 先行、KEYS 按单空格切分、`topic#key` 组合；空串跳过。
+    /// build_index：uniq 先行、KEYS 按单空格切分、`topic#key` 组合；空串跳过
+    ///（Java 正本 1 基下首条可达，无需牺牲首条目占位）。
     #[test]
     fn build_index_splits_keys_and_uniq() {
         let mut svc = IndexService::new("mem", 64, 256);
-        // 牺牲首条目（文件 entry0 经 query 不可达，Java 一致，见上）。
-        svc.build_index("T", Some("pad"), None, 5, 6000);
         svc.build_index("T", Some("k1 k2"), Some("U1"), 10, 7000);
         assert_eq!(svc.file_count(), 1);
         for key in ["k1", "k2", "U1"] {
@@ -731,12 +749,13 @@ mod tests {
         assert_eq!(svc.latest_file().unwrap().index_count(), n0);
     }
 
-    /// 文件写满轮转：新文件以前文件 end 水位为起点；跨文件 newest-first 归并。
+    /// 文件写满轮转：新文件以前文件 end 水位为起点；跨文件 newest-first 归并
+    ///（Java 正本 1 基：`isWriteFull` 为 `indexCount>=indexNum`，有效容量为 indexNum-1）。
     #[test]
     fn rotation_on_full_and_cross_file_merge() {
-        // index=3：file0 写入 a/b/c 后写满；"c" 再来两条触发轮转。
-        // 各断言 key 的被测条目恒不在文件 entry0（Java 遮蔽，见上）。
-        let mut svc = IndexService::new("mem", 16, 3);
+        // indexNum=4（有效容量 3）：file0 写入 a/b/c 后写满；"c" 再来两条触发轮转。
+        // 1 基下首条可达，无遮蔽。
+        let mut svc = IndexService::new("mem", 16, 4);
         svc.build_index("T", Some("a"), None, 10, 1000);
         svc.build_index("T", Some("b"), None, 20, 2000);
         svc.build_index("T", Some("c"), None, 30, 3000);
@@ -747,8 +766,8 @@ mod tests {
         assert_eq!(svc.file_count(), 2, "满后轮转新文件");
         assert_eq!(svc.files()[1].begin_phy_offset(), svc.files()[0].end_phy_offset());
         assert_eq!(svc.files()[0].end_timestamp(), 3000);
-        // 跨文件归并 newest-first：file1 的 c(50) 在前，file0 的 c(30) 在后。
-        assert_eq!(svc.query_message("T", "c", 32, 0, i64::MAX).phy_offsets, vec![50, 30]);
+        // 跨文件归并 newest-first：file1 的 c(50) 在前，file0 的 c(40)/c(30) 在后。
+        assert_eq!(svc.query_message("T", "c", 32, 0, i64::MAX).phy_offsets, vec![50, 40, 30]);
         // 时间不交叠的老文件被跳过/终止。
         assert!(svc.query_message("T", "c", 32, 6000, 9000).phy_offsets.is_empty());
     }

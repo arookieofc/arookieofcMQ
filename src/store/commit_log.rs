@@ -977,6 +977,13 @@ impl CommitLog {
                 super::schedule::delay_level_to_queue_id(level);
         }
 
+        // Java: CommitLog#putMessage 在 encode 前置 bodyCRC（CommitLog.java:594）：
+        //   msg.setBodyCRC(UtilAll.crc32(msg.getBody()))，UtilAll.java:241-253 掩码 0x7FFFFFFF；
+        // encode 侧仅透传 getBodyCRC（MessageDecoder.java:203-204），故须在此预设。
+        // 位置须在 tran/delay 改写之后、encode 之前；body_crc 为独立帧字段，不受 bytes_props 冻结影响。
+        inner.message_ext.body_crc =
+            crate::common::message::crc32(&inner.message_ext.message.body);
+
         let topic = inner.message_ext.message.topic.clone();
         let queue_id = inner.message_ext.queue_id;
 
@@ -1168,6 +1175,9 @@ impl CommitLog {
             ext.store_host = decoded.store_host;
             ext.reconsume_times = decoded.reconsume_times;
             ext.prepared_transaction_offset = decoded.prepared_transaction_offset;
+            // Java: MessageDecoder#decode 回填 bodyCRC（MessageDecoder.java:290-291）；
+            // encode 透传 getBodyCRC（MessageDecoder.java:203-204），读回须还原否则内存态恒 0。
+            ext.body_crc = decoded.body_crc;
             ext.message.properties = decoded.properties;
             return Some(ext);
         }
@@ -1219,6 +1229,34 @@ mod tests {
         assert_eq!(ext.message.body, b"payload-1");
         assert_eq!(ext.queue_offset, 0);
         assert_eq!(ext.message.topic, "TopicA");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java: `CommitLog#putMessage` 在 encode 前 `msg.setBodyCRC(UtilAll.crc32(body))`
+    ///（CommitLog.java:594；`UtilAll#crc32` 241-253 行，掩码 `0x7FFFFFFF`），`MessageDecoder#encode`
+    /// 仅透传 `getBodyCRC`（MessageDecoder.java:203-204），`#decode` 回填（290-291 行）。
+    /// 落盘帧 bodyCRC 在 8..12 字节（TOTALSIZE 0..4 + MAGIC 4..8 之后）；读回须还原，
+    /// 否则内存态恒 0，下游 `checkCRCOnRecover` 语义断裂。
+    #[test]
+    fn put_message_presets_body_crc_and_get_message_restores_it() {
+        let (cl, dir) = commit_log("body_crc");
+        let mut m = inner_msg("TopicA", 0, b"hello");
+        let result = cl.put_message(&mut m);
+        assert_eq!(result.status, PutMessageStatus::Ok);
+
+        let expect = crate::common::message::crc32(b"hello");
+        assert_ne!(expect, 0, "回归前提：crc32(b\"hello\") 非 0");
+        // 落盘帧 8..12 字节即 bodyCRC（BE），须已预置而非 0。
+        let files = cl.get_mapped_files();
+        let crc_bytes = files[0].read_bytes(8, 4).expect("帧头必须可读");
+        assert_eq!(
+            i32::from_be_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]),
+            expect,
+            "落盘帧 bodyCRC 须为 crc32(body)"
+        );
+        // 读回还原（decode 回填语义）。
+        let ext = cl.get_message(0).expect("message must exist");
+        assert_eq!(ext.body_crc, expect, "读回 body_crc 须还原落盘值");
         let _ = std::fs::remove_dir_all(dir);
     }
 
