@@ -12,5 +12,7 @@ pub const DEFAULT_TOPIC: &str = "TBW102";
 pub const RK_SYS_TOPIC_PREFIX: &str = "RMQ_SYS_";
 /// Java: MixAll.MASTER_ID —— brokerId 0 即 master（registerBroker / 选举）
 pub const MASTER_ID: i64 = 0;
+/// Java: `MixAll#CID_SYS_RMQ_TRANS` —— 事务回查/半消息转发系统消费组
+pub const CID_SYS_RMQ_TRANS: &str = "CID_RMQ_SYS_TRANS";
 /// 全局消费者空闲超时（毫秒）
 pub const DEFAULT_CONSUMER_TIMEOUT_MILLIS: i64 = 15 * 60 * 1000;

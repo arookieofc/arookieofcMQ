@@ -35,16 +35,41 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 pub const MESSAGE_MAGIC_CODE: i32 = 0xAABBCCDDu32 as i32; // 正常消息（Java int 字面量，最高位为 1）
 pub const BLANK_MAGIC_CODE: i32 = 0xBBCCDDEEu32 as i32; // 文件末尾空洞填充
 
-/// 系统标志位 —— 对齐 org.apache.rocketmq.store.MessageSysFlag（部分）
+/// 系统标志位 —— 1:1 对齐 `org.apache.rocketmq.common.sysflag.MessageSysFlag`
+/// （包路径以原文为准；旧注释误写 `store` 包已纠正）
+///
+/// Java 原文（2-bit 事务字段，高 2 位为事务类型）：
+/// ```java
+/// TRANSACTION_NOT_TYPE      = 0;
+/// TRANSACTION_PREPARED_TYPE = 0x1 << 2; // 4
+/// TRANSACTION_COMMIT_TYPE   = 0x2 << 2; // 8
+/// TRANSACTION_ROLLBACK_TYPE = 0x3 << 2; // 12
+/// TRANSACTION_VALUE_MASK    = 0x3 << 2; // 12
+/// ```
 pub mod message_sys_flag {
     pub const COMPRESS_FLAG: i32 = 1 << 0;
-    pub const MULTI_TAGS_FLAG: i32 = 1 << 9;
+    pub const MULTI_TAGS_FLAG: i32 = 0x1 << 1;
+    /// Java: `MessageSysFlag#TRANSACTION_NOT_TYPE`
     pub const TRANSACTION_NOT_TYPE: i32 = 0;
-    pub const TRANSACTION_PREPARED_TYPE: i32 = 1 << 2;
-    pub const TRANSACTION_COMMIT_TYPE: i32 = 1 << 3;
-    pub const TRANSACTION_ROLLBACK_TYPE: i32 = 1 << 4;
-    pub const TRANSACTION_FLAGS_MASK: i32 =
-        TRANSACTION_PREPARED_TYPE | TRANSACTION_ROLLBACK_TYPE | TRANSACTION_COMMIT_TYPE;
+    /// Java: `MessageSysFlag#TRANSACTION_PREPARED_TYPE` (`0x1 << 2`)
+    pub const TRANSACTION_PREPARED_TYPE: i32 = 0x1 << 2;
+    /// Java: `MessageSysFlag#TRANSACTION_COMMIT_TYPE` (`0x2 << 2`)
+    pub const TRANSACTION_COMMIT_TYPE: i32 = 0x2 << 2;
+    /// Java: `MessageSysFlag#TRANSACTION_ROLLBACK_TYPE` (`0x3 << 2`) ——
+    /// 同时充当 `get/resetTransactionValue` 的掩码（Java 无独立 MASK 常量）
+    pub const TRANSACTION_ROLLBACK_TYPE: i32 = 0x3 << 2;
+
+    /// Java: `MessageSysFlag#resetTransactionValue(sysFlag, type)` ——
+    /// `(sysFlag & (~TRANSACTION_ROLLBACK_TYPE)) | type`
+    pub fn reset_transaction_value(sys_flag: i32, tran_type: i32) -> i32 {
+        (sys_flag & (!TRANSACTION_ROLLBACK_TYPE)) | tran_type
+    }
+
+    /// Java: `MessageSysFlag#getTransactionValue(sysFlag)` ——
+    /// `sysFlag & TRANSACTION_ROLLBACK_TYPE`
+    pub fn get_transaction_value(sys_flag: i32) -> i32 {
+        sys_flag & TRANSACTION_ROLLBACK_TYPE
+    }
 }
 
 /// 消息属性 Key —— 对齐 org.apache.rocketmq.common.message.MessageConst（部分）
@@ -64,10 +89,21 @@ pub mod message_const {
     pub const PROPERTY_TAGS: &str = "TAGS";
     pub const PROPERTY_WAIT_STORE_MSG_OK: &str = "WAIT";
     pub const PROPERTY_DELAY_MESSAGE: &str = "DELAY_MESSAGE";
-    /// Java: MessageConst.PROPERTY_REAL_TOPIC —— 延迟消息备份原 topic
+    /// Java: MessageConst.PROPERTY_REAL_TOPIC —— 延迟/事务消息备份原 topic
     pub const PROPERTY_REAL_TOPIC: &str = "REAL_TOPIC";
-    /// Java: MessageConst.PROPERTY_REAL_QUEUE_ID —— 延迟消息备份原 queueId
+    /// Java: MessageConst.PROPERTY_REAL_QUEUE_ID —— 延迟/事务消息备份原 queueId
     pub const PROPERTY_REAL_QUEUE_ID: &str = "REAL_QID";
+    /// Java: `Message#transactionId` 为内存字段（`EndTransactionProcessor`
+    /// `setTransactionId(UNIQ_KEY 属性)`），从不序列化进 CommitLog；
+    /// `MessageConst` 原文无 `PROPERTY_TRANSACTION_ID` 常量（`__transactionId__`
+    /// 字面量只出现在生产者本地副本），此处不设属性 key，字段见 `MessageExt#transaction_id`。
+    /// Java: `MessageConst#PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET`
+    pub const PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET: &str = "TRAN_PREPARED_QUEUE_OFFSET";
+    /// Java: `MessageConst#PROPERTY_TRANSACTION_CHECK_TIMES`
+    pub const PROPERTY_TRANSACTION_CHECK_TIMES: &str = "TRANSACTION_CHECK_TIMES";
+    /// Java: `MessageConst#PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX`
+    /// （回查 `putBackHalfMsgQueue` debug 日志打印用，本项目无日志框架，仅保留常量）
+    pub const PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX: &str = "UNIQ_CLIENT_MESSAGE_ID_KEYIDX";
 }
 
 // ---------------------------------------------------------------------------
@@ -144,6 +180,9 @@ pub struct MessageExt {
     pub store_host: SocketAddrV4,
     pub reconsume_times: i32,
     pub prepared_transaction_offset: i64,
+    /// Java: `Message#transactionId` —— 内存字段（`setTransactionId`），
+    /// 从不参与 `MessageDecoder#encode` 序列化（CommitLog 字节无此项）。
+    pub transaction_id: Option<String>,
 }
 
 impl MessageExt {
@@ -160,6 +199,7 @@ impl MessageExt {
             store_host: born_host,
             reconsume_times: 0,
             prepared_transaction_offset: 0,
+            transaction_id: None,
         }
     }
 }

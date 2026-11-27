@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::common::message::{
-    message_const, MessageDecoder, MessageExt, MessageExtBrokerInner,
+    message_const, message_sys_flag, MessageDecoder, MessageExt, MessageExtBrokerInner,
 };
 use super::mapped_file::AppendMessageStatus;
 use super::mapped_file_queue::MappedFileQueue;
@@ -25,6 +25,9 @@ pub struct MessageStoreConfig {
     pub mapped_file_size_consume_queue: usize,
     /// Java: maxMessageSize = 1024 * 1024 * 4（MessageStoreConfig 原文默认 4MB）
     pub max_message_size: usize,
+    /// Java: `fileReservedTime = 72`（小时）—— 回查 `needSkip` 用
+    /// （`born 距今 > fileReservedTime*3600*1000ms` 的半消息直接跳过）
+    pub file_reserved_time: i64,
     /// 存储根目录
     pub store_path_root_dir: PathBuf,
 }
@@ -35,6 +38,7 @@ impl Default for MessageStoreConfig {
             mapped_file_size_commit_log: 1024 * 1024 * 1024,
             mapped_file_size_consume_queue: 300_000,
             max_message_size: 1024 * 1024 * 4,
+            file_reserved_time: 72,
             store_path_root_dir: PathBuf::from("store"),
         }
     }
@@ -71,6 +75,10 @@ pub enum PutMessageStatus {
 pub struct PutMessageResult {
     pub status: PutMessageStatus,
     pub wrote_offset: i64,
+    /// Java: `AppendMessageResult#logicsOffset` —— 本条消息的队列逻辑偏移
+    /// （send 响应头 `queueOffset` / 事务 `tranStateTableOffset` 即此值；
+    /// 失败路径为 -1；PREPARED/ROLLBACK 直写按 doAppend 恒 0）。
+    pub queue_offset: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -188,7 +196,33 @@ impl CommitLog {
 
     /// Java: CommitLog#putMessage(MessageExtBrokerInner)
     pub fn put_message(&self, inner: &mut MessageExtBrokerInner) -> PutMessageResult {
-        // Java: asyncPutMessage 的 Delay Delivery 改写（4.9.2 原文 605-620 行）：
+        // Java: asyncPutMessage 的 tranType 判定（原文 603 行）—— 本函数内
+        // 延迟改写与 doAppend 的 queueOffset 分支共用此前缀 sysFlag。
+        let tran_type =
+            message_sys_flag::get_transaction_value(inner.message_ext.sys_flag);
+        // Java: 事务半消息改写。Java 原生链路是 SendMessageProcessor 按
+        // `TRAN_MSG` 属性路由 → `prepareMessage` → bridge 内显式
+        // `parseHalfMessageInner`；CommitLog 本体不做改写。此处为直接
+        // `put_message` 的事务消息保留同一语义：`TRAN_MSG=true` 且尚未进
+        // half topic 即改写（half-topic 守卫保证 bridge 已改写过的幂等，
+        // 不会覆盖 REAL_TOPIC/REAL_QID）。
+        // 不变量：commit 终态消息由调用方清除 TRAN_MSG（EndTransaction
+        // 136 行），故此处不会误伤 COMMIT 消息。
+        let is_trans_half = inner
+            .message_ext
+            .message
+            .properties
+            .get(message_const::PROPERTY_TRANSACTION_PREPARED)
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+            && inner.message_ext.message.topic
+                != super::transaction::build_half_topic();
+        if is_trans_half {
+            super::transaction::TransactionalMessageBridge::parse_half_message_inner(inner);
+        }
+        // Java: asyncPutMessage 的 Delay Delivery 改写（4.9.2 原文 603-623 行）：
+        // 包在 `tranType == NOT || tranType == COMMIT` 内（PREPARED 半消息
+        // 不再走延迟改写）：
         //   if (msg.getDelayTimeLevel() > 0) {
         //     if (level > maxDelayLevel) level = maxDelayLevel;   // 钳位
         //     topic = RMQ_SYS_SCHEDULE_TOPIC; queueId = level - 1;
@@ -196,9 +230,10 @@ impl CommitLog {
         //     putProperty(REAL_QID, 原 queueId);
         //     setPropertiesString(...);   // 属性串须重新预编码
         //   }
-        // （Java 语义上包在 TRANSACTION_NOT_TYPE/COMMIT_TYPE 判定内；
-        //  本版尚无事务消息，sysFlag 恒 NOT_TYPE，判定恒真。）
-        if inner.message_ext.message.get_delay_time_level() > 0 {
+        if inner.message_ext.message.get_delay_time_level() > 0
+            && (tran_type == message_sys_flag::TRANSACTION_NOT_TYPE
+                || tran_type == message_sys_flag::TRANSACTION_COMMIT_TYPE)
+        {
             let mut level = inner.message_ext.message.get_delay_time_level();
             if level > self.schedule_service.max_delay_level() {
                 level = self.schedule_service.max_delay_level();
@@ -238,12 +273,14 @@ impl CommitLog {
                 return PutMessageResult {
                     status: PutMessageStatus::PropertiesSizeExceeded,
                     wrote_offset: -1,
+                    queue_offset: -1,
                 };
             }
             if topic.as_bytes().len() > 255 {
                 return PutMessageResult {
                     status: PutMessageStatus::MessageIllegal,
                     wrote_offset: -1,
+                    queue_offset: -1,
                 };
             }
         }
@@ -252,6 +289,7 @@ impl CommitLog {
             return PutMessageResult {
                 status: PutMessageStatus::MessageIllegal,
                 wrote_offset: -1,
+                queue_offset: -1,
             };
         }
 
@@ -260,7 +298,10 @@ impl CommitLog {
         // `topicQueueTable.put(key, ++queueOffset)`；失败路径（尺寸超限、
         // 写入异常）不消耗编号 → ConsumeQueue 的 queueOffset 不会出现空洞。
         // 此处对齐：尺寸检查先行，自增挪到 Ok 分支。
-        let queue_offset = {
+        // Java: doAppend 1310-1323 行 —— PREPARED/ROLLBACK 消息不进消费
+        // 队列（"will not enter the consumer queue"），消息内 QUEUEOFFSET
+        // 写 0（此处即 `inner.queue_offset = 0`，随 encode 落盘）。
+        let mut queue_offset = {
             let mut table = self.topic_queue_table.lock().unwrap();
             let offsets = table.entry(topic.clone()).or_default();
             while offsets.len() <= queue_id as usize {
@@ -268,6 +309,11 @@ impl CommitLog {
             }
             offsets[queue_id as usize]
         };
+        if tran_type == message_sys_flag::TRANSACTION_PREPARED_TYPE
+            || tran_type == message_sys_flag::TRANSACTION_ROLLBACK_TYPE
+        {
+            queue_offset = 0;
+        }
         inner.message_ext.queue_offset = queue_offset;
 
         // 定位写入文件（Java: putMessage 的 do-while）。
@@ -285,6 +331,7 @@ impl CommitLog {
                     return PutMessageResult {
                         status: PutMessageStatus::UnknownError,
                         wrote_offset: -1,
+                        queue_offset: -1,
                     }
                 }
             };
@@ -300,6 +347,10 @@ impl CommitLog {
                 AppendMessageStatus::Ok => {
                     // Java: 字节落盘成功后才自增 topicQueueTable（doAppend 的
                     // `topicQueueTable.put(key, ++queueOffset)` 位于成功路径）
+                    // Java: doAppend 1365-1376 行 —— 仅 NOT/COMMIT 推进，
+                    // PREPARED/ROLLBACK 不推进（与上方 queueOffset=0 配对）。
+                    if tran_type == message_sys_flag::TRANSACTION_NOT_TYPE
+                        || tran_type == message_sys_flag::TRANSACTION_COMMIT_TYPE
                     {
                         let mut table = self.topic_queue_table.lock().unwrap();
                         table
@@ -312,6 +363,7 @@ impl CommitLog {
                     return PutMessageResult {
                         status: PutMessageStatus::Ok,
                         wrote_offset: result.wrote_offset,
+                        queue_offset,
                     };
                 }
                 AppendMessageStatus::EndOfFile => {
@@ -330,6 +382,7 @@ impl CommitLog {
                             _ => PutMessageStatus::UnknownError,
                         },
                         wrote_offset: result.wrote_offset,
+                        queue_offset,
                     }
                 }
             }
@@ -337,6 +390,7 @@ impl CommitLog {
         PutMessageResult {
             status: PutMessageStatus::UnknownError,
             wrote_offset: -1,
+            queue_offset: -1,
         }
     }
 

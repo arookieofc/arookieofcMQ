@@ -224,6 +224,8 @@ impl MQClientAPIImpl {
                             store_host: dm.store_host,
                             reconsume_times: dm.reconsume_times,
                             prepared_transaction_offset: dm.prepared_transaction_offset,
+                            // Java: decode 不还原 transactionId（内存字段，不序列化）
+                            transaction_id: None,
                         });
                     }
                     pos += len;
