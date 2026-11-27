@@ -12,13 +12,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    Arc, Condvar, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicUsize, AtomicU64, Ordering},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::rebalance::MessageQueue;
-use crate::common::message::Message;
+use crate::common::message::{Message, message_const};
 
 // ResponseCode / ClientErrorCode 常量 —— 对齐 Java 常量值
 //
@@ -51,6 +51,10 @@ pub mod client_error_code {
     pub const BROKER_NOT_EXIST_EXCEPTION: i32 = 10003;
     /// Java: `ClientErrorCode.NOT_FOUND_TOPIC_EXCEPTION`
     pub const NOT_FOUND_TOPIC_EXCEPTION: i32 = 10005;
+    /// Java: `ClientErrorCode.REQUEST_TIMEOUT_EXCEPTION = 10006`
+    ///（GitHub release-4.9.2 `ClientErrorCode.java`；本地无该文件，
+    /// `waitResponse` 超时分支的回码，见 `RequestTimeoutException`）。
+    pub const REQUEST_TIMEOUT_EXCEPTION: i32 = 10006;
 }
 
 /// Java: `DefaultMQProducer#retryResponseCodes` 默认值
@@ -524,6 +528,14 @@ pub struct DefaultMQProducer {
     /// Java: `DefaultMQProducer#namespace`（selector 面剥离/重挂用；
     /// `sendDefaultImpl` 面经 `mq_client_api` 层命名空间处理，此处仅 select 面使用）。
     namespace: Mutex<String>,
+    /// Java: `MQClientFactory#clientId`（`ip@instanceName` 形；`prepareSendRequest`
+    /// 注入 `REPLY_TO_CLIENT` 用）。进程内无实例名概念，默认
+    /// `<group>@in-process-<pid>`，`set_client_id` 可覆盖。
+    client_id: Mutex<String>,
+    /// Java: `ServiceState#serviceState`（`start/shutdown` 幂等门禁）。
+    /// 偏差：仅 `CREATE_JUST/RUNNING/SHUTDOWN_ALREADY` 三态中的布尔投影，
+    /// 防止重复 `start` 多计 `producerNum`。
+    started: AtomicBool,
     /// 进程内 broker 桥（remoting 层落地前的过渡形态）
     broker: Arc<crate::broker::in_process::InProcessBroker>,
 }
@@ -546,16 +558,53 @@ impl DefaultMQProducer {
             routing_broker_names: Mutex::new(vec![IN_PROCESS_BROKER_NAME.to_string()]),
             send_kernel_override: Mutex::new(None),
             namespace: Mutex::new(String::new()),
+            client_id: Mutex::new(format!(
+                "{}@in-process-{}",
+                producer_group,
+                std::process::id()
+            )),
+            started: AtomicBool::new(false),
             broker,
         }
     }
 
-    /// Java: start() —— 真实版会向 Broker 上报 producerGroup 心跳。
-    /// 进程内直连形态下为 no-op，保留 API 形状。
-    pub fn start(&self) {}
+    /// Java: start() —— `DefaultMQProducerImpl#start` 经 `startScheduledTask`
+    ///（`DefaultMQProducerImpl-tx.java:238-251`）做两件事：上报 producerGroup
+    /// 心跳 + `producerNum.incrementAndGet() == 1` 时起 `scanExpiredRequest`
+    /// 定时器（`scheduleAtFixedRate(scan, 3s, 1s)`）。
+    /// 进程内直连形态：心跳无（无 MQClientInstance），仅保留调度语义——
+    /// `started` 门禁保证幂等，首个 producer 起后台扫描线程（3s 后每 1s 一次）。
+    pub fn start(&self) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if RequestFutureTable::inc_producer_num() == 1 {
+            start_request_scan_thread();
+        }
+    }
 
-    /// Java: shutdown()
-    pub fn shutdown(&self) {}
+    /// Java: shutdown() —— `DefaultMQProducerImpl#shutdown(true)`
+    ///（`DefaultMQProducerImpl-tx.java:266-291`）：注销 producer、停 async
+    /// 发送器、`producerNum.decrementAndGet() == 0` 时停扫描线程。
+    /// 此处为计数归零即停后台线程（`started` 门禁保证只计一次）。
+    pub fn shutdown(&self) {
+        if !self.started.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if RequestFutureTable::dec_producer_num() == 0 {
+            stop_request_scan_thread();
+        }
+    }
+
+    /// Java: `MQClientFactory#getClientId` 对应位（`prepareSendRequest` 取用）。
+    pub fn get_client_id(&self) -> String {
+        self.client_id.lock().unwrap().clone()
+    }
+
+    /// 覆盖默认 clientId（单测/宿主注入确定性 ID 用）。
+    pub fn set_client_id(&self, client_id: &str) {
+        *self.client_id.lock().unwrap() = client_id.to_string();
+    }
 
     /// Java: `selectOneMessageQueue(tpInfo, lastBrokerName)`（`DefaultMQProducerImpl:550`）。
     /// 返回 `None` 仅当路由表为空。
@@ -1210,6 +1259,674 @@ fn select_route(
     let mut namespaced = selected.clone();
     namespaced.topic = with_namespace(&selected.topic, &namespace);
     Ok((user_topic, namespaced, timeout_ms.saturating_sub(cost)))
+}
+
+// ---------------------------------------------------------------------------
+// Request-Reply —— 对齐 `org.apache.rocketmq.client.impl.producer.*`
+// （`DefaultMQProducerImpl#request` 六重载 + `waitResponse/requestFail/`
+// `prepareSendRequest`，见同目录 Java 参考
+// `DefaultMQProducerImpl-tx.java:1394-1605`；`CorrelationIdUtil/
+// RequestResponseFuture/RequestFutureTable/RequestCallback/
+// RequestTimeoutException.java` 4.9.2 原文见各类型注释，GitHub
+// release-4.9.2 取值，行号为该 tag 下行号，本地无这些文件）
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.client.exception.RequestTimeoutException`
+///（`RequestTimeoutException.java:1-~30`，`extends MQClientException`，
+/// `waitResponse` 超时分支抛出，`getResponseCode() == REQUEST_TIMEOUT_EXCEPTION`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestTimeoutException {
+    /// Java: `ClientErrorCode.REQUEST_TIMEOUT_EXCEPTION`（= 10006）
+    pub code: i32,
+    /// Java: `"send request message to <topic> OK, but wait reply message timeout, X ms."`
+    pub reason: String,
+}
+
+impl RequestTimeoutException {
+    /// Java: `new RequestTimeoutException(ClientErrorCode.REQUEST_TIMEOUT_EXCEPTION, msg)`
+    ///（`DefaultMQProducerImpl-tx.java:1542-1543`）。
+    pub fn new(topic: &str, timeout_ms: u64) -> Self {
+        Self {
+            code: client_error_code::REQUEST_TIMEOUT_EXCEPTION,
+            reason: format!(
+                "send request message to <{}> OK, but wait reply message timeout, {} ms.",
+                topic, timeout_ms
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for RequestTimeoutException {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RequestTimeoutException({}): {}", self.code, self.reason)
+    }
+}
+
+impl std::error::Error for RequestTimeoutException {}
+
+/// `request` 同步重载的错误（Java: `waitResponse` 的双分支，
+/// `DefaultMQProducerImpl-tx.java:1538-1549`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestError {
+    /// Java: `sendRequestOk == true + response == null → throw RequestTimeoutException`
+    Timeout(RequestTimeoutException),
+    /// Java: `sendRequestOk == false + response == null → throw MQClientException(fail, cause)`；
+    /// Rust 侧 cause 为文本（`SendError`/`String` 的 Display），无异常链。
+    SendFailed {
+        topic: String,
+        cause: Option<String>,
+    },
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RequestError::Timeout(e) => write!(f, "{}", e),
+            RequestError::SendFailed { topic, cause } => write!(
+                f,
+                "send request message to <{}> fail, cause: {}",
+                topic,
+                cause.as_deref().unwrap_or("unknown")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {}
+
+/// Java: `org.apache.rocketmq.client.RequestCallback`
+///（`RequestCallback.java:1-~40`：`onSuccess(Message)` / `onException(Throwable)`）。
+/// Rust 侧异常为文本（本仓 `SendCallback` 同例，不建异常体系）。
+pub trait RequestCallback: Send + Sync {
+    /// Java: `onSuccess(Message responseMessage)`
+    fn on_success(&self, msg: Message);
+    /// Java: `onException(Throwable e)`
+    fn on_exception(&self, err: String);
+}
+
+/// Java: `org.apache.rocketmq.client.impl.producer.CorrelationIdUtil`
+///（`CorrelationIdUtil.java:1-~40`）：
+/// `createCorrelationId() = UtilAll.getPid() + "#" + currentTimeMillis + "#" + counter`。
+pub struct CorrelationIdUtil;
+
+/// Java: `AtomicInteger` 自增种子（`CorrelationIdUtil.java` 静态计数器；
+/// 初值偏差：Java 原文初值未在本地留档，此处取 0，`getAndIncrement` 语义一致，
+/// 唯一性由 `pid#时间#自增` 三段保证）。
+static CORRELATION_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+impl CorrelationIdUtil {
+    /// Java: `CorrelationIdUtil#createCorrelationId`（见本类型注释）。
+    pub fn create_correlation_id() -> String {
+        format!(
+            "{}#{}#{}",
+            std::process::id(),
+            now_ms(),
+            CORRELATION_ID_COUNTER.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+}
+
+/// Java: `org.apache.rocketmq.client.impl.producer.RequestResponseFuture`
+///（`RequestResponseFuture.java:1-~150`）：`CountDownLatch(1)` 语义此处用
+/// `Mutex + Condvar` 等价实现（`putResponseMessage` → `countDown + notify`，
+/// `waitResponseMessage(timeout)` → `await(timeout)` 后取值）。
+pub struct RequestResponseFuture {
+    /// Java: `correlationId`
+    correlation_id: String,
+    /// Java: `timeoutMillis`
+    timeout_ms: u64,
+    /// Java: `beginTimestamp = System.currentTimeMillis()`（构造时）
+    begin_timestamp_ms: u64,
+    /// Java: `requestCallback`（可空；同步 request 传 null）
+    callback: Mutex<Option<Arc<dyn RequestCallback>>>,
+    /// `CountDownLatch` 位 + `responseMessage/sendRequestOk/cause` 三态
+    inner: Mutex<FutureInner>,
+    /// Java: `CountDownLatch#countDown` 的唤醒等价物
+    notify: Condvar,
+}
+
+struct FutureInner {
+    /// Java: `responseMessage`（`putResponseMessage` 写入，null 表超时/失败）
+    response_message: Option<Message>,
+    /// Java: `sendRequestOk`（初值 true；发送失败置 false）
+    send_request_ok: bool,
+    /// Java: `cause`（发送异常）
+    cause: Option<String>,
+}
+
+impl RequestResponseFuture {
+    /// Java: `new RequestResponseFuture(correlationId, timeoutMillis, requestCallback)`。
+    pub fn new(
+        correlation_id: &str,
+        timeout_ms: u64,
+        callback: Option<Arc<dyn RequestCallback>>,
+    ) -> Self {
+        Self::new_at(
+            correlation_id,
+            timeout_ms,
+            callback,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        )
+    }
+
+    fn new_at(
+        correlation_id: &str,
+        timeout_ms: u64,
+        callback: Option<Arc<dyn RequestCallback>>,
+        begin_timestamp_ms: u64,
+    ) -> Self {
+        Self {
+            correlation_id: correlation_id.to_string(),
+            timeout_ms,
+            begin_timestamp_ms,
+            callback: Mutex::new(callback),
+            inner: Mutex::new(FutureInner {
+                response_message: None,
+                send_request_ok: true,
+                cause: None,
+            }),
+            notify: Condvar::new(),
+        }
+    }
+
+    /// Java: `getCorrelationId()`
+    pub fn correlation_id(&self) -> &str {
+        &self.correlation_id
+    }
+
+    /// Java: `getBeginTimestamp()`
+    pub fn begin_timestamp_ms(&self) -> u64 {
+        self.begin_timestamp_ms
+    }
+
+    /// Java: `getTimeoutMillis()`
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms
+    }
+
+    /// Java: `isSendRequestOk()`
+    pub fn is_send_request_ok(&self) -> bool {
+        self.inner.lock().unwrap().send_request_ok
+    }
+
+    /// Java: `setSendRequestOk(boolean)`
+    pub fn set_send_request_ok(&self, ok: bool) {
+        self.inner.lock().unwrap().send_request_ok = ok;
+    }
+
+    /// Java: `getCause()`
+    pub fn cause(&self) -> Option<String> {
+        self.inner.lock().unwrap().cause.clone()
+    }
+
+    /// Java: `setCause(Throwable)`
+    pub fn set_cause(&self, cause: String) {
+        self.inner.lock().unwrap().cause = Some(cause);
+    }
+
+    /// Java: `putResponseMessage(Message)`（含 `countDown()`；`requestFail/`
+    /// 超时扫描传 null，此处为 `None`）。
+    pub fn put_response_message(&self, msg: Option<Message>) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.response_message = msg;
+        }
+        self.notify.notify_all();
+    }
+
+    /// Java: `waitResponseMessage(long timeout)`（`RequestResponseFuture.java:~
+    /// 60-80`）：`await(timeout)` 后返回 `responseMessage`（可空；
+    /// 空与否的语义由 `waitResponse` 双分支判定，此处只透传）。
+    pub fn wait_response_message(&self, timeout_ms: u64) -> Option<Message> {
+        let guard = self.inner.lock().unwrap();
+        if let Some(m) = guard.response_message.clone() {
+            return Some(m);
+        }
+        let (guard, _) = self
+            .notify
+            .wait_timeout(guard, Duration::from_millis(timeout_ms))
+            .unwrap();
+        guard.response_message.clone()
+    }
+
+    /// Java: `isTimeout()`（`RequestResponseFuture.java:~90-100`）：
+    /// `now - beginTimestamp >= timeoutMillis`。
+    ///（扫描线程另有 +1000ms 宽限，见 `scan_expired_request`。）
+    pub fn is_timeout(&self) -> bool {
+        now_ms().saturating_sub(self.begin_timestamp_ms) >= self.timeout_ms
+    }
+
+    /// Java: `executeRequestCallback()`（`RequestResponseFuture.java:~100-130`）：
+    /// 有响应 → `onSuccess(response)`，否则 → `onException(cause)`。
+    pub fn execute_request_callback(&self) {
+        let (cb, response, cause) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                self.callback.lock().unwrap().clone(),
+                inner.response_message.clone(),
+                inner.cause.clone(),
+            )
+        };
+        if let Some(cb) = cb {
+            match response {
+                Some(m) => {
+                    let _ = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| cb.on_success(m)),
+                    );
+                }
+                None => {
+                    let err = cause.unwrap_or_else(|| "wait reply message timeout".to_string());
+                    let _ = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| cb.on_exception(err)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Java: `org.apache.rocketmq.client.impl.producer.RequestFutureTable`
+///（`RequestFutureTable.java:1-~110`）：全局 `ConcurrentHashMap<String,
+/// RequestResponseFuture>` + `AtomicInteger producerNum` 引用计数。
+/// Rust 侧：`OnceLock<Mutex<HashMap>>`（`ConcurrentHashMap` 等价）+
+/// `AtomicUsize producerNum`。
+pub struct RequestFutureTable;
+
+static REQUEST_FUTURE_MAP: OnceLock<Mutex<HashMap<String, Arc<RequestResponseFuture>>>> =
+    OnceLock::new();
+static PRODUCER_NUM: AtomicUsize = AtomicUsize::new(0);
+/// 扫描线程停机位（`shutdown` 归零时置 true；`start` 首个 producer 置 false 后起线程）。
+/// 偏差：Java 为 `ScheduledExecutorService#shutdown`（任务级取消）；
+/// 此处为进程内协作式停机（见 `start_request_scan_thread` 注释）。
+static REQUEST_SCAN_STOP: AtomicBool = AtomicBool::new(false);
+
+fn request_future_map() -> &'static Mutex<HashMap<String, Arc<RequestResponseFuture>>> {
+    REQUEST_FUTURE_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl RequestFutureTable {
+    /// Java: `getRequestFutureTable().put(correlationId, future)`
+    pub fn put(correlation_id: &str, future: Arc<RequestResponseFuture>) {
+        request_future_map()
+            .lock()
+            .unwrap()
+            .insert(correlation_id.to_string(), future);
+    }
+
+    /// Java: `getRequestFutureTable().get(correlationId)`（326 唤醒链用）
+    pub fn get(correlation_id: &str) -> Option<Arc<RequestResponseFuture>> {
+        request_future_map()
+            .lock()
+            .unwrap()
+            .get(correlation_id)
+            .cloned()
+    }
+
+    /// Java: `getRequestFutureTable().remove(correlationId)`
+    pub fn remove(correlation_id: &str) -> Option<Arc<RequestResponseFuture>> {
+        request_future_map().lock().unwrap().remove(correlation_id)
+    }
+
+    /// 326 唤醒链（`ClientRemotingProcessor#processReplyMessage`，
+    /// `ClientRemotingProcessor.java:275-291`）：命中则 `putResponse`
+    /// + `remove` + `onSuccess` 回调，返回 true；未命中返回 false
+    ///（调用方保留 warn 口径，见 `client_remoting`）。
+    pub fn wake_with_reply(correlation_id: &str, reply: Message) -> bool {
+        let future = match Self::remove(correlation_id) {
+            Some(f) => f,
+            None => return false,
+        };
+        future.put_response_message(Some(reply));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            future.execute_request_callback()
+        }));
+        true
+    }
+
+    /// Java: `getProducerNum()`（`AtomicInteger`；`startScheduledTask/shutdown` 用）
+    pub fn producer_num() -> usize {
+        PRODUCER_NUM.load(Ordering::SeqCst)
+    }
+
+    /// Java: `getProducerNum().incrementAndGet()`
+    pub fn inc_producer_num() -> usize {
+        PRODUCER_NUM.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Java: `getProducerNum().decrementAndGet()`
+    pub fn dec_producer_num() -> usize {
+        PRODUCER_NUM.fetch_sub(1, Ordering::SeqCst).saturating_sub(1)
+    }
+
+    /// Java: `scanExpiredRequest()`（`RequestFutureTable.java:~60-90`）：
+    /// `(beginTimestamp + timeoutMillis + 1000) <= now` 则移除 +
+    /// `putResponseMessage(null)` + `executeRequestCallback()`（异常 warn 吞掉）。
+    pub fn scan_expired_request() {
+        let expired: Vec<Arc<RequestResponseFuture>> = {
+            let now = now_ms();
+            let mut map = request_future_map().lock().unwrap();
+            let mut out = Vec::new();
+            map.retain(|_, future| {
+                if future.begin_timestamp_ms.saturating_add(future.timeout_ms).saturating_add(1000)
+                    <= now
+                {
+                    out.push(future.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            out
+        };
+        for future in expired {
+            future.put_response_message(None);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                future.execute_request_callback()
+            }));
+        }
+    }
+}
+
+/// Java: `startScheduledTask` 的调度体（`DefaultMQProducerImpl-tx.java:238-250`）：
+/// `scheduleAtFixedRate(scanExpiredRequest, initialDelay=3s, period=1s)`。
+/// std-only 形态：`std::thread` 后台循环等价（执行器替换，B2 select-async 同构）；
+/// `REQUEST_SCAN_STOP` 协作式停机（见该静态注释）。
+/// 偏差：归零后重起会 spawn 新线程而旧线程至多再跑一轮（sleep 粒度），
+/// 扫描幂等故无害。
+fn start_request_scan_thread() {
+    REQUEST_SCAN_STOP.store(false, Ordering::SeqCst);
+    let _ = std::thread::Builder::new()
+        .name("rmq-request-scan".to_string())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_secs(3));
+            while !REQUEST_SCAN_STOP.load(Ordering::SeqCst) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    RequestFutureTable::scan_expired_request()
+                }));
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+}
+
+/// Java: `shutdown` 归零分支的 `scheduledExecutorService.shutdown()` 等价位。
+fn stop_request_scan_thread() {
+    REQUEST_SCAN_STOP.store(true, Ordering::SeqCst);
+}
+
+/// `SendCallback`（B1，`mq_client_api`）到 request future 的桥接：
+/// 成功置 `sendRequestOk=true`；异常记 cause 后走 `requestFail`
+///（`DefaultMQProducerImpl-tx.java:1441-1445/1498-1502/1567-1570` 的匿名类）。
+struct RequestSendCallback {
+    correlation_id: String,
+    future: Arc<RequestResponseFuture>,
+}
+
+impl super::mq_client_api::SendCallback for RequestSendCallback {
+    fn on_success(&self, _r: SendResult) {
+        self.future.set_send_request_ok(true);
+    }
+
+    fn on_exception(&self, err: String) {
+        self.future.set_cause(err);
+        DefaultMQProducer::request_fail(&self.correlation_id);
+    }
+}
+
+impl DefaultMQProducer {
+    /// Java: `prepareSendRequest(msg, timeout)`（`DefaultMQProducerImpl-tx.java:1588-1605`）：
+    /// 注入 `CORRELATION_ID / REPLY_TO_CLIENT / TTL` 三属性。
+    /// 路由预热段（L1595-1604：`tryToFindTopicPublishInfo + sendHeartbeatToAllBrokerWithLock`，
+    /// cost>500 warn）：进程内无 NameServer 发现，此处路由表为空时记 warn 后直接返回
+    ///（发送阶段同样报 `NoRoute`，行为闭环）。
+    pub fn prepare_send_request(&self, msg: &mut Message, timeout_ms: u64) {
+        let correlation_id = CorrelationIdUtil::create_correlation_id();
+        let request_client_id = self.get_client_id();
+        msg.put_property(message_const::PROPERTY_CORRELATION_ID, &correlation_id);
+        msg.put_property(
+            message_const::PROPERTY_MESSAGE_REPLY_TO_CLIENT,
+            &request_client_id,
+        );
+        msg.put_property(
+            message_const::PROPERTY_MESSAGE_TTL,
+            &timeout_ms.to_string(),
+        );
+        if self.routing_table(&msg.topic).is_empty() {
+            eprintln!(
+                "prepare send request for <{}>: no route info (in-process, skip discovery)",
+                msg.topic
+            );
+        }
+    }
+
+    /// Java: `request(Message, long)`（`DefaultMQProducerImpl-tx.java:1394-1423`）：
+    /// direct 同步 request（`sendDefaultImpl` 口径）。
+    /// 偏差：Java 经 `sendDefaultImpl(ASYNC, SendCallback)` 发送（网络异步）；
+    /// 进程内发送同步无阻塞，此处直接走 `send_default_impl` 后置位，语义等价。
+    pub fn request(
+        &self,
+        msg: &mut Message,
+        timeout_ms: u64,
+    ) -> Result<Message, RequestError> {
+        let begin = now_ms();
+        self.prepare_send_request(msg, timeout_ms);
+        let correlation_id = msg
+            .get_property(message_const::PROPERTY_CORRELATION_ID)
+            .cloned()
+            .unwrap_or_default();
+        let future = Arc::new(RequestResponseFuture::new(&correlation_id, timeout_ms, None));
+        RequestFutureTable::put(&correlation_id, future.clone());
+        let cost = now_ms().saturating_sub(begin);
+        match self.send_default_impl(msg, timeout_ms.saturating_sub(cost)) {
+            Ok(_) => future.set_send_request_ok(true),
+            Err(e) => {
+                future.set_send_request_ok(false);
+                future.put_response_message(None);
+                future.set_cause(e.to_string());
+            }
+        }
+        let result = Self::wait_response(&msg.topic.clone(), timeout_ms, &future, cost);
+        RequestFutureTable::remove(&correlation_id);
+        result
+    }
+
+    /// Java: `request(Message, RequestCallback, long)`（`DefaultMQProducerImpl-tx.java:1425-1447`）：
+    /// direct 异步 request。偏差：发送段见 `request`（调用方线程直接发送，
+    /// 回调仍经 future/326 异步触发，见本类型注释）。
+    pub fn request_async(
+        &self,
+        msg: &Message,
+        callback: Arc<dyn RequestCallback>,
+        timeout_ms: u64,
+    ) {
+        let mut owned = msg.clone();
+        let begin = now_ms();
+        self.prepare_send_request(&mut owned, timeout_ms);
+        let correlation_id = owned
+            .get_property(message_const::PROPERTY_CORRELATION_ID)
+            .cloned()
+            .unwrap_or_default();
+        let future =
+            Arc::new(RequestResponseFuture::new(&correlation_id, timeout_ms, Some(callback)));
+        RequestFutureTable::put(&correlation_id, future.clone());
+        let cost = now_ms().saturating_sub(begin);
+        match self.send_default_impl(&mut owned, timeout_ms.saturating_sub(cost)) {
+            Ok(_) => future.set_send_request_ok(true),
+            Err(e) => {
+                future.set_cause(e.to_string());
+                Self::request_fail(&correlation_id);
+            }
+        }
+    }
+
+    /// Java: `request(Message, MessageQueueSelector, Object, long)`
+    ///（`DefaultMQProducerImpl-tx.java:1449-1479`）：selector 同步 request
+    ///（`sendSelectImpl` 口径，复用 B2 `send_with_selector_timeout`，B2 逻辑不动）。
+    pub fn request_with_selector(
+        &self,
+        msg: &mut Message,
+        selector: &dyn MessageQueueSelector,
+        arg: &str,
+        timeout_ms: u64,
+    ) -> Result<Message, RequestError> {
+        let begin = now_ms();
+        self.prepare_send_request(msg, timeout_ms);
+        let correlation_id = msg
+            .get_property(message_const::PROPERTY_CORRELATION_ID)
+            .cloned()
+            .unwrap_or_default();
+        let future = Arc::new(RequestResponseFuture::new(&correlation_id, timeout_ms, None));
+        RequestFutureTable::put(&correlation_id, future.clone());
+        let cost = now_ms().saturating_sub(begin);
+        match self.send_with_selector_timeout(msg, selector, arg, timeout_ms.saturating_sub(cost)) {
+            Ok(_) => future.set_send_request_ok(true),
+            Err(e) => {
+                future.set_send_request_ok(false);
+                future.put_response_message(None);
+                future.set_cause(e.to_string());
+            }
+        }
+        let result = Self::wait_response(&msg.topic.clone(), timeout_ms, &future, cost);
+        RequestFutureTable::remove(&correlation_id);
+        result
+    }
+
+    /// Java: `request(Message, MessageQueueSelector, Object, RequestCallback, long)`
+    ///（`DefaultMQProducerImpl-tx.java:1481-1505`）：selector 异步 request，
+    ///复用 B2 `send_async_with_selector`（线程 + `SendCallback` 桥接，B2 逻辑不动）。
+    pub fn request_async_with_selector(
+        &self,
+        msg: &Message,
+        selector: Arc<dyn MessageQueueSelector>,
+        arg: &str,
+        callback: Arc<dyn RequestCallback>,
+        timeout_ms: u64,
+    ) -> Result<(), RequestError> {
+        let mut owned = msg.clone();
+        let begin = now_ms();
+        self.prepare_send_request(&mut owned, timeout_ms);
+        let correlation_id = owned
+            .get_property(message_const::PROPERTY_CORRELATION_ID)
+            .cloned()
+            .unwrap_or_default();
+        let future =
+            Arc::new(RequestResponseFuture::new(&correlation_id, timeout_ms, Some(callback)));
+        RequestFutureTable::put(&correlation_id, future.clone());
+        let bridge = Arc::new(RequestSendCallback {
+            correlation_id: correlation_id.clone(),
+            future,
+        });
+        let cost = now_ms().saturating_sub(begin);
+        if let Err(e) = self.send_async_with_selector_timeout(
+            &owned,
+            selector,
+            arg,
+            bridge,
+            timeout_ms.saturating_sub(cost),
+        ) {
+            Self::request_fail(&correlation_id);
+            return Err(RequestError::SendFailed {
+                topic: owned.topic.clone(),
+                cause: Some(e.to_string()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Java: `request(Message, MessageQueue, long)`（`DefaultMQProducerImpl-tx.java:1507-1536`）：
+    /// 单队列同步 request（`sendKernelImpl` 口径）。
+    pub fn request_with_queue(
+        &self,
+        msg: &mut Message,
+        mq: &MessageQueue,
+        timeout_ms: u64,
+    ) -> Result<Message, RequestError> {
+        let begin = now_ms();
+        self.prepare_send_request(msg, timeout_ms);
+        let correlation_id = msg
+            .get_property(message_const::PROPERTY_CORRELATION_ID)
+            .cloned()
+            .unwrap_or_default();
+        let future = Arc::new(RequestResponseFuture::new(&correlation_id, timeout_ms, None));
+        RequestFutureTable::put(&correlation_id, future.clone());
+        let cost = now_ms().saturating_sub(begin);
+        match self.send_kernel_impl(msg, mq, timeout_ms.saturating_sub(cost)) {
+            Ok(_) => future.set_send_request_ok(true),
+            Err(e) => {
+                future.set_send_request_ok(false);
+                future.put_response_message(None);
+                future.set_cause(e.to_string());
+            }
+        }
+        let result = Self::wait_response(&msg.topic.clone(), timeout_ms, &future, cost);
+        RequestFutureTable::remove(&correlation_id);
+        result
+    }
+
+    /// Java: `request(Message, MessageQueue, RequestCallback, long)`
+    ///（`DefaultMQProducerImpl-tx.java:1551-1573`）：单队列异步 request。
+    ///偏差：发送段见 `request_async`（调用方线程直接走 `send_kernel_impl`）。
+    pub fn request_async_with_queue(
+        &self,
+        msg: &Message,
+        mq: &MessageQueue,
+        callback: Arc<dyn RequestCallback>,
+        timeout_ms: u64,
+    ) {
+        let mut owned = msg.clone();
+        let begin = now_ms();
+        self.prepare_send_request(&mut owned, timeout_ms);
+        let correlation_id = owned
+            .get_property(message_const::PROPERTY_CORRELATION_ID)
+            .cloned()
+            .unwrap_or_default();
+        let future =
+            Arc::new(RequestResponseFuture::new(&correlation_id, timeout_ms, Some(callback)));
+        RequestFutureTable::put(&correlation_id, future.clone());
+        let cost = now_ms().saturating_sub(begin);
+        match self.send_kernel_impl(&mut owned, mq, timeout_ms.saturating_sub(cost)) {
+            Ok(_) => future.set_send_request_ok(true),
+            Err(e) => {
+                future.set_cause(e.to_string());
+                Self::request_fail(&correlation_id);
+            }
+        }
+    }
+
+    /// Java: `waitResponse(msg, timeout, future, cost)`（`DefaultMQProducerImpl-tx.java:1538-1549`）
+    /// 双分支：`null + sendOk → RequestTimeoutException` / `null + !sendOk → MQClientException(cause)`。
+    fn wait_response(
+        topic: &str,
+        timeout_ms: u64,
+        future: &RequestResponseFuture,
+        cost_ms: u64,
+    ) -> Result<Message, RequestError> {
+        match future.wait_response_message(timeout_ms.saturating_sub(cost_ms)) {
+            Some(m) => Ok(m),
+            None if future.is_send_request_ok() => {
+                Err(RequestError::Timeout(RequestTimeoutException::new(topic, timeout_ms)))
+            }
+            None => Err(RequestError::SendFailed {
+                topic: topic.to_string(),
+                cause: future.cause(),
+            }),
+        }
+    }
+
+    /// Java: `requestFail(correlationId)`（`DefaultMQProducerImpl-tx.java:1575-1586`）：
+    /// `remove → setSendRequestOk(false) → putResponseMessage(null) → executeRequestCallback`
+    ///（回调异常 warn 吞掉，此处 `catch_unwind` 等价）。
+    fn request_fail(correlation_id: &str) {
+        if let Some(future) = RequestFutureTable::remove(correlation_id) {
+            future.set_send_request_ok(false);
+            future.put_response_message(None);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                future.execute_request_callback()
+            }));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1892,6 +2609,332 @@ mod tests {
             .expect("线程应创建成功");
         let got = rx.recv_timeout(Duration::from_secs(5)).expect("回调应触发");
         assert_eq!(got, "ok:2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request-Reply 单测 —— 对齐 `DefaultMQProducerImpl-tx.java:1394-1605`
+// （future 存取/超时/prepare 三属性/isReply 切码在 mq_client_api 侧/326 唤醒在
+// client_remoting 侧；此处覆盖 future 表、超时语义、prepare、三路 request）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod request_reply_tests {
+    use super::*;
+    use crate::broker::in_process::InProcessBroker;
+    use crate::store::commit_log::MessageStoreConfig;
+
+    fn test_producer(name: &str, queues: usize) -> (DefaultMQProducer, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_req_{}", name));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let broker = Arc::new(InProcessBroker::new(config, queues));
+        let p = DefaultMQProducer::new("PG_REQ", broker);
+        p.set_client_id("127.0.0.1@req-test");
+        (p, dir)
+    }
+
+    fn req_msg() -> Message {
+        Message::new("tp-req", None, None, b"request-body".to_vec())
+    }
+
+    struct ChanCallback {
+        tx: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+    }
+
+    impl RequestCallback for ChanCallback {
+        fn on_success(&self, msg: Message) {
+            if let Some(tx) = self.tx.lock().unwrap().take() {
+                let _ = tx.send(format!("ok:{}", String::from_utf8_lossy(&msg.body)));
+            }
+        }
+        fn on_exception(&self, err: String) {
+            if let Some(tx) = self.tx.lock().unwrap().take() {
+                let _ = tx.send(format!("err:{}", err));
+            }
+        }
+    }
+
+    fn chan() -> (Arc<ChanCallback>, std::sync::mpsc::Receiver<String>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (
+            Arc::new(ChanCallback {
+                tx: Mutex::new(Some(tx)),
+            }),
+            rx,
+        )
+    }
+
+    /// `CorrelationIdUtil#createCorrelationId` 形态：`pid#时间#自增` 三段，
+    /// 相邻两次递增且互异（`CorrelationIdUtil.java`）。
+    #[test]
+    fn correlation_id_shape_and_uniqueness() {
+        let a = CorrelationIdUtil::create_correlation_id();
+        let b = CorrelationIdUtil::create_correlation_id();
+        assert_ne!(a, b);
+        for id in [&a, &b] {
+            let parts: Vec<&str> = id.split('#').collect();
+            assert_eq!(parts.len(), 3, "应为 pid#时间#自增，实际: {}", id);
+            assert_eq!(parts[0], std::process::id().to_string());
+            parts[1].parse::<u64>().expect("时间段应为数字");
+            parts[2].parse::<u64>().expect("自增段应为数字");
+        }
+        let na: u64 = a.split('#').nth(2).unwrap().parse().unwrap();
+        let nb: u64 = b.split('#').nth(2).unwrap().parse().unwrap();
+        assert_eq!(nb, na + 1, "自增段应逐一递增");
+    }
+
+    /// `prepareSendRequest` 三属性注入（L1588-1605：CORRELATION_ID /
+    /// REPLY_TO_CLIENT / TTL）。
+    #[test]
+    fn prepare_send_request_injects_three_properties() {
+        let (p, dir) = test_producer("prep", 2);
+        let mut msg = req_msg();
+        p.prepare_send_request(&mut msg, 3210);
+        let corr = msg
+            .get_property(message_const::PROPERTY_CORRELATION_ID)
+            .expect("CORRELATION_ID 应注入");
+        assert_eq!(corr.split('#').count(), 3);
+        assert_eq!(
+            msg.get_property(message_const::PROPERTY_MESSAGE_REPLY_TO_CLIENT)
+                .map(String::as_str),
+            Some("127.0.0.1@req-test")
+        );
+        assert_eq!(
+            msg.get_property(message_const::PROPERTY_MESSAGE_TTL)
+                .map(String::as_str),
+            Some("3210")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// future 表存取：put → get 命中 → remove 取出 → 再次 get 未命中。
+    #[test]
+    fn future_table_put_get_remove() {
+        let id = format!("rr-table-{}-{}", std::process::id(), now_ms());
+        let future = Arc::new(RequestResponseFuture::new(&id, 60_000, None));
+        RequestFutureTable::put(&id, future.clone());
+        assert!(RequestFutureTable::get(&id).is_some());
+        let taken = RequestFutureTable::remove(&id).expect("应取出");
+        assert_eq!(taken.correlation_id(), id);
+        assert!(RequestFutureTable::get(&id).is_none());
+        assert!(RequestFutureTable::remove(&id).is_none());
+    }
+
+    /// `waitResponseMessage` 超时语义：无响应时按超时返回 None；
+    /// 先 put 后 wait 立得响应（`RequestResponseFuture.java`）。
+    #[test]
+    fn wait_response_message_timeout_and_hit() {
+        let f = RequestResponseFuture::new("rr-wait-miss", 20, None);
+        assert!(f.wait_response_message(20).is_none());
+        let g = RequestResponseFuture::new("rr-wait-hit", 5000, None);
+        let mut reply = req_msg();
+        reply.put_property(message_const::PROPERTY_CORRELATION_ID, "rr-wait-hit");
+        g.put_response_message(Some(reply));
+        let got = g.wait_response_message(100).expect("应立得响应");
+        assert_eq!(
+            got.get_property(message_const::PROPERTY_CORRELATION_ID)
+                .map(String::as_str),
+            Some("rr-wait-hit")
+        );
+    }
+
+    /// `isTimeout`：回拨 begin 即超时；新建未超时（`RequestResponseFuture.java`）。
+    #[test]
+    fn future_is_timeout() {
+        let old = RequestResponseFuture::new_at("rr-old", 10, None, 0);
+        assert!(old.is_timeout());
+        let fresh = RequestResponseFuture::new("rr-fresh", 60_000, None);
+        assert!(!fresh.is_timeout());
+    }
+
+    /// 同步 direct：无回执方时发送 OK 但等不到响应 → `RequestTimeoutException`
+    ///（`waitResponse` L1540-1543 分支），且表项已清除（finally remove 口径）。
+    #[test]
+    fn request_sync_times_out_without_replier() {
+        let (p, dir) = test_producer("req_timeout", 2);
+        let mut msg = req_msg();
+        let err = p.request(&mut msg, 120).expect_err("无回执应超时");
+        match &err {
+            RequestError::Timeout(t) => {
+                assert_eq!(t.code, client_error_code::REQUEST_TIMEOUT_EXCEPTION);
+                assert!(t.reason.contains("tp-req"), "实际: {}", t.reason);
+                assert!(t.reason.contains("120 ms"), "实际: {}", t.reason);
+            }
+            other => panic!("期望 Timeout，实际: {}", other),
+        }
+        let corr = msg
+            .get_property(message_const::PROPERTY_CORRELATION_ID)
+            .unwrap()
+            .clone();
+        assert!(RequestFutureTable::get(&corr).is_none(), "finally 应清除表项");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同步 direct：发送失败（空路由）→ `SendFailed(cause)`（`waitResponse`
+    /// L1544-1546 分支），且表项已清除。
+    #[test]
+    fn request_sync_send_failed_maps_cause() {
+        let (p, dir) = test_producer("req_fail", 0);
+        let mut msg = req_msg();
+        let err = p.request(&mut msg, 500).expect_err("空路由应失败");
+        match &err {
+            RequestError::SendFailed { topic, cause } => {
+                assert_eq!(topic, "tp-req");
+                assert!(cause.is_some(), "cause 应携带 SendError 文案");
+            }
+            other => panic!("期望 SendFailed，实际: {}", other),
+        }
+        let corr = msg
+            .get_property(message_const::PROPERTY_CORRELATION_ID)
+            .unwrap()
+            .clone();
+        assert!(RequestFutureTable::get(&corr).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 异步 direct：发送失败 → `requestFail` → 回调 `on_exception`
+    ///（`request(Message, RequestCallback, long)` L1441-1445 口径），表项清除。
+    #[test]
+    fn request_async_send_failed_fires_callback() {
+        use std::time::Duration;
+        let (p, dir) = test_producer("req_async_fail", 0);
+        let (cb, rx) = chan();
+        p.request_async(&req_msg(), cb, 500);
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("回调应触发");
+        assert!(got.starts_with("err:"), "实际: {}", got);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// selector 同步 request：发送 OK + 无回执 → Timeout（L1451-1479 口径）。
+    #[test]
+    fn request_with_selector_sync_times_out() {
+        let (p, dir) = test_producer("req_sel", 4);
+        struct First;
+        impl MessageQueueSelector for First {
+            fn select(
+                &self,
+                mqs: &[MessageQueue],
+                _msg: &Message,
+                _arg: &str,
+            ) -> Option<MessageQueue> {
+                mqs.first().cloned()
+            }
+        }
+        let mut msg = req_msg();
+        let err = p
+            .request_with_selector(&mut msg, &First, "k", 120)
+            .expect_err("无回执应超时");
+        assert!(matches!(err, RequestError::Timeout(_)), "实际: {}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 单队列同步 request：发送 OK + 无回执 → Timeout（L1507-1536 口径）。
+    #[test]
+    fn request_with_queue_sync_times_out() {
+        let (p, dir) = test_producer("req_mq", 2);
+        let mq = MessageQueue {
+            topic: "tp-req".to_string(),
+            broker_name: IN_PROCESS_BROKER_NAME.to_string(),
+            queue_id: 1,
+        };
+        let mut msg = req_msg();
+        let err = p
+            .request_with_queue(&mut msg, &mq, 120)
+            .expect_err("无回执应超时");
+        assert!(matches!(err, RequestError::Timeout(_)), "实际: {}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 单队列异步 request：发送失败（内核故障）→ 回调 `on_exception`。
+    ///
+    /// 注：进程内直写 store 不做 queueId 越界校验（`InProcessBroker::put_message`
+    /// 直落盘），原先“queue_id=99 越界落盘失败”的编排前提不成立（发送恒成功、
+    /// 无回执、无扫描线程 → 回调永不触发）；此处改经发送内核替换点
+    /// （`set_send_kernel` 的设计用途）编排故障，覆盖同一失败分支。
+    #[test]
+    fn request_async_with_queue_failed_fires_callback() {
+        use std::time::Duration;
+        let (p, dir) = test_producer("req_mq_async", 2);
+        p.set_send_kernel(Some(Arc::new(|_m, _mq, _remain| {
+            Err(SendKernelError::Broker {
+                code: RESPONSE_SYSTEM_ERROR,
+                reason: "injected queue failure".to_string(),
+            })
+        })));
+        let mq = MessageQueue {
+            topic: "tp-req".to_string(),
+            broker_name: IN_PROCESS_BROKER_NAME.to_string(),
+            queue_id: 0,
+        };
+        let (cb, rx) = chan();
+        p.request_async_with_queue(&req_msg(), &mq, cb, 500);
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("回调应触发");
+        assert!(got.starts_with("err:"), "实际: {}", got);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 扫描过期：超时 future 被移除 + 回调 `on_exception`
+    ///（`scanExpiredRequest`：begin+timeout+1000 <= now 口径）。
+    #[test]
+    fn scan_expired_request_fires_callback_and_removes() {
+        use std::time::Duration;
+        let id = format!("rr-scan-{}-{}", std::process::id(), now_ms());
+        let (cb, rx) = chan();
+        let begin = now_ms().saturating_sub(5000);
+        let future = Arc::new(RequestResponseFuture::new_at(&id, 10, Some(cb), begin));
+        RequestFutureTable::put(&id, future);
+        RequestFutureTable::scan_expired_request();
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("回调应触发");
+        assert!(got.starts_with("err:"), "实际: {}", got);
+        assert!(RequestFutureTable::get(&id).is_none());
+        // 未过期项不受影响
+        let keep_id = format!("rr-keep-{}-{}", std::process::id(), now_ms());
+        let keep = Arc::new(RequestResponseFuture::new(&keep_id, 60_000, None));
+        RequestFutureTable::put(&keep_id, keep);
+        RequestFutureTable::scan_expired_request();
+        assert!(RequestFutureTable::get(&keep_id).is_some());
+        RequestFutureTable::remove(&keep_id);
+    }
+
+    /// `wake_with_reply`：命中 put 响应 + 移除 + `on_success`（326 唤醒链，
+    /// `processReplyMessage` L275-291 口径）；二次唤醒返回 false。
+    #[test]
+    fn wake_with_reply_delivers_and_removes() {
+        use std::time::Duration;
+        let id = format!("rr-wake-{}-{}", std::process::id(), now_ms());
+        let (cb, rx) = chan();
+        let future = Arc::new(RequestResponseFuture::new(&id, 60_000, Some(cb)));
+        RequestFutureTable::put(&id, future);
+        let mut reply = req_msg();
+        reply.put_property(message_const::PROPERTY_CORRELATION_ID, &id);
+        assert!(RequestFutureTable::wake_with_reply(&id, reply));
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("回调应触发");
+        assert!(got.starts_with("ok:request-body"), "实际: {}", got);
+        assert!(RequestFutureTable::get(&id).is_none());
+        assert!(!RequestFutureTable::wake_with_reply(&id, req_msg()));
+    }
+
+    /// `start/shutdown` 引用计数：start +1、重复 start 不多计、shutdown 归零
+    ///（`startScheduledTask` L238-250 / `shutdown` L280-282 口径）。
+    #[test]
+    fn start_shutdown_producer_num_roundtrip() {
+        let (p, dir) = test_producer("req_life", 1);
+        let base = RequestFutureTable::producer_num();
+        p.start();
+        assert_eq!(RequestFutureTable::producer_num(), base + 1);
+        p.start();
+        assert_eq!(RequestFutureTable::producer_num(), base + 1, "重复 start 不得多计");
+        p.shutdown();
+        assert_eq!(RequestFutureTable::producer_num(), base);
+        p.shutdown();
+        assert_eq!(RequestFutureTable::producer_num(), base, "重复 shutdown 不得倒扣");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

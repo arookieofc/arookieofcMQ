@@ -125,6 +125,18 @@ fn main() {
         broker.register_processor(RequestCode::SendMessage, Arc::new(move |req| {
             send_message_processor(&send_ctx, req)
         }));
+        // Java: BrokerController 注册 ReplyMessageProcessor（324 SEND_REPLY_MESSAGE /
+        // 325 SEND_REPLY_MESSAGE_V2；`ReplyMessageProcessor extends SendMessageProcessor`，
+        // requestReplyMessage 落盘 + 326 推回）。本项目 send 路径已内含 324/325，
+        // 此处同目标同处理器注册（GitHub release-4.9.2 原文注册关系，本地无该文件）。
+        let reply_ctx = ctx.clone();
+        broker.register_processor(RequestCode::SendReplyMessage, Arc::new(move |req| {
+            send_message_processor(&reply_ctx, req)
+        }));
+        let reply_v2_ctx = ctx.clone();
+        broker.register_processor(RequestCode::SendReplyMessageV2, Arc::new(move |req| {
+            send_message_processor(&reply_v2_ctx, req)
+        }));
         let pull_ctx = ctx.clone();
         broker.register_processor(RequestCode::PullMessage, Arc::new(move |req| {
             pull_message_processor(&pull_ctx, req)

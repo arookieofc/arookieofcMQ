@@ -2,6 +2,11 @@
 //!
 //! 全局常量与工具函数（命名空间默认值、日志/系统 Topic 等）。
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+
+use crate::common::message::{decode_properties, encode_properties};
+
 /// 默认生产者组
 pub const DEFAULT_PRODUCER_GROUP: &str = "DEFAULT_PRODUCER";
 /// 默认消费者组
@@ -36,6 +41,14 @@ pub const WS_DOMAIN_SUBGROUP: &str = "nsaddr";
 pub const RETRY_GROUP_TOPIC_PREFIX: &str = "%RETRY%";
 /// Java: MixAll.DLQ_GROUP_TOPIC_PREFIX（MixAll.java:78）
 pub const DLQ_GROUP_TOPIC_PREFIX: &str = "%DLQ%";
+/// Java: MixAll.REPLY_TOPIC_POSTFIX（MixAll.java:79）—— `<cluster>_REPLY_TOPIC`
+/// 的后缀；原先在 `broker::client_manager` 本地定义，现收敛至此
+/// （`TopicConfigManager.java:143-148` 预置回执 topic 用）。
+pub const REPLY_TOPIC_POSTFIX: &str = "REPLY_TOPIC";
+/// Java: MixAll.REPLY_MESSAGE_FLAG（MixAll.java:80）—— `MSG_TYPE` 属性取此值
+/// 时为回执消息（`MQClientAPIImpl#sendMessage` L440-475 的 isReply 分支依据）。
+/// GitHub release-4.9.2 `MixAll.java` 取值（本地无该文件，值经 wire 行为核实）。
+pub const REPLY_MESSAGE_FLAG: &str = "reply";
 /// Java: MixAll.DEFAULT_TRACE_REGION_ID（MixAll.java:81）
 pub const DEFAULT_TRACE_REGION_ID: &str = "DefaultRegion";
 
@@ -47,6 +60,13 @@ pub fn get_retry_topic(consumer_group: &str) -> String {
 /// Java: MixAll#getDLQTopic（MixAll.java:110-112）
 pub fn get_dlq_topic(consumer_group: &str) -> String {
     format!("{}{}", DLQ_GROUP_TOPIC_PREFIX, consumer_group)
+}
+
+/// Java: MixAll#getReplyTopic（MixAll.java:114-116，GitHub release-4.9.2 原文，
+/// 本地无该文件）：`clusterName + "_" + REPLY_TOPIC_POSTFIX`。
+/// broker 预置回执 topic（`TopicConfigManager`）、`sendMessage` 回执落盘共用。
+pub fn get_reply_topic(cluster_name: &str) -> String {
+    format!("{}_{}", cluster_name, REPLY_TOPIC_POSTFIX)
 }
 
 /// Java: MixAll#isSysConsumerGroup（MixAll.java:106-108）
@@ -89,6 +109,124 @@ pub fn broker_vip_channel(is_change: bool, broker_addr: &str) -> String {
     }
 }
 
+/// Java: `org.apache.rocketmq.common.protocol.header.ReplyMessageRequestHeader`
+///（`ReplyMessageRequestHeader.java`，GitHub release-4.9.2 原文，本地无该文件）：
+/// topic / queueId / storeTimestamp / bornHost / storeHost / sysFlag / flag /
+/// properties / bornTimestamp / reconsumeTimes 十字段——正是
+/// `ClientRemotingProcessor#receiveReplyMessage`（L226-273 行）逐一读取的 ext 键。
+/// client 侧 326 解析（`client::client_remoting`）与 broker 侧 326 推回装配
+/// （`broker::processor`）共用此类型，线字节与 Java `makeCustomHeaderToNet` 的
+/// 同名键一致。
+#[derive(Debug, Clone, Default)]
+pub struct ReplyMessageRequestHeader {
+    /// Java: `topic`
+    pub topic: String,
+    /// Java: `queueId`
+    pub queue_id: i32,
+    /// Java: `storeTimestamp`
+    pub store_timestamp: i64,
+    /// Java: `bornHost`（`RemotingUtil#string2SocketAddress` 口径；
+    /// 缺失时以 `None` 承载，client 接收侧填 `0.0.0.0:0` 占位，
+    /// broker 推送侧缺省不写键——见 `receive_reply_message` / `push_reply_message`）。
+    pub born_host: Option<SocketAddr>,
+    /// Java: `storeHost`（同上）
+    pub store_host: Option<SocketAddr>,
+    /// Java: `sysFlag`
+    pub sys_flag: i32,
+    /// Java: `flag`
+    pub flag: i32,
+    /// Java: `properties`（`MessageDecoder#string2messageProperties` 口径）
+    pub properties: HashMap<String, String>,
+    /// Java: `bornTimestamp`
+    pub born_timestamp: i64,
+    /// Java: `reconsumeTimes`
+    pub reconsume_times: i32,
+}
+
+impl ReplyMessageRequestHeader {
+    /// 从 326 请求 extFields 解码（Java: `decodeCommandCustomHeader` 反射填充
+    /// 同名字段 + `checkFields()`）。
+    /// 宽容度（沿 `receive_reply_message` 既有行为，非 Java `@CFNotNull` 严格口径）：
+    /// 数值缺失取 0、topic 缺失取空串、properties 缺失取空表、地址缺失取 `None`；
+    /// 出现但非法（数值/地址解析失败）→ `Err`（对齐 Java catch 全异常分支）。
+    pub fn from_ext_fields(fields: &HashMap<String, String>) -> Result<Self, String> {
+        let parse_i32 = |key: &str| -> Result<i32, String> {
+            match fields.get(key) {
+                None => Ok(0),
+                Some(v) => v
+                    .parse::<i32>()
+                    .map_err(|_| format!("{} format wrong", key)),
+            }
+        };
+        let parse_i64 = |key: &str| -> Result<i64, String> {
+            match fields.get(key) {
+                None => Ok(0),
+                Some(v) => v
+                    .parse::<i64>()
+                    .map_err(|_| format!("{} format wrong", key)),
+            }
+        };
+        let parse_addr = |key: &str| -> Result<Option<SocketAddr>, String> {
+            match fields.get(key) {
+                None => Ok(None),
+                Some(s) => s
+                    .parse::<SocketAddr>()
+                    .map(Some)
+                    .map_err(|_| format!("{} format wrong", key)),
+            }
+        };
+        Ok(Self {
+            topic: fields.get("topic").cloned().unwrap_or_default(),
+            queue_id: parse_i32("queueId")?,
+            store_timestamp: parse_i64("storeTimestamp")?,
+            born_host: parse_addr("bornHost")?,
+            store_host: parse_addr("storeHost")?,
+            sys_flag: parse_i32("sysFlag")?,
+            flag: parse_i32("flag")?,
+            properties: match fields.get("properties") {
+                None => HashMap::new(),
+                Some(s) => decode_properties(s.as_bytes()),
+            },
+            born_timestamp: parse_i64("bornTimestamp")?,
+            reconsume_times: parse_i32("reconsumeTimes")?,
+        })
+    }
+
+    /// 装配 326 请求 extFields（Java: `createRequestCommand(PUSH_REPLY_MESSAGE_TO_CLIENT,
+    /// header)` 的 `makeCustomHeaderToNet`——同名键字符串化；地址缺失不写键，
+    /// properties 按 `messageProperties2String` 编码）。
+    pub fn to_ext_fields(&self) -> HashMap<String, String> {
+        let mut fields = HashMap::new();
+        fields.insert("topic".to_string(), self.topic.clone());
+        fields.insert("queueId".to_string(), self.queue_id.to_string());
+        fields.insert(
+            "storeTimestamp".to_string(),
+            self.store_timestamp.to_string(),
+        );
+        if let Some(addr) = self.born_host {
+            fields.insert("bornHost".to_string(), addr.to_string());
+        }
+        if let Some(addr) = self.store_host {
+            fields.insert("storeHost".to_string(), addr.to_string());
+        }
+        fields.insert("sysFlag".to_string(), self.sys_flag.to_string());
+        fields.insert("flag".to_string(), self.flag.to_string());
+        fields.insert(
+            "properties".to_string(),
+            String::from_utf8(encode_properties(&self.properties)).unwrap_or_default(),
+        );
+        fields.insert(
+            "bornTimestamp".to_string(),
+            self.born_timestamp.to_string(),
+        );
+        fields.insert(
+            "reconsumeTimes".to_string(),
+            self.reconsume_times.to_string(),
+        );
+        fields
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +266,14 @@ mod tests {
         // 非法输入不 panic、原样返回（偏差：Java 抛异常）
         assert_eq!(broker_vip_channel(true, "no-port"), "no-port");
         assert_eq!(broker_vip_channel(true, "127.0.0.1:abc"), "127.0.0.1:abc");
+    }
+
+    /// Java: MixAll#getReplyTopic（MixAll.java:114-116）+ REPLY 常量（:79-80）
+    #[test]
+    fn reply_topic_helpers() {
+        assert_eq!(REPLY_TOPIC_POSTFIX, "REPLY_TOPIC");
+        assert_eq!(REPLY_MESSAGE_FLAG, "reply");
+        assert_eq!(get_reply_topic("TestCluster"), "TestCluster_REPLY_TOPIC");
     }
 
     /// Java: namesrv 地址与 WS 域名常量（MixAll.java:50-55）
