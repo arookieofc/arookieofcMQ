@@ -185,6 +185,35 @@ fn main() {
         });
     }
 
+    // ---- ScheduleMessageService 投递线程（Java: ScheduleMessageService#start →
+    //      每个 level 一个 DeliverDelayedMessageTimerTask，FIRST_DELAY_TIME=1s
+    //      首扫；之后每轮按 executeOnTimeup 出口重排：未到期睡 countdown、
+    //      扫尽睡 100ms、写失败退避 10s）----
+    {
+        let max_level = ctx
+            .message_store
+            .schedule_message_service
+            .lock()
+            .unwrap()
+            .max_delay_level();
+        for level in 1..=max_level {
+            let store = ctx.message_store.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(
+                    arookieofcMQ::store::schedule::FIRST_DELAY_TIME_MILLIS,
+                ));
+                loop {
+                    let outcome = store.deliver_delayed_for_level(
+                        level,
+                        arookieofcMQ::common::message::now_millis(),
+                    );
+                    std::thread::sleep(Duration::from_millis(outcome.next_delay_millis));
+                }
+            });
+        }
+        println!("⏳ 延迟投递线程已启动（{} 个 level，与 Java TimerTask 一一对应）", max_level);
+    }
+
     // ========== 3. Client: 先查路由（Java: MQClientInstance.updateTopicRouteInfoFromNameServer）==========
     let api = MQClientAPIImpl::new("127.0.0.1:9876").expect("连接 namesrv 失败");
     let route = api
@@ -301,6 +330,21 @@ fn main() {
     println!(
         "⏳ SCHEDULE_TOPIC_XXXX/queueId=0 → SUCCESS msgCount={}（到期后 ScheduleMessageService 还原投递）",
         sched_resp.get_ext_field("msgCount").unwrap_or(""),
+    );
+
+    // ---- 投递线程到期自动还原（Java: DeliverDelayedMessageTimerTask，
+    //      level-1 = 1s；等 3s 让投递线程跑完投递+分发）----
+    println!("⏳ 等待延迟投递（level-1 = 1s）…");
+    std::thread::sleep(Duration::from_millis(3000));
+    let mut pull_back = RemotingCommand::create_request(RequestCode::PullMessage);
+    pull_back.set_ext_field("topic", "TopicTest");
+    pull_back.set_ext_field("queueId", "1");
+    pull_back.set_ext_field("queueOffset", "0");
+    let back_resp = client.invoke_sync(pull_back).expect("拉取失败");
+    assert_eq!(back_resp.code, ResponseCode::Success as i32);
+    assert_eq!(back_resp.get_ext_field("msgCount"), Some("1"));
+    println!(
+        "✅ 到期自动投递 → TopicTest/queueId=1 可拉取 msgCount=1（REAL_TOPIC/REAL_QID 还原）",
     );
 
     // ---- 清理（Java: shutdown 钩子; 服务器线程因 accept 循环不返回, 进程直接退出）----

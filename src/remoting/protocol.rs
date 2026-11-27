@@ -1,7 +1,8 @@
 //! RocketMQSerializable —— 1:1 对齐
 //! `org.apache.rocketmq.remoting.protocol.RocketMQSerializable`
 //! （组帧部分对齐 `org.apache.rocketmq.remoting.protocol.RemotingCommand`
-//! 的 `encode` / `decode`）
+//! 的 `encode` / `decode`；JSON 头分支对齐
+//! `org.apache.rocketmq.remoting.protocol.RemotingSerializable`）
 //!
 //! RocketMQ 私有二进制协议的编解码。线上帧布局（Java `RemotingCommand#encode`
 //! → `NettyEncoder` 写出；反方向 netty `LengthFieldBasedFrameDecoder` 按
@@ -15,23 +16,29 @@
 //!            [1] = (headerLen >> 16) & 0xFF
 //!            [2] = (headerLen >> 8) & 0xFF
 //!            [3] = headerLen & 0xFF
-//! header[headerLen] —— rocketMQProtocolEncode 输出：
-//!         int16 code / byte language / int16 version / int32 opaque /
-//!         int32 flag / int32 remarkLen + remark 字节（0 = null 或空串）/
-//!         int32 extLen + 连接块 [int16 keyLen][key][int32 valLen][val] ...
+//! header[headerLen] —— RemotingCommand#headerEncode 按 serializeType
+//!         二选一：
+//!         ROCKETMQ → RocketMQSerializable#rocketMQProtocolEncode 输出：
+//!             int16 code / byte language / int16 version / int32 opaque /
+//!             int32 flag / int32 remarkLen + remark 字节（0 = null 或空串）/
+//!             int32 extLen + 连接块 [int16 keyLen][key][int32 valLen][val] ...
+//!         JSON → RemotingSerializable#encode 输出（fastjson JSON 文本，
+//!             见 `json_header_encode`；Java 默认 serializeType 即 JSON）
 //! body[bodyLen]
 //! ```
 //!
 //! 函数 ↔ Java 对照：
 //!
-//! | Rust           | Java                                                 |
-//! |----------------|------------------------------------------------------|
-//! | `encode`       | `RocketMQSerializable#rocketMQProtocolEncode`        |
-//! | `decode`       | `RocketMQSerializable#rocketMQProtocolDecode`        |
-//! | `encode_frame` | `RemotingCommand#encode`（int32 总长 + 帧体）        |
-//! | `decode_frame` | `RemotingCommand#decode`（完整帧，含 int32 总长）     |
-//! | `read_frame`   | `NettyDecoder`（LengthFieldBasedFrameDecoder 分帧）  |
-//! | `write_frame`  | `NettyEncoder`                                       |
+//! | Rust                  | Java                                                  |
+//! |-----------------------|-------------------------------------------------------|
+//! | `encode`              | `RocketMQSerializable#rocketMQProtocolEncode`         |
+//! | `decode`              | `RocketMQSerializable#rocketMQProtocolDecode`         |
+//! | `json_header_encode`  | `RemotingSerializable#encode`（JSON 头写出，fastjson） |
+//! | `json_header_decode`  | `RemotingSerializable#decode`（JSON 头解析，fastjson） |
+//! | `encode_frame`        | `RemotingCommand#encode`（int32 总长 + 帧体）         |
+//! | `decode_frame`        | `RemotingCommand#decode`（完整帧，含 int32 总长）     |
+//! | `read_frame`          | `NettyDecoder`（LengthFieldBasedFrameDecoder 分帧）   |
+//! | `write_frame`         | `NettyEncoder`                                        |
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};

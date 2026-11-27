@@ -37,6 +37,29 @@ pub fn delay_level_to_queue_id(delay_level: i32) -> i32 {
     delay_level - 1
 }
 
+/// Java: `ScheduleMessageService#queueId2DelayLevel`
+pub fn queue_id_to_delay_level(queue_id: i32) -> i32 {
+    queue_id + 1
+}
+
+/// `deliver_once` 的返回 —— 对应 Java `executeOnTimeup` 三个出口处的
+/// `timer.schedule(...)` 重排参数：
+///
+/// | 出口 | next_offset | next_delay_millis |
+/// |---|---|---|
+/// | 未到期（countdown>0） | 停在未到期条目 | countdown（到点即投） |
+/// | putMessage != PUT_OK | nextOffset | DELAY_FOR_A_PERIOD(10s) 退避 |
+/// | 扫尽（for 结束） | offset + 单元数 | DELAY_FOR_A_WHILE(100ms) |
+///
+/// 驱动线程（Java: Timer）依 next_delay_millis 决定下轮 sleep。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliverOnceOutcome {
+    /// Java: updateOffset(delayLevel, nextOffset) 写入的扫描 offset
+    pub next_offset: i64,
+    /// Java: timer.schedule(task, delay) 的 delay 参数
+    pub next_delay_millis: u64,
+}
+
 /// Java: ScheduleMessageService —— 延迟级别表 + 投递进度
 pub struct ScheduleMessageService {
     /// Java: delayLevelTable: level → delayMillis
@@ -174,24 +197,33 @@ impl ScheduleMessageService {
     ///
     /// 由 DefaultMessageStore 驱动：读 SCHEDULE topic 指定 level 的
     /// ConsumeQueue，tagsCode 即投递时间戳；到期（countdown<=0）的消息
-    /// `messageTimeup` 还原后经 write_store 写回。返回本轮处理后的
-    /// 下一个扫描 offset（Java: offset + i/CQ_STORE_UNIT_SIZE）。
+    /// `messageTimeup` 还原后经 write_store 写回。
+    ///
+    /// 与 Java 逐分支对齐（executeOnTimeup 原文 302-429 行）：
+    /// - 到期但 read_message 返回 None（Java: lookMessageByOffset==null，
+    ///   if(msgExt!=null) 整块落空）→ for 头推进 i，**跳过该条前进**
+    /// - 还原后 topic == RMQ_SYS_TRANS_HALF_TOPIC → [BUG] 日志丢弃 continue
+    /// - write_store 返回 false（Java: putMessage != PUT_OK）→
+    ///   updateOffset(nextOffset) + 下轮退避 DELAY_FOR_A_PERIOD(10s)
+    /// - message_timeup 还原失败（Java: catch Exception → drop it 日志）
+    ///   → 跳过该条前进
+    /// - 未到期 → updateOffset(nextOffset) + 下轮 countdown 后再来
+    /// - 队列扫尽 → 下轮 DELAY_FOR_A_WHILE(100ms) 再扫
     ///
     /// `now_millis` 由调用方传入（测试可控）。
     pub fn deliver_once<F>(
         &mut self,
         delay_level: i32,
         now_millis: i64,
-        // (queue_offset, deliver_timestamp_from_tags_code, read_message) → Option<MessageExt>
+        // read_entry(queue_offset) → Option<(commitLogOffset, tagsCode, look_message 结果)>
         mut read_entry: F,
         // write_store(&MessageExtBrokerInner) -> bool（PUT_OK）
         mut write_store: impl FnMut(&MessageExtBrokerInner) -> bool,
-    ) -> i64
+    ) -> DeliverOnceOutcome
     where
         F: FnMut(i64) -> Option<(i64, i64, Option<MessageExt>)>,
     {
         let start_offset = self.offset_table.get(&delay_level).copied().unwrap_or(0);
-        let mut next_offset = start_offset;
         let mut i = 0i64;
         loop {
             match read_entry(start_offset + i) {
@@ -200,30 +232,65 @@ impl ScheduleMessageService {
                     let deliver_ts =
                         self.correct_deliver_timestamp(delay_level, now_millis, tags_code);
                     let countdown = deliver_ts - now_millis;
+                    let next_offset = start_offset + i;
                     // Java: countdown<=0 → lookMessageByOffset + messageTimeup + putMessage
                     if countdown <= 0 {
                         if let Some(ext) = msg {
-                            if let Some(inner) = self.message_timeup(&ext) {
-                                if write_store(&inner) {
-                                    // PUT_OK → 继续处理后续条目
+                            match self.message_timeup(&ext) {
+                                Some(inner) => {
+                                    // Java: RMQ_SYS_TRANS_HALF_TOPIC 还原 → [BUG] 丢弃
+                                    if inner.message_ext.message.topic
+                                        == crate::common::topic_validator::RMQ_SYS_TRANS_HALF_TOPIC
+                                    {
+                                        // log.error("[BUG] the real topic of schedule msg
+                                        //   is {}, discard the msg.")
+                                        i += 1;
+                                        continue;
+                                    }
+                                    if write_store(&inner) {
+                                        // PUT_OK → continue（for 头推进 i）
+                                        i += 1;
+                                        continue;
+                                    }
+                                    // Java: putMessage != PUT_OK →
+                                    //   updateOffset(nextOffset) + schedule(DELAY_FOR_A_PERIOD)
+                                    self.offset_table.insert(delay_level, next_offset);
+                                    return DeliverOnceOutcome {
+                                        next_offset,
+                                        next_delay_millis: DELAY_FOR_A_PERIOD_MILLIS,
+                                    };
+                                }
+                                // Java: messageTimeup 抛异常 → catch "drop it"
+                                //   日志后 for 头推进 i（继续处理后续条目）
+                                None => {
                                     i += 1;
-                                    next_offset = start_offset + i;
                                     continue;
                                 }
                             }
                         }
-                        // putMessage 失败/还原失败：Java 保留 nextOffset 停住等下轮
-                        break;
+                        // Java: msgExt==null（lookMessageByOffset 落空）——
+                        // if(msgExt!=null) 整块不执行，for 头推进 i
+                        i += 1;
+                        continue;
                     }
-                    // 未到期：本轮到此为止（Java break 后 schedule DELAY_FOR_A_WHILE）
-                    break;
+                    // Java: countdown > 0 → updateOffset(nextOffset) +
+                    //   schedule(new Task(delayLevel, nextOffset), countdown)
+                    self.offset_table.insert(delay_level, next_offset);
+                    return DeliverOnceOutcome {
+                        next_offset,
+                        next_delay_millis: countdown.max(1) as u64,
+                    };
                 }
-                None => break, // 队列扫尽（Java: i >= bufferCQ.getSize() 出循环）
+                None => break, // 队列扫尽（Java: for 出循环 → DELAY_FOR_A_WHILE）
             }
         }
-        // Java: updateOffset(delayLevel, nextOffset)
+        // Java: for 结束 → updateOffset(nextOffset) + schedule(DELAY_FOR_A_WHILE)
+        let next_offset = start_offset + i;
         self.offset_table.insert(delay_level, next_offset);
-        next_offset
+        DeliverOnceOutcome {
+            next_offset,
+            next_delay_millis: DELAY_FOR_A_WHILE_MILLIS,
+        }
     }
 
     /// Java: updateOffset —— 持久化恢复用
@@ -346,7 +413,7 @@ mod tests {
         ];
         let mut it = entries.into_iter();
         let written: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-        let next = svc.deliver_once(
+        let outcome = svc.deliver_once(
             1,
             now,
             |_off| it.next().flatten(),
@@ -355,8 +422,155 @@ mod tests {
                 true
             },
         );
-        assert_eq!(next, 1, "只投递了 offset0，停在 offset1");
+        assert_eq!(outcome.next_offset, 1, "只投递了 offset0，停在 offset1");
+        assert_eq!(
+            outcome.next_delay_millis, 500,
+            "Java: schedule(nextOffset, countdown) —— 到点即投"
+        );
         assert_eq!(*written.lock().unwrap(), vec![0], "还原的 queueId=0");
         assert_eq!(svc.get_offset(1), 1, "offsetTable 已推进");
+    }
+
+    /// Java: executeOnTimeup —— lookMessageByOffset 落空（msgExt==null）
+    /// 时 if(msgExt!=null) 整块不执行、for 头推进 i：坏条目必须跳过前进，
+    /// 不得停住卡死后续到期消息。
+    #[test]
+    fn deliver_once_skips_unreadable_entry_and_continues() {
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mk = |qid: &str| {
+            let mut ext = MessageExt::new(RMQ_SYS_SCHEDULE_TOPIC, b"x".to_vec(), host);
+            ext.message.properties.insert(
+                message_const::PROPERTY_REAL_TOPIC.to_string(),
+                "RealTopic".to_string(),
+            );
+            ext.message.properties.insert(
+                message_const::PROPERTY_REAL_QUEUE_ID.to_string(),
+                qid.to_string(),
+            );
+            ext
+        };
+        let now = 10_000i64;
+        // offset0 的 CommitLog 读不回（None），offset1 正常到期
+        let entries = vec![
+            Some((0i64, now - 1000, None)),
+            Some((1i64, now - 1000, Some(mk("7")))),
+            None,
+        ];
+        let mut it = entries.into_iter();
+        let written: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+        let outcome = svc.deliver_once(
+            1,
+            now,
+            |_off| it.next().flatten(),
+            |inner| {
+                written.lock().unwrap().push(inner.message_ext.queue_id);
+                true
+            },
+        );
+        assert_eq!(outcome.next_offset, 2, "坏条目跳过后 offset1 正常投递");
+        assert_eq!(*written.lock().unwrap(), vec![7]);
+        assert_eq!(outcome.next_delay_millis, DELAY_FOR_A_WHILE_MILLIS);
+    }
+
+    /// Java: messageTimeup 抛异常 → catch "drop it" → 前进；
+    /// REAL_TOPIC 缺失（还原失败）同此路径。
+    #[test]
+    fn deliver_once_drops_unrestorable_entry() {
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+        // 无 REAL_* 属性 → message_timeup None
+        let bad = MessageExt::new(RMQ_SYS_SCHEDULE_TOPIC, b"x".to_vec(), host);
+        let mut good = MessageExt::new(RMQ_SYS_SCHEDULE_TOPIC, b"y".to_vec(), host);
+        good.message.properties.insert(
+            message_const::PROPERTY_REAL_TOPIC.to_string(),
+            "RealTopic".to_string(),
+        );
+        good.message.properties.insert(
+            message_const::PROPERTY_REAL_QUEUE_ID.to_string(),
+            "2".to_string(),
+        );
+        let now = 10_000i64;
+        let entries = vec![
+            Some((0i64, now - 1000, Some(bad))),
+            Some((1i64, now - 1000, Some(good))),
+            None,
+        ];
+        let mut it = entries.into_iter();
+        let mut wrote = 0;
+        let outcome = svc.deliver_once(1, now, |_off| it.next().flatten(), |_| {
+            wrote += 1;
+            true
+        });
+        assert_eq!(outcome.next_offset, 2, "还原失败的条目被丢弃");
+        assert_eq!(wrote, 1, "只投递了可还原的一条");
+    }
+
+    /// Java: 还原后 topic == RMQ_SYS_TRANS_HALF_TOPIC →
+    /// log.error("[BUG] the real topic of schedule msg is ...") + 丢弃
+    #[test]
+    fn deliver_once_discards_half_topic_restore() {
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut half = MessageExt::new(RMQ_SYS_SCHEDULE_TOPIC, b"x".to_vec(), host);
+        half.message.properties.insert(
+            message_const::PROPERTY_REAL_TOPIC.to_string(),
+            crate::common::topic_validator::RMQ_SYS_TRANS_HALF_TOPIC.to_string(),
+        );
+        half.message.properties.insert(
+            message_const::PROPERTY_REAL_QUEUE_ID.to_string(),
+            "0".to_string(),
+        );
+        let now = 10_000i64;
+        let entries = vec![Some((0i64, now - 1000, Some(half))), None];
+        let mut it = entries.into_iter();
+        let mut wrote = 0;
+        let outcome = svc.deliver_once(1, now, |_off| it.next().flatten(), |_| {
+            wrote += 1;
+            true
+        });
+        assert_eq!(wrote, 0, "[BUG] half topic 还原必须丢弃");
+        assert_eq!(outcome.next_offset, 1, "continue 前进");
+    }
+
+    /// Java: putMessage != PUT_OK → updateOffset(nextOffset) +
+    /// schedule(DELAY_FOR_A_PERIOD=10s) 退避重试
+    #[test]
+    fn deliver_once_backs_off_when_write_fails() {
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut ext = MessageExt::new(RMQ_SYS_SCHEDULE_TOPIC, b"x".to_vec(), host);
+        ext.message.properties.insert(
+            message_const::PROPERTY_REAL_TOPIC.to_string(),
+            "RealTopic".to_string(),
+        );
+        ext.message.properties.insert(
+            message_const::PROPERTY_REAL_QUEUE_ID.to_string(),
+            "0".to_string(),
+        );
+        let now = 10_000i64;
+        let entries = vec![
+            Some((0i64, now - 1000, Some(ext))),
+            None,
+        ];
+        let mut it = entries.into_iter();
+        let outcome = svc.deliver_once(1, now, |_off| it.next().flatten(), |_| false);
+        assert_eq!(outcome.next_offset, 0, "停在写失败的条目");
+        assert_eq!(
+            outcome.next_delay_millis, DELAY_FOR_A_PERIOD_MILLIS,
+            "Java: schedule(DELAY_FOR_A_PERIOD=10s) 退避"
+        );
+        assert_eq!(svc.get_offset(1), 0, "updateOffset 已写回");
+    }
+
+    /// Java: queueId2DelayLevel —— delayLevel2QueueId 的反函数
+    #[test]
+    fn queue_id_to_delay_level_is_inverse() {
+        assert_eq!(queue_id_to_delay_level(0), 1);
+        assert_eq!(queue_id_to_delay_level(17), 18);
+        assert_eq!(
+            queue_id_to_delay_level(delay_level_to_queue_id(5)),
+            5
+        );
     }
 }
