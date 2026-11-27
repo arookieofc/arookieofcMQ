@@ -5,6 +5,7 @@
 //! | `command`     | `RemotingCommand` / `CommandCode` / `RemotingCommandType` / `ResponseCode` / `LanguageCode` |
 //! | `protocol`    | `RocketMQSerializable`（自定义二进制协议编解码）+ `RemotingSerializable#decode`（JSON 头解码） |
 //! | `net`         | `NettyRemotingServer` / `NettyRemotingClient`（processRequestCommand 等） |
+//! | `request_task` | `NettyRequestProcessor` / `AsyncNettyRequestProcessor` / `RequestTask` |
 //!
 //! RocketMQ 私有协议帧布局（Java `RemotingCommand#encode` 组帧 +
 //! `headerEncode` 按 serializeTypeCurrentRPC 二选一：默认 JSON 头
@@ -25,7 +26,9 @@
 pub mod command;
 pub mod net;
 pub mod protocol;
+pub mod request_task;
 
 pub use command::*;
 pub use net::*;
 pub use protocol::*;
+pub use request_task::{AsyncNettyRequestProcessor, NettyRequestProcessor, RequestTask};

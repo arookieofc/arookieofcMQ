@@ -7,14 +7,26 @@
 //! - `MessageDecoder`    ↔ `org.apache.rocketmq.common.message.MessageDecoder`
 //! - `DataVersion`       ↔ `org.apache.rocketmq.common.DataVersion`
 
+pub mod channel_util;
+pub mod correlation_id;
 pub mod data_version;
 pub mod executor;
 pub mod filter;
+pub mod filter_context;
+pub mod group_list;
 pub mod heartbeat_data;
+pub mod http_tiny;
+pub mod io_tiny;
 pub mod message;
 pub mod mix_all;
+pub mod mq_protos_helper;
+pub mod name_server_address;
 pub mod perm_name;
 pub mod protocol_header;
+pub mod rollback_stats;
+pub mod round_queue;
+pub mod sys_flag;
+pub mod thread_utils;
 pub mod topic_validator;
 pub mod zip;
 

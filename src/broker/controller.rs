@@ -19,9 +19,12 @@
 //!
 //! DEVIATIONS（std-only，无线格式影响）：
 //! - remoting 双服务（`NettyRemotingServer` + fast 端口-2）、八线程池、
-//!   `BrokerFastFailure`、`FileWatchService`（TLS 热载）、ACL/RPC hooks、
-//!   DLeger、`MessageStorePluginContext`、`CommitLogDispatcherCalcBitMap`、
+//!   `FileWatchService`（TLS 热载）、ACL/RPC hooks、DLeger、
 //!   `BrokerStats/record` 日调度：无 executor/channel，全部 deferred；
+//!   `BrokerFastFailure` 见 `broker::fast_failure`（阈值 + 队列清扫已落地，
+//!   fast/普通线程池接线随 executor 扩展）；
+//!   `MessageStorePluginContext` 见 `broker::plugin`；
+//!   `CommitLogDispatcherCalcBitMap` 见 `default_message_store::CommitLogDispatcherCalcBitMap`；
 //!   定时任务群（`initialize` 330-440 行 + `start` 891-900 行）收敛为调用方驱动的
 //!   [`BrokerController::register_due`] / [`BrokerController::slave_sync_due`]
 //!   判定 + [`BrokerController::mark_registered`] / `mark_slave_synced`

@@ -333,6 +333,9 @@ pub struct SubscriptionData {
 }
 
 impl SubscriptionData {
+    /// Java: `SubscriptionData.java` —— `public final static String SUB_ALL = "*"`.
+    pub const SUB_ALL: &str = "*";
+
     /// Java 42-44 行默认构造：`classFilterMode=false`、集合空、
     /// `subVersion=now`、`expressionType="TAG"`、`topic/subString` null。
     pub fn new() -> Self {
