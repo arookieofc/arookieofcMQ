@@ -180,6 +180,124 @@ impl EndTransactionRequestHeader {
             msg_id,
         })
     }
+
+    /// Java: `RemotingCommand#createRequestCommand(END_TRANSACTION, header)` 的
+    /// 反射装配（`makeCustomHeaderToNet`）—— 把 7 字段写成 extFields 字符串
+    /// （long/bool 均为十进制/`true` 文本；`transactionId` 为空时同样写出，
+    /// 与 Java 反射对 null 的处理一致可观测）。
+    pub fn to_ext_fields(&self) -> HashMap<String, String> {
+        let mut fields = HashMap::new();
+        fields.insert("producerGroup".to_string(), self.producer_group.clone());
+        fields.insert(
+            "tranStateTableOffset".to_string(),
+            self.tran_state_table_offset.to_string(),
+        );
+        fields.insert(
+            "commitLogOffset".to_string(),
+            self.commit_log_offset.to_string(),
+        );
+        fields.insert(
+            "commitOrRollback".to_string(),
+            self.commit_or_rollback.to_string(),
+        );
+        fields.insert(
+            "fromTransactionCheck".to_string(),
+            self.from_transaction_check.to_string(),
+        );
+        fields.insert("transactionId".to_string(), self.transaction_id.clone());
+        fields.insert("msgId".to_string(), self.msg_id.clone());
+        fields
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CheckTransactionStateRequestHeader —— 对齐
+// `org.apache.rocketmq.common.protocol.header.CheckTransactionStateRequestHeader`
+// ---------------------------------------------------------------------------
+
+/// Java 头 5 字段（`CheckTransactionStateRequestHeader.java` 4.9.2 原文）：
+/// broker 回查 direction（`CHECK_TRANSACTION_STATE`=39）由
+/// `AbstractTransactionalMessageCheckListener#sendCheckMessage` 装配、
+/// `ClientRemotingProcessor#checkTransactionState` 解码。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckTransactionStateRequestHeader {
+    /// Java: `tranStateTableOffset`（`@CFNotNull`）—— 半消息 queueOffset
+    pub tran_state_table_offset: i64,
+    /// Java: `commitLogOffset`（`@CFNotNull`）—— 半消息 commitlog 偏移
+    pub commit_log_offset: i64,
+    /// Java: `msgId` —— `UNIQ_CLIENT_MESSAGE_ID_KEYIDX` 属性
+    /// （`sendCheckMessage` 63 行：`setMsgId(getUserProperty(...))`，
+    /// 缺属性时 Java 为 null，本项目记为空串）
+    pub msg_id: String,
+    /// Java: `transactionId` —— 与 msgId 同值
+    /// （64 行：`setTransactionId(getMsgId())`；同上缺属性即空串）
+    pub transaction_id: String,
+    /// Java: `offsetMsgId` —— `msgExt.getMsgId()`（CommitLog 定位串）
+    pub offset_msg_id: String,
+}
+
+impl CheckTransactionStateRequestHeader {
+    pub fn new(
+        tran_state_table_offset: i64,
+        commit_log_offset: i64,
+        msg_id: &str,
+        transaction_id: &str,
+        offset_msg_id: &str,
+    ) -> Self {
+        Self {
+            tran_state_table_offset,
+            commit_log_offset,
+            msg_id: msg_id.to_string(),
+            transaction_id: transaction_id.to_string(),
+            offset_msg_id: offset_msg_id.to_string(),
+        }
+    }
+
+    /// 从 RemotingCommand extFields 解码（Java:
+    /// `decodeCommandCustomHeader` 反射填充同名字段）。
+    /// - `tranStateTableOffset`/`commitLogOffset` 为 `@CFNotNull` Long：
+    ///   缺失或数值非法 → `Err`（Java 反射填充时抛 `RemotingCommandException`）；
+    /// - `checkFields()` 为空实现（37-38 行原文即空方法）——此处不做任何
+    ///   值校验（与 `EndTransactionRequestHeader` 的精确相等判定不同）。
+    pub fn from_ext_fields(fields: &HashMap<String, String>) -> Result<Self, String> {
+        let required = |k: &str| {
+            fields
+                .get(k)
+                .cloned()
+                .ok_or_else(|| format!("{} is null", k))
+        };
+        let tran_state_table_offset: i64 = required("tranStateTableOffset")?
+            .parse()
+            .map_err(|_| "tranStateTableOffset format wrong".to_string())?;
+        let commit_log_offset: i64 = required("commitLogOffset")?
+            .parse()
+            .map_err(|_| "commitLogOffset format wrong".to_string())?;
+        Ok(Self {
+            tran_state_table_offset,
+            commit_log_offset,
+            msg_id: fields.get("msgId").cloned().unwrap_or_default(),
+            transaction_id: fields.get("transactionId").cloned().unwrap_or_default(),
+            offset_msg_id: fields.get("offsetMsgId").cloned().unwrap_or_default(),
+        })
+    }
+
+    /// Java: `createRequestCommand(CHECK_TRANSACTION_STATE, header)` 的反射
+    /// 装配（long 字段十进制文本；String 缺值即空串）。
+    pub fn to_ext_fields(&self) -> HashMap<String, String> {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "tranStateTableOffset".to_string(),
+            self.tran_state_table_offset.to_string(),
+        );
+        fields.insert(
+            "commitLogOffset".to_string(),
+            self.commit_log_offset.to_string(),
+        );
+        fields.insert("msgId".to_string(), self.msg_id.clone());
+        fields.insert("transactionId".to_string(), self.transaction_id.clone());
+        fields.insert("offsetMsgId".to_string(), self.offset_msg_id.clone());
+        fields
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@
 //! 心跳时间戳超时摘除（对齐 scanNotActiveChannel 的兜底语义）。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
@@ -106,7 +107,15 @@ pub struct ConsumerGroupInfoSnapshot {
 /// Java: ProducerManager（producerTable: group → channel 表）
 #[derive(Default)]
 pub struct ProducerManager {
-    producer_table: Mutex<HashMap<String, HashMap<String, i64>>>,
+    /// Java: `groupChannelTable: group → (Channel → ClientChannelInfo)`。
+    /// std-only 无 Netty Channel：回查是 broker 另起 TCP 连回 producer 的
+    /// 监听地址（`ClientRemotingProcessor` 所在），此处以 clientId 字符串
+    /// 承载该地址（注册时 `clientId = producer 监听 addr`，
+    /// 见 `get_available_channel` 注释）。
+    producer_table: Mutex<HashMap<String, Vec<String>>>,
+    /// Java: `PositiveAtomicCounter positiveAtomicCounter` ——
+    /// `getAvailableChannel` 的轮询游标（`incrementAndGet() % size`）。
+    round_robin: AtomicUsize,
 }
 
 impl ProducerManager {
@@ -114,24 +123,77 @@ impl ProducerManager {
         Self::default()
     }
 
-    /// Java: registerProducer
+    /// Java: registerProducer —— 会话表幂等（同 clientId 重复注册只刷新）
     pub fn register_producer(&self, group: &str, client_id: &str) {
         let mut table = self.producer_table.lock().unwrap();
-        table
-            .entry(group.to_string())
-            .or_default()
-            .insert(client_id.to_string(), now_millis());
+        let channels = table.entry(group.to_string()).or_default();
+        if !channels.iter().any(|c| c == client_id) {
+            channels.push(client_id.to_string());
+        }
     }
 
     /// Java: unregisterProducer
     pub fn unregister_producer(&self, group: &str, client_id: &str) {
         let mut table = self.producer_table.lock().unwrap();
         if let Some(channels) = table.get_mut(group) {
-            channels.remove(client_id);
+            channels.retain(|c| c != client_id);
             if channels.is_empty() {
                 table.remove(group);
             }
         }
+    }
+
+    /// Java: `ProducerManager#getAvailableChannel(groupId)`（134-172 行）。
+    ///
+    /// - `groupId == null` → `None`（Rust 无 null：空串走“查无此组”分支，
+    ///   同样 warn + `None`，见下）；
+    /// - 组不存在 → warn `Check transaction failed, channel table is empty. groupId={}`
+    ///   + `None`；组内无通道 → warn `Channel list is empty. groupId={}` + `None`；
+    /// - 否则轮询起点连探 `GET_AVAILABLE_CHANNEL_RETRY_COUNT = 3` 次。
+    ///
+    /// 通道存活判定（`channel.isActive() && channel.isWritable()`）：
+    /// Netty 状态在 std-only 无对应物——回查连接是“用时现建、用完即关”
+    /// 的 TCP 短连（见 `Broker2Client`），无常驻 channel 可探活；
+    /// 此处通道恒视为可用，首探即中（`lastActiveChannel` 回退位恒为末探通道，
+    /// 形状与原文一致）。
+    pub fn get_available_channel(&self, group_id: &str) -> Option<String> {
+        const GET_AVAILABLE_CHANNEL_RETRY_COUNT: usize = 3;
+        let table = self.producer_table.lock().unwrap();
+        let channels = match table.get(group_id) {
+            Some(c) => c,
+            None => {
+                eprintln!(
+                    "Check transaction failed, channel table is empty. groupId={}",
+                    group_id
+                );
+                return None;
+            }
+        };
+        let size = channels.len();
+        if size == 0 {
+            eprintln!("Channel list is empty. groupId={}", group_id);
+            return None;
+        }
+        // Java: index = positiveAtomicCounter.incrementAndGet() % size
+        // （PositiveAtomicCounter 从 0 起 incrementAndGet 首值为 1；
+        // 此处 fetch_add 返回旧值，等价于首值为 0 的轮询——相对偏移恒定，
+        // 多通道轮转语义一致）
+        let mut index = self.round_robin.fetch_add(1, Ordering::SeqCst) % size;
+        let mut last_active: Option<String> = None;
+        let mut count = 0;
+        while count < GET_AVAILABLE_CHANNEL_RETRY_COUNT {
+            let channel = &channels[index];
+            // Java: isOk = channel.isActive() && channel.isWritable() ——
+            // 恒 true（见上），首探即返回
+            let is_ok = true;
+            if is_ok {
+                return Some(channel.clone());
+            }
+            last_active = Some(channel.clone());
+            index = (index + 1) % size;
+            count += 1;
+        }
+        last_active
     }
 }
 
