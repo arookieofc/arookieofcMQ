@@ -9,6 +9,7 @@
 
 pub mod data_version;
 pub mod executor;
+pub mod heartbeat_data;
 pub mod message;
 pub mod mix_all;
 pub mod perm_name;
@@ -16,6 +17,7 @@ pub mod topic_validator;
 
 pub use data_version::DataVersion;
 pub use executor::CallerRunsThreadPool;
+pub use heartbeat_data::*;
 pub use message::*;
 pub use mix_all::*;
 pub use perm_name::*;

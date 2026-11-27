@@ -153,6 +153,10 @@ pub enum RequestCode {
     GetConsumerListByGroup = 38,
     /// Java: `RequestCode#CHECK_TRANSACTION_STATE` = 39（broker → producer 回查方向）
     CheckTransactionState = 39,
+    /// Java: `RequestCode#NOTIFY_CONSUMER_IDS_CHANGED` = 40
+    /// （broker → client，consumer 组 membership 变更，触发立即 rebalance；
+    /// 对齐 `ClientRemotingProcessor#notifyConsumerIdsChanged`）。
+    NotifyConsumerIdsChanged = 40,
     /// Java: `RequestCode#PUT_KV_CONFIG` = 100（namesrv KV 配置写）
     PutKvConfig = 100,
     /// Java: `RequestCode#GET_KV_CONFIG` = 101（namesrv KV 配置读）
@@ -170,6 +174,15 @@ pub enum RequestCode {
     GetTopicsByCluster = 224,
     /// Java: `RequestCode#GET_KVLIST_BY_NAMESPACE` = 219（按 namespace 拉 KV 表）
     GetKvListByNamespace = 219,
+    /// Java: `RequestCode#RESET_CONSUMER_CLIENT_OFFSET` = 220
+    /// （broker → client，`ClientRemotingProcessor#resetOffset`；
+    /// 注意：220 才是 client 侧 reset 分支码。27 = TRIGGER_DELETE_FILES
+    /// 是 broker 本地删文件码，与 client reset 无关）。
+    ResetConsumerClientOffset = 220,
+    /// Java: `RequestCode#GET_CONSUMER_STATUS_FROM_CLIENT` = 221
+    /// （broker → client 已废弃的 `getConsumeStatus` 分支；
+    /// 注意：38 = GET_CONSUMER_LIST_BY_GROUP，与本码无关）。
+    GetConsumerStatusFromClient = 221,
     /// Java: QUERY_DATA_VERSION —— broker 探询 namesrv 侧版本（needRegister）
     QueryDataVersion = 322,
 }
@@ -186,6 +199,7 @@ impl RequestCode {
             37 => Some(RequestCode::EndTransaction),
             38 => Some(RequestCode::GetConsumerListByGroup),
             39 => Some(RequestCode::CheckTransactionState),
+            40 => Some(RequestCode::NotifyConsumerIdsChanged),
             100 => Some(RequestCode::PutKvConfig),
             101 => Some(RequestCode::GetKvConfig),
             102 => Some(RequestCode::DeleteKvConfig),
@@ -195,6 +209,8 @@ impl RequestCode {
             206 => Some(RequestCode::GetAllTopicList),
             216 => Some(RequestCode::DeleteTopicInNamesrv),
             219 => Some(RequestCode::GetKvListByNamespace),
+            220 => Some(RequestCode::ResetConsumerClientOffset),
+            221 => Some(RequestCode::GetConsumerStatusFromClient),
             224 => Some(RequestCode::GetTopicsByCluster),
             322 => Some(RequestCode::QueryDataVersion),
             _ => None,
@@ -463,6 +479,25 @@ mod tests {
         assert_eq!(RequestCode::CheckTransactionState as i32, 39);
         assert_eq!(RequestCode::from_i32(37), Some(RequestCode::EndTransaction));
         assert_eq!(RequestCode::from_i32(39), Some(RequestCode::CheckTransactionState));
+        // Java: NOTIFY_CONSUMER_IDS_CHANGED=40（client 40 分支）；
+        // RESET_CONSUMER_CLIENT_OFFSET=220（client reset 分支；27 是
+        // TRIGGER_DELETE_FILES，与 client 无关）；
+        // GET_CONSUMER_STATUS_FROM_CLIENT=221（38 是 GET_CONSUMER_LIST_BY_GROUP）。
+        assert_eq!(RequestCode::NotifyConsumerIdsChanged as i32, 40);
+        assert_eq!(RequestCode::ResetConsumerClientOffset as i32, 220);
+        assert_eq!(RequestCode::GetConsumerStatusFromClient as i32, 221);
+        assert_eq!(
+            RequestCode::from_i32(40),
+            Some(RequestCode::NotifyConsumerIdsChanged)
+        );
+        assert_eq!(
+            RequestCode::from_i32(220),
+            Some(RequestCode::ResetConsumerClientOffset)
+        );
+        assert_eq!(
+            RequestCode::from_i32(221),
+            Some(RequestCode::GetConsumerStatusFromClient)
+        );
         // Java: PUT_KV_CONFIG=100, GET_KV_CONFIG=101, DELETE_KV_CONFIG=102,
         // GET_KVLIST_BY_NAMESPACE=219（namesrv KVConfig 子系统）
         assert_eq!(RequestCode::PutKvConfig as i32, 100);
