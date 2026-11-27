@@ -38,7 +38,7 @@ use crate::common::message::{
 };
 use crate::common::{filter as sql_filter, mix_all, perm_name, topic_validator};
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
-use crate::store::commit_log::{PutMessageResult, PutMessageStatus};
+use crate::store::commit_log::{MessageExtBatch, PutMessageResult, PutMessageStatus};
 use crate::store::default_message_store::{DefaultMessageStore, GetMessageStatus, MessageFilter};
 use crate::store::transaction::{EndTransactionRequestHeader, TransactionalMessageService};
 
@@ -1284,8 +1284,8 @@ fn consumer_send_msg_back(
 
 /// 批量单条的客户端帧 —— 对齐 MessageDecoder#encodeMessage（客户端拼 batch body
 /// 用的帧格式：TOTALSIZE / MAGICCODE / BODYCRC / FLAG / BODY / PROPERTIES，
-/// 与 CommitLog 落盘帧不同；服务端 asyncSendBatchMessage 只做“解帧→逐条存”，
-/// 见 asyncSendBatchMessage 575-620 行与 asyncPutMessages）。
+/// 与 CommitLog 落盘帧不同；服务端 asyncSendBatchMessage 解帧后经 asyncPutMessages
+/// 原子落盘（575-620 行经 730-846 行），见 asyncPutMessages）。
 struct ClientBatchItem {
     flag: i32,
     body: Vec<u8>,
@@ -1334,11 +1334,12 @@ fn split_batch_body(body: &[u8]) -> Result<Vec<ClientBatchItem>, ()> {
 
 /// 对齐 asyncSendBatchMessage（SendMessageProcessor.java:575-620 行）：
 /// topic 超长（:581-585）→ 事务/delay/TRAN_MSG 拒绝（:588-604，
-/// 对应 asyncPutMessages 738-743 行的 MESSAGE_ILLEGAL）→ 解帧逐条 put →
-/// handlePutMessageResult。
-/// 偏差：Java 同批落盘是原子的（批量 encode 后一次 put），失败整批丢弃；
-/// 本机 store 无批量 put 接口（PhaseA 未落地，在 risks 声明），此处逐条存、
-/// 首错即停，之前已存条目不回滚。
+/// 对应 asyncPutMessages 738-743 行的 MESSAGE_ILLEGAL）→ 解帧经
+/// `put_messages` 原子落盘（Java 同批一次 put，失败整批丢弃；
+/// CommitLog.java:730-846）→ handlePutMessageResult。
+/// 逐条 FLAG/属性由客户端批体透传（`item_flags`/`item_properties`；
+/// 对齐 `MessageExtEncoder#encode(batch)` 1608-1609/1615-1618 行读、
+/// 1648-1649/1678-1684 行写），共享头字段取请求头（批量头语义）。
 fn send_batch_message(
     ctx: &BrokerRequestContext,
     request: &RemotingCommand,
@@ -1390,57 +1391,44 @@ fn send_batch_message(
     if topic_config.filter_type == TopicFilterType::MultiTag {
         sys_flag |= message_sys_flag::MULTI_TAGS_FLAG;
     }
-    let mut msg_ids: Vec<String> = Vec::new();
-    let mut first_queue_offset: i64 = 0;
-    let mut failed: Option<PutMessageResult> = None;
-    for item in &items {
-        let mut props_map = item.properties.clone();
-        for (k, v) in &batch_props {
-            props_map.insert(k.clone(), v.clone());
-        }
-        props_map.insert(
-            message_const::PROPERTY_CLUSTER.to_string(),
-            BROKER_CLUSTER_NAME.to_string(),
-        );
-        let mut ext = MessageExt::new(&header.topic, item.body.clone(), store_host_v4());
-        ext.queue_id = queue_id;
-        ext.sys_flag = sys_flag;
-        ext.born_timestamp = header.born_timestamp;
-        ext.store_host = store_host_v4();
-        ext.reconsume_times = header.reconsume_times;
-        ext.message.flag = item.flag;
-        ext.message.properties = props_map;
-        let mut inner = MessageExtBrokerInner::from_ext(ext);
-        let result = ctx.message_store.put_message(&mut inner);
-        ctx.message_store.dispatch_commit_log();
-        if result.status == PutMessageStatus::Ok {
-            msg_ids.push(MessageDecoder::create_message_id(
-                &SocketAddr::V4(store_host_v4()),
-                result.wrote_offset,
-            ));
-            if msg_ids.len() == 1 {
-                first_queue_offset = result.queue_offset;
-            }
-        } else {
-            failed = Some(result);
-            break;
-        }
-    }
-    if let Some(result) = failed {
-        apply_put_message_result(
-            &mut response,
-            &result,
-            queue_id,
-            "",
-            result.queue_offset,
-        );
+    // Java: 批属性（header 级）拼接到各子消息（`encode(batch)` 1682-1684 行）；
+    // 此处先进 batch.properties（逐条帧属性经 `item_properties` 另行透传，
+    // 合并时批属性覆盖同名键），CLUSTER 同单条路径注入。
+    let mut shared_props = batch_props;
+    shared_props.insert(
+        message_const::PROPERTY_CLUSTER.to_string(),
+        BROKER_CLUSTER_NAME.to_string(),
+    );
+    let mut batch = MessageExtBatch {
+        topic: header.topic.clone(),
+        queue_id,
+        flag: header.flag,
+        sys_flag,
+        born_timestamp: header.born_timestamp,
+        born_host: store_host_v4(),
+        store_host: store_host_v4(),
+        born_host_v6: None,
+        store_host_v6: None,
+        reconsume_times: header.reconsume_times,
+        prepared_transaction_offset: 0,
+        delay_time_level: 0,
+        wait_store_msg_ok: true,
+        bodies: items.iter().map(|it| it.body.clone()).collect(),
+        item_flags: Some(items.iter().map(|it| it.flag).collect()),
+        item_properties: Some(items.iter().map(|it| it.properties.clone()).collect()),
+        properties: shared_props,
+        store_timestamp: 0,
+    };
+    let result = ctx.message_store.put_messages(&mut batch);
+    ctx.message_store.dispatch_commit_log();
+    if result.status != PutMessageStatus::Ok {
+        let queue_offset = result.queue_offset;
+        apply_put_message_result(&mut response, &result, queue_id, "", queue_offset);
         return response;
     }
-    response.code = ResponseCode::Success as i32;
-    response.remark = None;
-    response.set_ext_field("msgId", &msg_ids.join(","));
-    response.set_ext_field("queueId", &queue_id.to_string());
-    response.set_ext_field("queueOffset", &first_queue_offset.to_string());
+    let msg_id = result.msg_id.clone();
+    let queue_offset = result.queue_offset;
+    apply_put_message_result(&mut response, &result, queue_id, &msg_id, queue_offset);
     // B1c：新消息到达唤醒长轮询（PullRequestHoldService#notifyMessageArriving）。
     notify_message_arriving(ctx, &header.topic, queue_id);
     response
@@ -2045,14 +2033,30 @@ fn pull_message_processor_with_suspend(
     // 二次过滤（`filter.rs#evaluate`，`SelectorParser` 三值语义；
     // store 侧 SQL92 位图初筛占位全过，此处按编译产物对消息属性求值；
     // `%RETRY%` 且 `!filterSupportRetry` 时直通，见 `RetryMessageFilter`）。
-    let mut result = ctx.message_store.get_message_with_filter(
+    let Some(mut result) = ctx.message_store.get_message_with_filter(
         consumer_group,
         topic,
         queue_id,
         queue_offset,
         max_msg_nums,
         Some(&resolved.filter),
-    );
+    ) else {
+        // Java: PullMessageProcessor.java:459-471 —— `getMessage` null 时
+        // 459-462 行先置 SYSTEM_ERROR + remark，464-471 行捎带提交照常
+        // fall-through（`storeOffsetEnable` 与成功路径同条件），再返回。
+        let mut store_offset_enable = broker_allow_suspend;
+        store_offset_enable = store_offset_enable && has_commit_offset_flag;
+        store_offset_enable = store_offset_enable && broker_role() != BrokerRole::Slave;
+        if store_offset_enable {
+            commit_pull_offset(consumer_group, topic, queue_id, commit_offset);
+        }
+        // Java: PullMessageProcessor#getMessage null（shutdown/不可读）→
+        // SYSTEM_ERROR + remark（PullMessageProcessor.java:461
+        // `response.setRemark("store getMessage return null")` 原文）。
+        let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        resp.remark = Some("store getMessage return null".to_string());
+        return resp;
+    };
     if let Some(compiled) = resolved.compiled.as_ref() {
         let retry = sql_filter::RetryMessageFilter::new(
             compiled.clone(),
@@ -2760,6 +2764,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// store 关停后 `getMessage` 回 null（Java: `DefaultMessageStore#getMessage`
+    /// 526-534 行 shutdown/不可读回 null）→ `PullMessageProcessor` 461 行
+    /// SYSTEM_ERROR + remark `store getMessage return null`。
+    #[test]
+    fn pull_returns_system_error_when_store_shutdown() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("pulldown");
+        // 先生产一条（建 topic 配置），再关停 store。
+        let req = send_request("TopicDown", 0, b"down-0");
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        ctx.message_store.shutdown();
+        let mut pull = RemotingCommand::create_request(RequestCode::PullMessage);
+        pull.set_ext_field("topic", "TopicDown");
+        pull.set_ext_field("queueId", "0");
+        pull.set_ext_field("queueOffset", "0");
+        pull.set_ext_field("maxMsgNums", "10");
+        let resp = pull_message_processor(&ctx, &pull);
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("store getMessage return null")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn send_illegal_message_rejected() {
         let (ctx, dir) = ctx("illegal");
@@ -2947,7 +2977,7 @@ mod tests {
             Some("the broker[broker-a] sending transaction message is forbidden")
         );
         // 拒收不落盘：half topic 为空
-        let half = ctx.message_store.get_message("RMQ_SYS_TRANS_HALF_TOPIC", 0, 0, 10);
+        let half = ctx.message_store.get_message("RMQ_SYS_TRANS_HALF_TOPIC", 0, 0, 10).expect("store readable in test");
         assert_eq!(half.status, GetMessageStatus::NoMessageInQueue);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2968,7 +2998,7 @@ mod tests {
         assert_eq!(send_message_processor(&ctx, &req).code, ResponseCode::Success as i32);
 
         // half queueOffset=0；commitLogOffset 从 half 索引回查物理偏移
-        let half = ctx.message_store.get_message("RMQ_SYS_TRANS_HALF_TOPIC", 0, 0, 10);
+        let half = ctx.message_store.get_message("RMQ_SYS_TRANS_HALF_TOPIC", 0, 0, 10).expect("store readable in test");
         assert_eq!(half.msg_found_list.len(), 1);
         let half_msg = &half.msg_found_list[0];
 
@@ -2997,7 +3027,7 @@ mod tests {
         assert_eq!(dm.body, b"txn-commit");
 
         // 4> op 墓碑在 op topic 可见（Java: opQueue 镜像 half 队列恒 queueId=0）
-        let ops = ctx.message_store.get_message("RMQ_SYS_TRANS_OP_HALF_TOPIC", 0, 0, 10);
+        let ops = ctx.message_store.get_message("RMQ_SYS_TRANS_OP_HALF_TOPIC", 0, 0, 10).expect("store readable in test");
         assert_eq!(ops.msg_found_list.len(), 1);
         assert_eq!(ops.msg_found_list[0].message.body, b"0");
         let _ = std::fs::remove_dir_all(dir);
@@ -3013,7 +3043,7 @@ mod tests {
         req.set_ext_field("sysFlag", &message_sys_flag::TRANSACTION_PREPARED_TYPE.to_string());
         req.set_ext_field("properties", "TRAN_MSG\u{1}true");
         assert_eq!(send_message_processor(&ctx, &req).code, ResponseCode::Success as i32);
-        let half = ctx.message_store.get_message("RMQ_SYS_TRANS_HALF_TOPIC", 0, 0, 10);
+        let half = ctx.message_store.get_message("RMQ_SYS_TRANS_HALF_TOPIC", 0, 0, 10).expect("store readable in test");
         let half_msg = &half.msg_found_list[0];
 
         let mut end = RemotingCommand::create_request(RequestCode::EndTransaction);
@@ -3026,10 +3056,10 @@ mod tests {
         let eresp = end_transaction_processor(&ctx, &end);
         assert_eq!(eresp.code, ResponseCode::Success as i32);
 
-        let real = ctx.message_store.get_message("PayTopic", 1, 0, 10);
+        let real = ctx.message_store.get_message("PayTopic", 1, 0, 10).expect("store readable in test");
         assert_eq!(real.status, GetMessageStatus::NoMessageInQueue);
         // Java: opQueue 镜像 half 队列（恒 queueId=0），与原业务 queueId 无关
-        let ops = ctx.message_store.get_message("RMQ_SYS_TRANS_OP_HALF_TOPIC", 0, 0, 10);
+        let ops = ctx.message_store.get_message("RMQ_SYS_TRANS_OP_HALF_TOPIC", 0, 0, 10).expect("store readable in test");
         assert_eq!(ops.msg_found_list.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3045,7 +3075,7 @@ mod tests {
         req.set_ext_field("sysFlag", &message_sys_flag::TRANSACTION_PREPARED_TYPE.to_string());
         req.set_ext_field("properties", "TRAN_MSG\u{1}true");
         assert_eq!(send_message_processor(&ctx, &req).code, ResponseCode::Success as i32);
-        let half = ctx.message_store.get_message("RMQ_SYS_TRANS_HALF_TOPIC", 0, 0, 10);
+        let half = ctx.message_store.get_message("RMQ_SYS_TRANS_HALF_TOPIC", 0, 0, 10).expect("store readable in test");
         let off = half.msg_found_list[0].commit_log_offset.to_string();
 
         // NOT_TYPE → pending
@@ -3267,7 +3297,7 @@ mod tests {
         let req = send_request_with_code(RequestCode::SendReplyMessage, "ReplyNH", 0, b"nh");
         let resp = send_message_processor(&ctx, &req);
         assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
-        let got = ctx.message_store.get_message("ReplyNH", 0, 0, 10);
+        let got = ctx.message_store.get_message("ReplyNH", 0, 0, 10).expect("store readable in test");
         assert_eq!(got.msg_found_list.len(), 1);
         assert_eq!(got.msg_found_list[0].message.body, b"nh".to_vec());
         let _ = std::fs::remove_dir_all(dir);
@@ -3309,7 +3339,7 @@ mod tests {
         let resp = send_message_processor(&ctx, &req);
         assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
         // 落盘
-        let got = ctx.message_store.get_message("ReplyT", 0, 0, 10);
+        let got = ctx.message_store.get_message("ReplyT", 0, 0, 10).expect("store readable in test");
         assert_eq!(got.msg_found_list.len(), 1);
         assert_eq!(
             got.msg_found_list[0].message.body,
@@ -3377,7 +3407,7 @@ mod tests {
         let resp = send_message_processor(&ctx, &req);
         assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
         assert_eq!(resp.get_ext_field("queueId"), Some("1"));
-        let got = ctx.message_store.get_message("V2ReplyT", 1, 0, 10);
+        let got = ctx.message_store.get_message("V2ReplyT", 1, 0, 10).expect("store readable in test");
         assert_eq!(got.msg_found_list.len(), 1);
         let pushes = pushed.lock().unwrap();
         assert_eq!(pushes.len(), 1);
@@ -3430,7 +3460,7 @@ mod tests {
         let (ctx, dir) = ctx("retry_dlq");
         let ok = send_message_processor(&ctx, &send_request("%RETRY%G1", 0, b"r"));
         assert_eq!(ok.code, ResponseCode::Success as i32, "{:?}", ok.remark);
-        let got = ctx.message_store.get_message("%RETRY%G1", 0, 0, 10);
+        let got = ctx.message_store.get_message("%RETRY%G1", 0, 0, 10).expect("store readable in test");
         assert_eq!(got.msg_found_list.len(), 1);
 
         let mut dlq = send_request("%RETRY%G1", 0, b"r2");
@@ -3439,7 +3469,7 @@ mod tests {
             send_message_processor(&ctx, &dlq).code,
             ResponseCode::Success as i32
         );
-        let got_dlq = ctx.message_store.get_message("%DLQ%G1", 0, 0, 10);
+        let got_dlq = ctx.message_store.get_message("%DLQ%G1", 0, 0, 10).expect("store readable in test");
         assert_eq!(got_dlq.msg_found_list.len(), 1);
         assert_eq!(
             got_dlq.msg_found_list[0]
@@ -3461,7 +3491,7 @@ mod tests {
             send_message_processor(&ctx, &send_request_with_uniq("BackT", 0, b"orig", "ORIG-1")).code,
             ResponseCode::Success as i32
         );
-        let stored = ctx.message_store.get_message("BackT", 0, 0, 10);
+        let stored = ctx.message_store.get_message("BackT", 0, 0, 10).expect("store readable in test");
         let offset = stored.msg_found_list[0].commit_log_offset;
 
         let resp = send_message_processor(&ctx, &send_back_request("GB", offset, 1));
@@ -3543,11 +3573,11 @@ mod tests {
             send_message_processor(&ctx, &send_request("BackT", 0, b"dlq-me")).code,
             ResponseCode::Success as i32
         );
-        let stored = ctx.message_store.get_message("BackT", 0, 0, 10);
+        let stored = ctx.message_store.get_message("BackT", 0, 0, 10).expect("store readable in test");
         let offset = stored.msg_found_list[0].commit_log_offset;
         let resp = send_message_processor(&ctx, &send_back_request("GD", offset, 5));
         assert_eq!(resp.code, ResponseCode::Success as i32);
-        let got = ctx.message_store.get_message("%DLQ%GD", 0, 0, 10);
+        let got = ctx.message_store.get_message("%DLQ%GD", 0, 0, 10).expect("store readable in test");
         assert_eq!(got.msg_found_list.len(), 1);
         assert_eq!(got.msg_found_list[0].message.body, b"dlq-me");
         assert_eq!(
@@ -3616,6 +3646,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// 批量逐条 FLAG/属性透传（575-620 行经 `put_messages` 原子落盘；
+    /// 对齐 `MessageExtEncoder#encode(batch)` 1608-1609/1615-1618 行读、
+    /// 1648-1649/1678-1684 行写）：两条客户端帧 flag/属性各异 → 落盘逐条保留。
+    #[test]
+    fn batch_per_item_flags_and_props_preserved() {
+        let (ctx, dir) = ctx("batch_flags");
+        let mut body = encode_client_batch_item(5, b"f1", "K1\u{1}V1");
+        body.extend_from_slice(&encode_client_batch_item(9, b"f2", "K2\u{1}V2"));
+        let req = send_request_with_code(RequestCode::SendBatchMessage, "BatchFlagT", 0, &body);
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        assert_eq!(resp.get_ext_field("msgId").unwrap().split(',').count(), 2);
+        let got = ctx
+            .message_store
+            .get_message("BatchFlagT", 0, 0, 10)
+            .expect("store readable in test");
+        assert_eq!(got.msg_found_list.len(), 2);
+        assert_eq!(got.msg_found_list[0].message.flag, 5);
+        assert_eq!(got.msg_found_list[1].message.flag, 9);
+        assert_eq!(got.msg_found_list[0].message.body, b"f1");
+        assert_eq!(got.msg_found_list[1].message.body, b"f2");
+        assert_eq!(
+            got.msg_found_list[0].message.properties.get("K1"),
+            Some(&"V1".to_string())
+        );
+        assert_eq!(
+            got.msg_found_list[1].message.properties.get("K2"),
+            Some(&"V2".to_string())
+        );
+        for m in &got.msg_found_list {
+            assert!(
+                m.message.properties.contains_key(
+                    crate::common::message::message_const::PROPERTY_CLUSTER
+                ),
+                "批属性 CLUSTER 须拼接到各条"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// 批量 topic 超长：Java 同样先经 preSend→msgCheck→validateTopic
     ///（TOPIC_MAX_LENGTH=127）拒收，批量内 581-585 行检查是防御性兜底。
     #[test]
@@ -3675,7 +3745,16 @@ mod tests {
             let mut r = RemotingCommand::create_response(ResponseCode::Success, 7);
             apply_put_message_result(
                 &mut r,
-                &PutMessageResult { status, wrote_offset: 100, queue_offset: 7 },
+                &PutMessageResult {
+                    status,
+                    wrote_offset: 100,
+                    queue_offset: 7,
+                    wrote_bytes: 0,
+                    store_timestamp: 0,
+                    msg_id: String::new(),
+                    pagecache_rt: 0,
+                    msg_num: 1,
+                },
                 3,
                 "MID",
                 7,
@@ -3738,7 +3817,7 @@ mod tests {
         assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
         let cfg = topic_table().lock().unwrap().get("%RETRY%GU").cloned().unwrap();
         assert_eq!(cfg.sys_flag, 2);
-        let got = ctx.message_store.get_message("%RETRY%GU", 0, 0, 10);
+        let got = ctx.message_store.get_message("%RETRY%GU", 0, 0, 10).expect("store readable in test");
         assert_eq!(got.msg_found_list.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3960,6 +4039,35 @@ mod tests {
         on_slave.set_ext_field("commitOffset", "3");
         pull_message_processor(&ctx, &on_slave);
         assert_eq!(query_committed_offset_for_test("GS", "CT", 0), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// null 捎带提交：`getMessage` null（shutdown/不可读）时仍先落
+    /// commitOffset 再回 SYSTEM_ERROR（PullMessageProcessor.java:459-471 行
+    /// fall-through：459-462 行置错码，464-471 行捎带提交照常执行）。
+    #[test]
+    fn pull_null_get_message_still_commits_offset() {
+        let (ctx, dir) = ctx("pull_nullcommit");
+        register_rw_topic_for_test("NCT", 1);
+        // 关停 store → `get_message_with_filter` 返回 None（null 路径）。
+        ctx.message_store.shutdown();
+        let mut flagged = pull_request("GN", "NCT", 0, 0);
+        flagged.set_ext_field("sysFlag", "1");
+        flagged.set_ext_field("commitOffset", "7");
+        let r = pull_message_processor(&ctx, &flagged);
+        assert_eq!(r.code, ResponseCode::SystemError as i32);
+        assert_eq!(r.remark.as_deref(), Some("store getMessage return null"));
+        assert_eq!(
+            query_committed_offset_for_test("GN", "NCT", 0),
+            Some(7),
+            "null 路径仍须落捎带提交（Java 464-471 行）"
+        );
+        // 无提交位 → 不提交（同条件守卫）。
+        let mut plain = pull_request("GP", "NCT", 0, 0);
+        plain.set_ext_field("commitOffset", "9");
+        let r2 = pull_message_processor(&ctx, &plain);
+        assert_eq!(r2.code, ResponseCode::SystemError as i32);
+        assert_eq!(query_committed_offset_for_test("GP", "NCT", 0), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4371,7 +4479,7 @@ mod tests {
             send_message_processor(&ctx, &send_request("VT", 0, b"view-me")).code,
             ResponseCode::Success as i32
         );
-        let stored = ctx.message_store.get_message("VT", 0, 0, 10);
+        let stored = ctx.message_store.get_message("VT", 0, 0, 10).expect("store readable in test");
         let offset = stored.msg_found_list[0].commit_log_offset;
         let mut req = RemotingCommand::create_request(RequestCode::ViewMessageById);
         req.set_ext_field("offset", &offset.to_string());

@@ -14,10 +14,14 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::commit_log::{CommitLog, MessageStoreConfig, PutMessageStatus};
+use super::commit_log::{
+    BrokerRole, CommitLog, MessageExtBatch, MessageStoreConfig, PutMessageStatus,
+};
 use super::consume_queue::ConsumeQueue;
+use super::index_file::IndexService;
 use super::schedule::{
     delay_level_to_queue_id, DeliverOnceOutcome, ScheduleMessageService,
 };
@@ -158,6 +162,300 @@ impl MessageFilter {
 }
 
 // ---------------------------------------------------------------------------
+// RunningFlags —— 对齐 org.apache.rocketmq.store.RunningFlags
+// ---------------------------------------------------------------------------
+
+/// Java `RunningFlags`（RunningFlags.java 全文件：位段 NOT_READABLE=1、
+/// NOT_WRITEABLE=1<<1、WRITE_LOGICS_QUEUE_ERROR=1<<2、
+/// WRITE_INDEX_FILE_ERROR=1<<3、DISK_FULL=1<<4）的 std-only 等价。
+/// Java `volatile int flagBits` → `AtomicI32`（SeqCst，对齐 volatile 可见性）。
+#[derive(Debug, Default)]
+pub struct RunningFlags {
+    flag_bits: std::sync::atomic::AtomicI32,
+}
+
+impl RunningFlags {
+    /// Java: RunningFlags.java:27-31（NOT_READABLE_BIT = 1）
+    pub const NOT_READABLE_BIT: i32 = 1;
+    /// Java: RunningFlags.java:29（NOT_WRITEABLE_BIT = 1 << 1）
+    pub const NOT_WRITEABLE_BIT: i32 = 1 << 1;
+    /// Java: RunningFlags.java:31（WRITE_LOGICS_QUEUE_ERROR_BIT = 1 << 2）
+    pub const WRITE_LOGICS_QUEUE_ERROR_BIT: i32 = 1 << 2;
+    /// Java: RunningFlags.java:33（WRITE_INDEX_FILE_ERROR_BIT = 1 << 3）
+    pub const WRITE_INDEX_FILE_ERROR_BIT: i32 = 1 << 3;
+    /// Java: RunningFlags.java:35（DISK_FULL_BIT = 1 << 4）
+    pub const DISK_FULL_BIT: i32 = 1 << 4;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_flag_bits(&self) -> i32 {
+        self.flag_bits.load(Ordering::SeqCst)
+    }
+
+    /// Java: getAndMakeReadable（59-64 行）
+    pub fn get_and_make_readable(&self) -> bool {
+        let result = self.is_readable();
+        if !result {
+            self.flag_bits.fetch_and(!Self::NOT_READABLE_BIT, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Java: isReadable（66-72 行）
+    pub fn is_readable(&self) -> bool {
+        (self.get_flag_bits() & Self::NOT_READABLE_BIT) == 0
+    }
+
+    /// Java: getAndMakeNotReadable（74-80 行）
+    pub fn get_and_make_not_readable(&self) -> bool {
+        let result = self.is_readable();
+        if result {
+            self.flag_bits.fetch_or(Self::NOT_READABLE_BIT, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Java: getAndMakeWriteable（82-88 行）
+    pub fn get_and_make_writeable(&self) -> bool {
+        let result = self.is_writeable();
+        if !result {
+            self.flag_bits.fetch_and(!Self::NOT_WRITEABLE_BIT, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Java: isWriteable（90-96 行）
+    pub fn is_writeable(&self) -> bool {
+        (self.get_flag_bits()
+            & (Self::NOT_WRITEABLE_BIT
+                | Self::WRITE_LOGICS_QUEUE_ERROR_BIT
+                | Self::DISK_FULL_BIT
+                | Self::WRITE_INDEX_FILE_ERROR_BIT))
+            == 0
+    }
+
+    /// Java: isCQWriteable（99-105 行）—— 仅忽略 DISK_FULL（CQ 照写）。
+    pub fn is_cq_writeable(&self) -> bool {
+        (self.get_flag_bits()
+            & (Self::NOT_WRITEABLE_BIT
+                | Self::WRITE_LOGICS_QUEUE_ERROR_BIT
+                | Self::WRITE_INDEX_FILE_ERROR_BIT))
+            == 0
+    }
+
+    /// Java: getAndMakeNotWriteable（107-113 行）
+    pub fn get_and_make_not_writeable(&self) -> bool {
+        let result = self.is_writeable();
+        if result {
+            self.flag_bits.fetch_or(Self::NOT_WRITEABLE_BIT, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Java: makeLogicsQueueError（115-117 行）
+    pub fn make_logics_queue_error(&self) {
+        self.flag_bits.fetch_or(Self::WRITE_LOGICS_QUEUE_ERROR_BIT, Ordering::SeqCst);
+    }
+
+    /// Java: makeIndexFileError（对应 makeLogicsQueueError 的 index 版）
+    pub fn make_index_file_error(&self) {
+        self.flag_bits.fetch_or(Self::WRITE_INDEX_FILE_ERROR_BIT, Ordering::SeqCst);
+    }
+
+    /// Java: getAndMakeDiskFull（127-131 行）
+    pub fn get_and_make_disk_full(&self) -> bool {
+        let result = (self.get_flag_bits() & Self::DISK_FULL_BIT) != Self::DISK_FULL_BIT;
+        self.flag_bits.fetch_or(Self::DISK_FULL_BIT, Ordering::SeqCst);
+        result
+    }
+
+    /// Java: getAndMakeDiskOK（133-137 行）
+    pub fn get_and_make_disk_ok(&self) -> bool {
+        let result = (self.get_flag_bits() & Self::DISK_FULL_BIT) != Self::DISK_FULL_BIT;
+        self.flag_bits.fetch_and(!Self::DISK_FULL_BIT, Ordering::SeqCst);
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StoreCheckpoint —— 对齐 org.apache.rocketmq.store.StoreCheckpoint
+// ---------------------------------------------------------------------------
+
+/// Java `StoreCheckpoint`（StoreCheckpoint.java：physic/logics/index 三时间戳，
+/// 文件 24 字节 BE 长整，偏移 0/8/16，`shutdown()` 时 flush 落盘）的等价。
+/// Java mmap 整页映射 → 此处同文件同布局、仅读写 24 字节（`flush()` 全量写回）。
+#[derive(Debug)]
+pub struct StoreCheckpoint {
+    path: std::path::PathBuf,
+    physic_msg_timestamp: AtomicI64,
+    logics_msg_timestamp: AtomicI64,
+    index_msg_timestamp: AtomicI64,
+}
+
+impl StoreCheckpoint {
+    /// Java: StoreCheckpoint(scpPath)（48-76 行）—— 文件存在则读回三水位。
+    pub fn new(store_path_root_dir: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        let path = store_path_root_dir.as_ref().join("checkpoint");
+        let (physic, logics, index) = match std::fs::read(&path) {
+            Ok(b) if b.len() >= 24 => (
+                i64::from_be_bytes(b[0..8].try_into().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "checkpoint corrupt")
+                })?),
+                i64::from_be_bytes(b[8..16].try_into().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "checkpoint corrupt")
+                })?),
+                i64::from_be_bytes(b[16..24].try_into().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "checkpoint corrupt")
+                })?),
+            ),
+            _ => (0, 0, 0),
+        };
+        Ok(Self {
+            path,
+            physic_msg_timestamp: AtomicI64::new(physic),
+            logics_msg_timestamp: AtomicI64::new(logics),
+            index_msg_timestamp: AtomicI64::new(index),
+        })
+    }
+
+    /// Java: flush()（92-96 行）—— 三水位写回 0/8/16 并 force。
+    pub fn flush(&self) {
+        let mut buf = [0u8; 24];
+        buf[0..8].copy_from_slice(&self.physic_msg_timestamp.load(Ordering::SeqCst).to_be_bytes());
+        buf[8..16].copy_from_slice(&self.logics_msg_timestamp.load(Ordering::SeqCst).to_be_bytes());
+        buf[16..24].copy_from_slice(&self.index_msg_timestamp.load(Ordering::SeqCst).to_be_bytes());
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::File::create(&self.path) {
+            use std::io::Write;
+            let _ = f.write_all(&buf);
+            let _ = f.sync_all();
+        }
+    }
+
+    /// Java: getPhysicMsgTimestamp / setPhysicMsgTimestamp（98-106 行）
+    pub fn get_physic_msg_timestamp(&self) -> i64 {
+        self.physic_msg_timestamp.load(Ordering::SeqCst)
+    }
+
+    pub fn set_physic_msg_timestamp(&self, ts: i64) {
+        self.physic_msg_timestamp.store(ts, Ordering::SeqCst);
+    }
+
+    /// Java: getLogicsMsgTimestamp / setLogicsMsgTimestamp（108-116 行）
+    pub fn get_logics_msg_timestamp(&self) -> i64 {
+        self.logics_msg_timestamp.load(Ordering::SeqCst)
+    }
+
+    pub fn set_logics_msg_timestamp(&self, ts: i64) {
+        self.logics_msg_timestamp.store(ts, Ordering::SeqCst);
+    }
+
+    /// Java: getIndexMsgTimestamp / setIndexMsgTimestamp（134-142 行）
+    pub fn get_index_msg_timestamp(&self) -> i64 {
+        self.index_msg_timestamp.load(Ordering::SeqCst)
+    }
+
+    pub fn set_index_msg_timestamp(&self, ts: i64) {
+        self.index_msg_timestamp.store(ts, Ordering::SeqCst);
+    }
+
+    /// Java: getMinTimestamp（118-127 行）—— `min(physic, logics) - 3000`，钳 ≥0。
+    pub fn get_min_timestamp(&self) -> i64 {
+        let min = self
+            .get_physic_msg_timestamp()
+            .min(self.get_logics_msg_timestamp())
+            - 1000 * 3;
+        min.max(0)
+    }
+
+    /// Java: getMinTimestampIndex（128-130 行）
+    pub fn get_min_timestamp_index(&self) -> i64 {
+        self.get_min_timestamp().min(self.get_index_msg_timestamp())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DispatchRequest / CommitLogDispatcher ——
+// 对齐 DefaultMessageStore#doDispatch 的分发器链
+// ---------------------------------------------------------------------------
+
+/// Java `DispatchRequest`（store/DispatchRequest.java 全字段）：reput 扫描
+/// 解码出的单条可分发视图。`bitMap`（SQL92 过滤位图）本移植恒空
+///（CQExt 未移植，见 `ConsumeQueue::put_message_position_info_wrapper` 注记）。
+#[derive(Debug, Clone)]
+pub struct DispatchRequest {
+    pub topic: String,
+    pub queue_id: i32,
+    pub commit_log_offset: i64,
+    pub msg_size: i32,
+    pub tags_code: i64,
+    pub store_timestamp: i64,
+    pub consume_queue_offset: i64,
+    pub keys: String,
+    pub uniq_key: Option<String>,
+    pub sys_flag: i32,
+    pub prepared_transaction_offset: i64,
+    /// Java: `propertiesMap`（KEYS/UNIQ_KEY/TAGS 在此取；SQL92 求值用）。
+    /// SQL92 引擎未移植，仅透传保留（`buildIndex` 的 keys/uniq 由专用字段取，
+    /// 与 Java `getKeys()/getUniqKey()` 同源）。
+    pub properties_map: HashMap<String, String>,
+}
+
+/// Java `CommitLogDispatcher`（DefaultMessageStore.java:1544-1550，
+/// `dispatch(DispatchRequest)`）—— dispatcherList 双分发器。
+pub trait CommitLogDispatcher: Send + Sync {
+    fn dispatch(&self, store: &DefaultMessageStore, request: &DispatchRequest);
+}
+
+/// Java `CommitLogDispatcherBuildConsumeQueue`（1552-1567 行）：
+/// NOT/COMMIT → `putMessagePositionInfo`；PREPARED/ROLLBACK → 跳过。
+pub struct CommitLogDispatcherBuildConsumeQueue;
+
+impl CommitLogDispatcher for CommitLogDispatcherBuildConsumeQueue {
+    fn dispatch(&self, store: &DefaultMessageStore, request: &DispatchRequest) {
+        let tran_type = message_sys_flag::get_transaction_value(request.sys_flag);
+        match tran_type {
+            message_sys_flag::TRANSACTION_NOT_TYPE
+            | message_sys_flag::TRANSACTION_COMMIT_TYPE => {
+                store.put_message_position_info(request)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Java `CommitLogDispatcherBuildIndex`（1569-1576 行）：
+/// `messageIndexEnable` 开时 `indexService.buildIndex(request)`。
+pub struct CommitLogDispatcherBuildIndex;
+
+impl CommitLogDispatcher for CommitLogDispatcherBuildIndex {
+    fn dispatch(&self, store: &DefaultMessageStore, request: &DispatchRequest) {
+        if store.config.message_index_enable {
+            store.index_service.lock().unwrap().build_index(
+                &request.topic,
+                if request.keys.is_empty() {
+                    None
+                } else {
+                    Some(request.keys.as_str())
+                },
+                request.uniq_key.as_deref(),
+                request.commit_log_offset,
+                request.store_timestamp,
+            );
+            store
+                .store_checkpoint
+                .lock()
+                .unwrap()
+                .set_index_msg_timestamp(request.store_timestamp);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // DefaultMessageStore
 // ---------------------------------------------------------------------------
 
@@ -178,12 +476,30 @@ pub struct DefaultMessageStore {
     /// defaultMessageStore 间接持有同一服务，无自有实例）。
     /// 内部 `.lock()` 调用形状不变（`Arc` 解引用到 `Mutex`）。
     pub schedule_message_service: Arc<Mutex<ScheduleMessageService>>,
+    /// Java: DefaultMessageStore#shutdown（volatile boolean，初始 true；
+    /// `start()` 置 false，`shutdown()` 置 true。门控 put/get，
+    /// DefaultMessageStore.java:109/397-400/526-534 行）。
+    /// std-only 无后台线程，恒可写；`load()` 尾置 false（对齐 `start()` 语义），
+    /// `shutdown()` 置 true。
+    shutdown: AtomicBool,
+    /// Java: DefaultMessageStore#runningFlags（113 行）—— 读写门控位段。
+    running_flags: RunningFlags,
+    /// Java: DefaultMessageStore#storeCheckpoint（111 行）—— 宕机恢复水位。
+    store_checkpoint: Mutex<StoreCheckpoint>,
+    /// Java: DefaultMessageStore#indexService（`new IndexService(this)`）——
+    /// `CommitLogDispatcherBuildIndex` 的 feeding 目标
+    ///（DefaultMessageStore.java:1569-1576 行）。
+    index_service: Mutex<IndexService>,
     /// Java: DefaultMessageStore#recoverTopicQueueTable 1446-1458 行的
     /// `table`（topic-queueId → maxOffsetInQueue），启动恢复时重建。
     /// 偏差：Java 把它 `setTopicQueueTable` 进 CommitLog 供 reput 续写
     /// queueOffset；本移植 dispatch 按 ConsumeQueue 长度推导 queueOffset，
     /// 该表仅保留作恢复观测量（解决"重启 offset 从 0 重编"的断言依据）。
     topic_queue_table: Mutex<HashMap<String, i64>>,
+    /// Java: `CleanConsumeQueueService#lastPhysicalMinOffset`（1796 行）——
+    /// CQ 过期 janitor 的推进水位：`commitLog.getMinOffset()` 未推进时跳过
+    /// 全量扫描（DefaultMessageStore.java:1807-1829）。
+    last_physical_min_offset: AtomicI64,
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +535,24 @@ impl DefaultMessageStore {
         schedule_message_service.set_store_root_dir(config.store_path_root_dir.clone());
         let schedule_message_service = Arc::new(Mutex::new(schedule_message_service));
         commit_log.set_schedule_service(schedule_message_service.clone());
+        // Java: StorePathConfigHelper.getStorePathIndex(root) = <root>/index。
+        let index_service = Mutex::new(IndexService::with_defaults(
+            &config
+                .store_path_root_dir
+                .join("index")
+                .to_string_lossy(),
+        ));
+        // Java: new StoreCheckpoint(getStoreCheckpoint(root)) —— 文件缺失得全 0。
+        let store_checkpoint = Mutex::new(
+            StoreCheckpoint::new(&config.store_path_root_dir).unwrap_or_else(|_| {
+                StoreCheckpoint {
+                    path: config.store_path_root_dir.join("checkpoint"),
+                    physic_msg_timestamp: AtomicI64::new(0),
+                    logics_msg_timestamp: AtomicI64::new(0),
+                    index_msg_timestamp: AtomicI64::new(0),
+                }
+            }),
+        );
         Self {
             config,
             commit_log,
@@ -226,13 +560,48 @@ impl DefaultMessageStore {
             reput_from_offset: Mutex::new(0),
             schedule_message_service,
             topic_queue_table: Mutex::new(HashMap::new()),
+            last_physical_min_offset: AtomicI64::new(0),
+            shutdown: AtomicBool::new(true),
+            running_flags: RunningFlags::new(),
+            store_checkpoint,
+            index_service,
         }
+    }
+
+    /// Java: DefaultMessageStore#getRunningFlags（门控位段只读入口）。
+    pub fn running_flags(&self) -> &RunningFlags {
+        &self.running_flags
+    }
+
+    /// Java: DefaultMessageStore#getStoreCheckpoint（恢复水位读写入口）。
+    pub fn store_checkpoint(&self) -> &Mutex<StoreCheckpoint> {
+        &self.store_checkpoint
+    }
+
+    /// Java: DefaultMessageStore#getIndexService。
+    pub fn index_service(&self) -> &Mutex<IndexService> {
+        &self.index_service
+    }
+
+    /// Java: `StorePathConfigHelper#getAbortFile(root)`（StorePathConfigHelper.java:39-40）
+    /// —— `<root>/abort`。`start()` 尾创建（DefaultMessageStore.java:295），
+    /// 正常 `shutdown()` 删（330 行）；异常退出残留，`load()` 以
+    /// `!isTempFileExist()` 判定 `lastExitOK`（189/1358-1362 行）。
+    /// std-only `load()` 兼 `start()` 职责（尾置 `shutdown = false`），
+    /// abort 创建点随 load 落盘。
+    pub fn abort_file_path(&self) -> std::path::PathBuf {
+        self.config.store_path_root_dir.join("abort")
     }
 
     /// Java: load() —— 恢复 CommitLog；按磁盘目录重建 consume_queue_table
     /// （对齐 Java recoverConsumeQueue：扫描 consumequeue/<topic>/<queueId>）
+    /// Java: `load()` 189-204 行 —— `lastExitOK = !isTempFileExist()` 后
+    /// `commitLog.load()`、`loadConsumeQueue()`、`indexService.load(lastExitOK)`、
+    /// `recover(lastExitOK)`（正常 `recoverNormally` / 异常 `recoverAbnormally`，
+    /// 1401-1408 行）。
     pub fn load(&mut self) -> std::io::Result<()> {
-        self.commit_log.load()?;
+        let last_exit_ok = !self.abort_file_path().exists();
+        self.commit_log.load_with_last_exit_ok(last_exit_ok)?;
         let cq_root = self.config.consume_queue_store_path();
         if cq_root.exists() {
             for topic_entry in std::fs::read_dir(&cq_root)? {
@@ -291,7 +660,81 @@ impl DefaultMessageStore {
                 Some((g.min_offset_in_queue(), g.max_offset_in_queue()))
             });
         }
+        // Java: CommitLog#recoverNormally/recoverAbnormally 尾段
+        //（CommitLog.java:240-244/518-522 行）：
+        // `if (maxPhyOffsetOfConsumeQueue >= processOffset)
+        //  truncateDirtyLogicFiles(processOffset)` —— CQ 落后于被截断的
+        // CommitLog 时清掉越界索引单元。本移植 recover 在 CommitLog::load 内
+        // 完成（无 DMS 回调），此处 load 尾补调（CQ 此时已就绪）。
+        let process_offset = self.commit_log.get_max_offset();
+        let mut max_phy_offset_of_cq = 0i64;
+        {
+            let table = self.consume_queue_table.lock().unwrap();
+            for queues in table.values() {
+                for cq in queues.values() {
+                    max_phy_offset_of_cq = max_phy_offset_of_cq
+                        .max(cq.lock().unwrap().max_physic_offset());
+                }
+            }
+        }
+        if max_phy_offset_of_cq >= process_offset {
+            self.truncate_dirty_logic_files(process_offset);
+        }
+        // Java: DefaultMessageStore#start() 尾 `this.shutdown = false`
+        //（DefaultMessageStore.java:284-286 行）。std-only 无后台线程，
+        // load 成功即上线（门控 put/get 放行）。
+        self.shutdown.store(false, Ordering::SeqCst);
+        // Java: `DefaultMessageStore#start` 尾 `createTempFile()`（295 行）——
+        // 上线即落 abort 文件；正常 `shutdown()` 再删（330 行），异常退出
+        // 残留供下次 `load()` 选异常恢复。缺文件（首启）外的落盘失败不阻断
+        // 上线（Java `createTempFile` 抛 IOException 会中断 start；此处
+        // load 已成功，降级忽略并继续，偏差已注）。
+        let _ = std::fs::create_dir_all(&self.config.store_path_root_dir);
+        let _ = std::fs::write(self.abort_file_path(), b"");
         Ok(())
+    }
+
+    /// Java: DefaultMessageStore#truncateDirtyLogicFiles(long phyOffset)
+    ///（172-179 行）—— 逐队列 `logic.truncateDirtyLogicFiles(phyOffset)`。
+    pub fn truncate_dirty_logic_files(&self, phy_offset: i64) {
+        let table = self.consume_queue_table.lock().unwrap();
+        for queues in table.values() {
+            for logic in queues.values() {
+                logic.lock().unwrap().truncate_dirty(phy_offset);
+            }
+        }
+    }
+
+    /// Java: `CleanConsumeQueueService#deleteExpiredFiles`
+    ///（DefaultMessageStore.java:1807-1829 行）—— `minOffset =
+    /// commitLog.getMinOffset()` 推进（`> lastPhysicalMinOffset`）时逐队列
+    /// `logic.deleteExpiredFile(minOffset)`（底层即
+    /// `MappedFileQueue#deleteExpiredFileByOffset`），返回删除文件总数。
+    /// std-only 无后台 ServiceThread：宿主按需调用本 janitor（Java 服务线程
+    /// 按 `deleteConsumeQueueFilesInterval` 调度的同步等价）。
+    /// 偏差：`indexService.deleteExpiredFile(minOffset)`（1828 行）无对等实现
+    /// （IndexService 为内存占位，无文件链表可删），此处省略；
+    /// `deleteLogicsFilesInterval` 睡眠（1818-1824 行）为线程让步，
+    /// 同步调用无意义，省略；`cleanExpiredConsumerQueue`（1043-1091 行，
+    /// 整 topic 销毁）与 commitlog 时间/空间保留删除（`CleanCommitLogService`
+    /// 1599-1655 行，需文件时间戳与磁盘水位策略）一并延期：std-only 无
+    /// commitlog 文件删除入口，`getMinOffset()` 恒为首文件起点，
+    /// 误删风险高于收益，见 deviations。
+    pub fn clean_expired_consume_queue_files(&self) -> i32 {
+        let min_offset = self.commit_log.get_min_offset();
+        if min_offset <= self.last_physical_min_offset.load(Ordering::SeqCst) {
+            return 0;
+        }
+        self.last_physical_min_offset
+            .store(min_offset, Ordering::SeqCst);
+        let table = self.consume_queue_table.lock().unwrap();
+        let mut total = 0i32;
+        for queues in table.values() {
+            for cq in queues.values() {
+                total += cq.lock().unwrap().delete_expired_file(min_offset);
+            }
+        }
+        total
     }
 
     /// Java: DefaultMessageStore#recoverTopicQueueTable()（1446-1458 行）
@@ -346,9 +789,165 @@ impl DefaultMessageStore {
             .clone()
     }
 
-    /// Java: putMessage(MessageExtBrokerInner) → PutMessageResult
-    pub fn put_message(&self, inner: &mut MessageExtBrokerInner) -> super::commit_log::PutMessageResult {
-        self.commit_log.put_message(inner)
+    /// Java: DefaultMessageStore#checkStoreStatus（397-424 行）——
+    /// shutdown → SERVICE_NOT_AVAILABLE；SLAVE → SERVICE_NOT_AVAILABLE；
+    /// !isWriteable → SERVICE_NOT_AVAILABLE；OSPageCacheBusy → OS_PAGECACHE_BUSY。
+    fn check_store_status(&self) -> PutMessageStatus {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return PutMessageStatus::ServiceNotAvailable;
+        }
+        if self.config.broker_role == BrokerRole::Slave {
+            return PutMessageStatus::ServiceNotAvailable;
+        }
+        if !self.running_flags.is_writeable() {
+            return PutMessageStatus::ServiceNotAvailable;
+        }
+        if self.is_os_page_cache_busy() {
+            return PutMessageStatus::OsPageCacheBusy;
+        }
+        PutMessageStatus::Ok
+    }
+
+    /// Java: DefaultMessageStore#checkMessage（364-375 行）——
+    /// `topic.length() > Byte.MAX_VALUE`(127) 或
+    /// `propertiesString.length() > Short.MAX_VALUE`(32767) → MESSAGE_ILLEGAL。
+    /// `String.length()` 为 UTF-16 单元数；此处 `encode_utf16().count()` 对齐
+    ///（BMP 内与 `chars()` 等值，astral 字符多计一位；旧 `chars()` 计数会
+    /// 放行超限 topic/属性串，后续 `put((byte) topicLength)` / `putShort`
+    /// 截断回绕损坏帧）。
+    /// 属性串取 `bytes_props`（`messageProperties2String` 编码态）解码计数。
+    fn check_message(&self, inner: &MessageExtBrokerInner) -> PutMessageStatus {
+        if inner.message_ext.message.topic.encode_utf16().count() > i8::MAX as usize {
+            return PutMessageStatus::MessageIllegal;
+        }
+        let props_len = String::from_utf8_lossy(&inner.bytes_props).encode_utf16().count();
+        if props_len > i16::MAX as usize {
+            return PutMessageStatus::MessageIllegal;
+        }
+        PutMessageStatus::Ok
+    }
+
+    /// Java: DefaultMessageStore#checkMessages（377-390 行）—— 批量前置校验：
+    /// topic 超限 → MESSAGE_ILLEGAL；拼接体总长 > maxMessageSize → MESSAGE_ILLEGAL。
+    /// topic 计数同为 UTF-16 单元（`String#length`），`encode_utf16()` 对齐。
+    fn check_messages(&self, batch: &MessageExtBatch) -> PutMessageStatus {
+        if batch.topic.encode_utf16().count() > i8::MAX as usize {
+            return PutMessageStatus::MessageIllegal;
+        }
+        let total: usize = batch.bodies.iter().map(|b| b.len()).sum();
+        if total > self.config.max_message_size {
+            return PutMessageStatus::MessageIllegal;
+        }
+        PutMessageStatus::Ok
+    }
+
+    /// Java: DefaultMessageStore#isOSPageCacheBusy（522-528 行）——
+    /// `diff = now - beginTimeInLock; diff < 10_000_000 && diff > timeoutMills`。
+    /// 非临界区 begin 恒 0 → diff 巨大 → false（与 Java 同值）。
+    pub fn is_os_page_cache_busy(&self) -> bool {
+        let begin = self.commit_log.begin_time_in_lock();
+        let diff = crate::common::message::now_millis() - begin;
+        diff < 10_000_000 && diff > self.config.os_page_cache_busy_timeout_mills
+    }
+
+    /// Java: putMessage(MessageExtBrokerInner)（440-458 行，经 asyncPutMessage
+    /// 425-438 行门控）：checkStoreStatus → checkMessage → commitLog 落盘。
+    /// std-only 同步形态（`async` 层无运行时，直接返回结果）。
+    pub fn put_message(
+        &self,
+        inner: &mut MessageExtBrokerInner,
+    ) -> super::commit_log::PutMessageResult {
+        let store_status = self.check_store_status();
+        if store_status != PutMessageStatus::Ok {
+            return super::commit_log::PutMessageResult::failed(store_status);
+        }
+        if self.check_message(inner) == PutMessageStatus::MessageIllegal {
+            return super::commit_log::PutMessageResult::failed(PutMessageStatus::MessageIllegal);
+        }
+        let result = self.commit_log.put_message(inner);
+        // Java flush 路径（CommitLog.java:1097/1212 行，
+        // GroupCommit/FlushRealTime 取 `mappedFileQueue.getStoreTimestamp()`
+        // 置 `physicMsgTimestamp`）：std-only 无后台刷盘线程，put 内联
+        // flush(0) 已持久化，此处成功即推进 physic 水位（同值语义）。
+        if result.status == PutMessageStatus::Ok {
+            self.store_checkpoint
+                .lock()
+                .unwrap()
+                .set_physic_msg_timestamp(result.store_timestamp);
+        }
+        result
+    }
+
+    /// Java: putMessages(MessageExtBatch)（经 asyncPutMessages 460-477 行门控）：
+    /// checkStoreStatus → checkMessages → commitLog 批量落盘。
+    /// Java: `CommitLog#asyncPutMessages` 800-803 行 —— MESSAGE_SIZE_EXCEEDED /
+    /// PROPERTIES_SIZE_EXCEEDED（含批属性超限预检）统一映射 MESSAGE_ILLEGAL。
+    pub fn put_messages(
+        &self,
+        batch: &mut MessageExtBatch,
+    ) -> super::commit_log::PutMessageResult {
+        let store_status = self.check_store_status();
+        if store_status != PutMessageStatus::Ok {
+            return super::commit_log::PutMessageResult::failed(store_status);
+        }
+        if self.check_messages(batch) == PutMessageStatus::MessageIllegal {
+            return super::commit_log::PutMessageResult::failed(PutMessageStatus::MessageIllegal);
+        }
+        let result = self.commit_log.put_messages(batch);
+        // Java 800-803 行映射在 DMS 层的收口：批属性超限预检回
+        // PROPERTIES_SIZE_EXCEEDED 时折为 MESSAGE_ILLEGAL（单路径同款映射
+        // 已在 `CommitLog#put_message` 预检内完成，此处仅收批量口）。
+        if result.status == PutMessageStatus::PropertiesSizeExceeded {
+            return super::commit_log::PutMessageResult::failed(PutMessageStatus::MessageIllegal);
+        }
+        if result.status == PutMessageStatus::Ok {
+            self.store_checkpoint
+                .lock()
+                .unwrap()
+                .set_physic_msg_timestamp(result.store_timestamp);
+        }
+        result
+    }
+
+    /// Java: DefaultMessageStore#doDispatch(DispatchRequest)（1493-1497 行）——
+    /// 顺序跑 `dispatcherList`（BuildConsumeQueue + BuildIndex）。
+    pub fn do_dispatch(&self, req: &DispatchRequest) {
+        CommitLogDispatcherBuildConsumeQueue.dispatch(self, req);
+        CommitLogDispatcherBuildIndex.dispatch(self, req);
+    }
+
+    /// Java: DefaultMessageStore#putMessagePositionInfo(DispatchRequest)
+    ///（1499-1502 行）+ `ConsumeQueue#putMessagePositionInfoWrapper` 的落盘段
+    ///（ConsumeQueue.java:379-397 行）：CQ 单元写 + `logicsMsgTimestamp` 推进；
+    /// SLAVE 时同步推进 `physicMsgTimestamp`（ConsumeQueue.java:399-402 行）。
+    /// 总失败（CQ 不可写/30 次写满）→ `runningFlags.makeLogicsQueueError()`
+    ///（ConsumeQueue.java:421 行）。
+    pub fn put_message_position_info(&self, request: &DispatchRequest) {
+        let cq = self.find_consume_queue(&request.topic, request.queue_id);
+        // Java: putMessagePositionInfoWrapper 前的重复分发幂等：queueOffset <
+        // 已有单元数的消息已在盘上（重启 reput 全量重扫依赖此去重）。
+        let already = {
+            let g = cq.lock().unwrap();
+            request.consume_queue_offset < g.max_offset_in_queue()
+        };
+        if already {
+            return;
+        }
+        let ok = cq.lock().unwrap().put_message_position_info_wrapper(
+            request.tags_code,
+            request.commit_log_offset,
+            request.msg_size,
+            self.running_flags.is_cq_writeable(),
+        );
+        if ok {
+            let ckpt = self.store_checkpoint.lock().unwrap();
+            if self.config.broker_role == BrokerRole::Slave {
+                ckpt.set_physic_msg_timestamp(request.store_timestamp);
+            }
+            ckpt.set_logics_msg_timestamp(request.store_timestamp);
+        } else {
+            self.running_flags.make_logics_queue_error();
+        }
     }
 
     /// Java: ReputMessageService#doReput 的同步 stand-in。
@@ -389,20 +988,10 @@ impl DefaultMessageStore {
                     Err(_) => break,
                 };
                 if let Some(msg) = MessageDecoder::decode(&raw) {
-                    // Java: CommitLogDispatcherBuildConsumeQueue#dispatch
-                    // （DefaultMessageStore 1552-1567 行）：
-                    //   switch (getTransactionValue(sysFlag)) {
-                    //     case NOT/COMMIT: buildConsumeQueue(request); break;
-                    //     case PREPARED/ROLLBACK: break;  // 不建消费队列
-                    //   }
-                    // 半/op 消息落盘时 sysFlag 已为 NOT（bridge 改写），不受影响。
-                    let tran_type = message_sys_flag::get_transaction_value(msg.sys_flag);
-                    if tran_type == message_sys_flag::TRANSACTION_PREPARED_TYPE
-                        || tran_type == message_sys_flag::TRANSACTION_ROLLBACK_TYPE
-                    {
-                        in_file += len;
-                        continue;
-                    }
+                    // Java: ReputMessageService#doReput 构造 DispatchRequest
+                    //（DefaultMessageStore 1482-1491 行），再 doDispatch 跑双分发器
+                    //（NOT/COMMIT 建 CQ，PREPARED/ROLLBACK 跳过，1552-1567 行；
+                    // 半/op 消息落盘时 sysFlag 已为 NOT（bridge 改写），不受影响）。
                     // （与 MessageExtBrokerInner#tagsCode 同源；无 TAGS 属性时为 0）。
                     // 索引单元第 3 个字段是 TAGSCODE_HASH，不是 queueOffset。
                     let mut tags_code = msg
@@ -439,18 +1028,28 @@ impl DefaultMessageStore {
                             }
                         }
                     }
-                    let cq = self.find_consume_queue(&msg.topic, msg.queue_id);
-                    // Java: 重启后 reputFromOffset 恢复为 maxOffset，不重复分发；
-                    // 等效检查——queueOffset < 已有单元数的消息已在盘上，跳过。
-                    let already = {
-                        let g = cq.lock().unwrap();
-                        msg.queue_offset < g.max_offset_in_queue()
+                    let req = DispatchRequest {
+                        topic: msg.topic.clone(),
+                        queue_id: msg.queue_id,
+                        commit_log_offset: msg.physical_offset,
+                        msg_size: msg.total_size as i32,
+                        tags_code,
+                        store_timestamp: msg.store_timestamp,
+                        consume_queue_offset: msg.queue_offset,
+                        keys: msg
+                            .properties
+                            .get(crate::common::message::message_const::PROPERTY_KEYS)
+                            .cloned()
+                            .unwrap_or_default(),
+                        uniq_key: msg
+                            .properties
+                            .get(crate::common::message::message_const::PROPERTY_UNIQ_KEY)
+                            .cloned(),
+                        sys_flag: msg.sys_flag,
+                        prepared_transaction_offset: msg.prepared_transaction_offset,
+                        properties_map: msg.properties.clone(),
                     };
-                    if !already {
-                        cq.lock()
-                            .unwrap()
-                            .put_message_position_index(tags_code, msg.physical_offset, msg.total_size as i32);
-                    }
+                    self.do_dispatch(&req);
                 }
                 in_file += len;
             }
@@ -564,19 +1163,23 @@ impl DefaultMessageStore {
 
     /// Java: getMessage(group, topic, queueId, offset, maxMsgNums) → GetMessageResult
     /// （无过滤器旧入口；保留供已有调用方，语义 = 无过滤的全量拉取）。
+    /// 关停/不可读时 None（见 `get_message_with_filter`）。
     pub fn get_message(
         &self,
         topic: &str,
         queue_id: i32,
         offset: i64,
         max_msg_nums: u32,
-    ) -> GetMessageResult {
+    ) -> Option<GetMessageResult> {
         self.get_message_with_filter("", topic, queue_id, offset, max_msg_nums, None)
     }
 
     /// Java: getMessage(group, topic, queueId, offset, maxMsgNums, messageFilter)
     /// （522-696 行）—— group 用于统计（本移植无 stats 服务，仅透传占位），
     /// messageFilter 为空表示不过滤。
+    /// Java 526-534 行：`shutdown` 或 `!runningFlags.isReadable()` 时直接
+    /// 返回 null（此处 `None`）；调用方按"存储不可用"处理
+    ///（Java: PullMessageProcessor 回 SYSTEM_ERROR）。
     pub fn get_message_with_filter(
         &self,
         _group: &str,
@@ -585,7 +1188,13 @@ impl DefaultMessageStore {
         offset: i64,
         max_msg_nums: u32,
         message_filter: Option<&MessageFilter>,
-    ) -> GetMessageResult {
+    ) -> Option<GetMessageResult> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
+        if !self.running_flags.is_readable() {
+            return None;
+        }
         let cq = self.find_consume_queue(topic, queue_id);
         let min = cq.lock().unwrap().min_offset_in_queue();
         let max = cq.lock().unwrap().max_offset_in_queue();
@@ -711,11 +1320,11 @@ impl DefaultMessageStore {
                 // Java 656 行：nextBeginOffset = offset + i / UNIT_SIZE
                 // （i 为已扫描单元数；batch-full 截断的单元不计入）。
                 result.next_begin_offset = offset + scanned;
-                return result;
+                return Some(result);
             }
         };
         // 空结果通路（Java 686-689 行 lazy init：new GetMessageResult(0)）。
-        GetMessageResult {
+        Some(GetMessageResult {
             status,
             msg_found_list: Vec::new(),
             next_begin_offset,
@@ -723,7 +1332,7 @@ impl DefaultMessageStore {
             max_offset: max,
             suggest_pulling_from_slave: false,
             buffer_total_size: 0,
-        }
+        })
     }
 
     /// Java: DefaultMessageStore#getOffsetInQueueByTime（735-739 行）
@@ -747,8 +1356,25 @@ impl DefaultMessageStore {
         cq.lock().unwrap().min_offset_in_queue()
     }
 
-    /// Java: shutdown()（Java 版还会 flush + 通知清磁盘；std-only 版暂空）
-    pub fn shutdown(&self) {}
+    /// Java: DefaultMessageStore#shutdown（299-353 行）—— 停各后台服务后
+    /// `storeCheckpoint.flush()` 落盘水位。std-only 无后台线程/分配服务，
+    /// 此处：checkpoint 落盘 + `shutdown = true`（put/get 门控关闭）。
+    /// CQ 单元写为内联 flush（`put_message_position_index`），无需补刷。
+    /// Java 329-333 行：`runningFlags.isWriteable() && dispatchBehindBytes() == 0`
+    /// 时删 abort 文件（否则保留并 warn"shutdown abnormally"）；std-only
+    /// reput 同步分发（dispatch 恒 0 落后），条件收敛为 `isWriteable()`。
+    /// CQ 写失败（`makeLogicsQueueError` 置 `WRITE_LOGICS_QUEUE_ERROR_BIT`，
+    /// `isWriteable` 为假）后 shutdown 须保留 abort，下次 `load()` 走异常恢复。
+    pub fn shutdown(&self) {
+        if !self.shutdown.swap(true, Ordering::SeqCst) {
+            self.store_checkpoint.lock().unwrap().flush();
+            if self.running_flags.is_writeable() {
+                let _ = std::fs::remove_file(self.abort_file_path());
+            } else {
+                eprintln!("the store may be wrong, so shutdown abnormally, and keep abort file.");
+            }
+        }
+    }
 
     /// Java: destroy() —— destroyLogics()（逐队列 ConsumeQueue#destroy()）
     /// + commitLog.destroy()。从 consume_queue_table 取已建队列；
@@ -804,7 +1430,7 @@ mod tests {
         }
         store.dispatch_commit_log();
 
-        let result = store.get_message("TopicA", 0, 0, 10);
+        let result = store.get_message("TopicA", 0, 0, 10).expect("store readable in test");
         assert_eq!(result.status, GetMessageStatus::Found);
         assert_eq!(result.msg_found_list.len(), 3);
         assert_eq!(result.next_begin_offset, 3);
@@ -884,7 +1510,7 @@ mod tests {
 
         // 4> dispatch 后真实 topic 可拉取（且 SCHEDULE 单元的消息不再重复投递）
         store.dispatch_commit_log();
-        let result = store.get_message("RealTopic", 3, 0, 10);
+        let result = store.get_message("RealTopic", 3, 0, 10).expect("store readable in test");
         assert_eq!(result.status, GetMessageStatus::Found);
         assert_eq!(result.msg_found_list.len(), 1, "投递回写的一条");
         assert_eq!(result.msg_found_list[0].message.body, b"delayed-body");
@@ -912,7 +1538,7 @@ mod tests {
             "重排等待 countdown，实得 {}",
             early.next_delay_millis
         );
-        let not_yet = store.get_message("RealTopic", 3, 0, 10);
+        let not_yet = store.get_message("RealTopic", 3, 0, 10).expect("store readable in test");
         assert_eq!(
             not_yet.status,
             GetMessageStatus::NoMessageInQueue,
@@ -934,7 +1560,7 @@ mod tests {
         assert_eq!(due.next_offset, 1, "到期投递推进");
         assert_eq!(due.next_delay_millis, 100, "扫尽 → DELAY_FOR_A_WHILE");
 
-        let result = store.get_message("RealTopic", 3, 0, 10);
+        let result = store.get_message("RealTopic", 3, 0, 10).expect("store readable in test");
         assert_eq!(result.status, GetMessageStatus::Found);
         assert_eq!(result.msg_found_list.len(), 1);
         assert_eq!(result.msg_found_list[0].message.body, b"driven-body");
@@ -951,7 +1577,7 @@ mod tests {
         }
         store.dispatch_commit_log();
 
-        let result = store.get_message("TopicB", 0, 1, 10);
+        let result = store.get_message("TopicB", 0, 1, 10).expect("store readable in test");
         assert_eq!(result.status, GetMessageStatus::Found);
         assert_eq!(result.msg_found_list.len(), 2);
         assert_eq!(result.msg_found_list[0].message.body, b"m1");
@@ -970,19 +1596,19 @@ mod tests {
         s.put_message(&mut m);
         s.dispatch_commit_log();
 
-        let hit_max = s.get_message("TopicC", 0, 1, 10);
+        let hit_max = s.get_message("TopicC", 0, 1, 10).expect("store readable in test");
         assert_eq!(hit_max.status, GetMessageStatus::OffsetOverflowOne);
         assert_eq!(hit_max.next_begin_offset, 1);
-        let over_one = s.get_message("TopicC", 0, 2, 10);
+        let over_one = s.get_message("TopicC", 0, 2, 10).expect("store readable in test");
         assert_eq!(over_one.status, GetMessageStatus::OffsetOverflowBadly);
-        let over_badly = s.get_message("TopicC", 0, 100, 10);
+        let over_badly = s.get_message("TopicC", 0, 100, 10).expect("store readable in test");
         assert_eq!(over_badly.status, GetMessageStatus::OffsetOverflowBadly);
         let _ = std::fs::remove_dir_all(dir);
 
         // 空队列：offset 0 与越界 offset 一律 NO_MESSAGE_IN_QUEUE（Java 552-554 行）
         let (empty, dir2) = store("bounds_empty");
         for off in [0, 1, 99] {
-            let r = empty.get_message("NoSuchTopic", 0, off, 10);
+            let r = empty.get_message("NoSuchTopic", 0, off, 10).expect("store readable in test");
             assert_eq!(r.status, GetMessageStatus::NoMessageInQueue, "offset {}", off);
             assert_eq!(r.next_begin_offset, 0);
         }
@@ -1001,7 +1627,7 @@ mod tests {
         store.dispatch_commit_log(); // 再跑一遍
 
         assert_eq!(store.get_max_offset_in_queue("TopicD", 0), 2);
-        let result = store.get_message("TopicD", 0, 0, 10);
+        let result = store.get_message("TopicD", 0, 0, 10).expect("store readable in test");
         assert_eq!(result.msg_found_list.len(), 2, "不允许重复分发");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1018,10 +1644,10 @@ mod tests {
         }
         store.dispatch_commit_log();
 
-        let r0 = store.get_message("TopicE", 0, 0, 10);
+        let r0 = store.get_message("TopicE", 0, 0, 10).expect("store readable in test");
         assert_eq!(r0.msg_found_list.len(), 2);
         assert_eq!(r0.msg_found_list[0].message.body, b"q0-0");
-        let r1 = store.get_message("TopicE", 1, 0, 10);
+        let r1 = store.get_message("TopicE", 1, 0, 10).expect("store readable in test");
         assert_eq!(r1.msg_found_list.len(), 2);
         assert_eq!(r1.msg_found_list[0].message.body, b"q1-0");
         let _ = std::fs::remove_dir_all(dir);
@@ -1050,7 +1676,7 @@ mod tests {
         store2.load().unwrap();
         // dispatch 幂等：queueOffset < 已有单元数的消息不再写索引（Java: reput 游标恢复）
         store2.dispatch_commit_log();
-        let result = store2.get_message("TopicF", 0, 0, 10);
+        let result = store2.get_message("TopicF", 0, 0, 10).expect("store readable in test");
         assert_eq!(result.status, GetMessageStatus::Found);
         assert_eq!(result.msg_found_list.len(), 1);
         assert_eq!(result.msg_found_list[0].message.body, b"persist");
@@ -1131,12 +1757,12 @@ mod tests {
             cq.lock().unwrap().correct_min_offset(phys1);
         }
         assert_eq!(store.get_min_offset_in_queue("TopicS", 0), 1);
-        let r = store.get_message("TopicS", 0, 0, 10);
+        let r = store.get_message("TopicS", 0, 0, 10).expect("store readable in test");
         assert_eq!(r.status, GetMessageStatus::OffsetTooSmall);
         assert_eq!(r.next_begin_offset, 1);
         assert_eq!(r.min_offset, 1);
         // min 之后仍可拉
-        let ok = store.get_message("TopicS", 0, 1, 10);
+        let ok = store.get_message("TopicS", 0, 1, 10).expect("store readable in test");
         assert_eq!(ok.status, GetMessageStatus::Found);
         assert_eq!(ok.msg_found_list.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
@@ -1156,14 +1782,14 @@ mod tests {
         store.dispatch_commit_log();
 
         let all = MessageFilter::tag("*", &[]);
-        let r = store.get_message_with_filter("g", "TopicT", 0, 0, 10, Some(&all));
+        let r = store.get_message_with_filter("g", "TopicT", 0, 0, 10, Some(&all)).expect("store readable in test");
         assert_eq!(r.status, GetMessageStatus::Found);
         assert_eq!(r.msg_found_list.len(), 3);
         assert!(r.buffer_total_size > 0, "bufferTotalSize 须累计");
         assert_eq!(r.next_begin_offset, 3);
 
         let only_b = MessageFilter::tag("TagB", &["TagB"]);
-        let rb = store.get_message_with_filter("g", "TopicT", 0, 0, 10, Some(&only_b));
+        let rb = store.get_message_with_filter("g", "TopicT", 0, 0, 10, Some(&only_b)).expect("store readable in test");
         assert_eq!(rb.status, GetMessageStatus::Found);
         assert_eq!(rb.msg_found_list.len(), 1);
         assert_eq!(rb.msg_found_list[0].message.body, b"body-TagB");
@@ -1171,7 +1797,7 @@ mod tests {
         assert_eq!(rb.next_begin_offset, 3);
 
         let none = MessageFilter::tag("Nope", &["Nope"]);
-        let rn = store.get_message_with_filter("g", "TopicT", 0, 0, 10, Some(&none));
+        let rn = store.get_message_with_filter("g", "TopicT", 0, 0, 10, Some(&none)).expect("store readable in test");
         assert_eq!(rn.status, GetMessageStatus::NoMatchedMessage);
         assert!(rn.msg_found_list.is_empty());
         assert_eq!(rn.next_begin_offset, 3);
@@ -1186,7 +1812,7 @@ mod tests {
         store.put_message(&mut m);
         store.dispatch_commit_log();
         let f = MessageFilter::sql92("a > 1");
-        let r = store.get_message_with_filter("g", "TopicQ", 0, 0, 10, Some(&f));
+        let r = store.get_message_with_filter("g", "TopicQ", 0, 0, 10, Some(&f)).expect("store readable in test");
         assert_eq!(r.status, GetMessageStatus::Found);
         assert_eq!(r.msg_found_list.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
@@ -1201,7 +1827,7 @@ mod tests {
             store.put_message(&mut m);
         }
         store.dispatch_commit_log();
-        let r = store.get_message("TopicN", 0, 0, 2);
+        let r = store.get_message("TopicN", 0, 0, 2).expect("store readable in test");
         assert_eq!(r.status, GetMessageStatus::Found);
         assert_eq!(r.msg_found_list.len(), 2);
         assert_eq!(r.next_begin_offset, 2, "截断单元不计入 next");
@@ -1244,7 +1870,7 @@ mod tests {
         store2.load().unwrap(); // load 内已调 recover_topic_queue_table
         assert_eq!(store2.topic_queue_table().get("TopicZ-0"), Some(&3));
         assert_eq!(store2.get_max_offset_in_queue("TopicZ", 0), 3);
-        let r = store2.get_message("TopicZ", 0, 0, 10);
+        let r = store2.get_message("TopicZ", 0, 0, 10).expect("store readable in test");
         assert_eq!(r.status, GetMessageStatus::Found);
         assert_eq!(r.msg_found_list.len(), 3);
         let _ = std::fs::remove_dir_all(dir);
@@ -1267,6 +1893,669 @@ mod tests {
             store.get_offset_in_queue_by_time("TopicY", 0, i64::MAX / 2),
             2
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java DefaultMessageStore#checkStoreStatus 397-424 行：
+    /// shutdown → put 返回 SERVICE_NOT_AVAILABLE，get 返回 None。
+    #[test]
+    fn put_rejected_and_get_none_when_shutdown() {
+        let (store, dir) = store("shutdown_gate");
+        store.shutdown();
+        let mut m = inner_msg("TopicG", 0, b"g");
+        let r = store.put_message(&mut m);
+        assert_eq!(r.status, PutMessageStatus::ServiceNotAvailable);
+        assert!(store.get_message("TopicG", 0, 0, 10).is_none());
+        assert!(store
+            .get_message_with_filter("g", "TopicG", 0, 0, 10, None)
+            .is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java checkStoreStatus：!isWriteable → SERVICE_NOT_AVAILABLE；
+    /// Java getMessage 526-534 行：!isReadable → None。
+    #[test]
+    fn gates_not_writeable_not_readable() {
+        let (store, dir) = store("gates");
+        store.running_flags().get_and_make_not_writeable();
+        let mut m = inner_msg("TopicG", 0, b"g");
+        assert_eq!(
+            store.put_message(&mut m).status,
+            PutMessageStatus::ServiceNotAvailable
+        );
+        store.running_flags().get_and_make_writeable();
+        let mut m2 = inner_msg("TopicG", 0, b"g");
+        assert_eq!(store.put_message(&mut m2).status, PutMessageStatus::Ok);
+
+        store.running_flags().get_and_make_not_readable();
+        assert!(store.get_message("TopicG", 0, 0, 10).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java checkStoreStatus：SLAVE → SERVICE_NOT_AVAILABLE。
+    #[test]
+    fn put_rejected_on_slave() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_dms_slave");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            broker_role: BrokerRole::Slave,
+            ..Default::default()
+        };
+        let mut store = DefaultMessageStore::new(config);
+        store.load().unwrap();
+        let mut m = inner_msg("TopicG", 0, b"g");
+        assert_eq!(
+            store.put_message(&mut m).status,
+            PutMessageStatus::ServiceNotAvailable
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java DefaultMessageStore#checkMessage 365-375 行：
+    /// topic 超 Byte.MAX_VALUE(127) 或属性串超 Short.MAX_VALUE(32767)
+    /// → MESSAGE_ILLEGAL。
+    #[test]
+    fn put_rejected_on_oversized_topic_and_props() {
+        let (store, dir) = store("oversize");
+        let long_topic = "T".repeat(128);
+        let mut m = inner_msg(&long_topic, 0, b"g");
+        assert_eq!(
+            store.put_message(&mut m).status,
+            PutMessageStatus::MessageIllegal
+        );
+        let mut p = inner_msg("TopicG", 0, b"g");
+        p.bytes_props = vec![b'x'; 32768];
+        assert_eq!(
+            store.put_message(&mut p).status,
+            PutMessageStatus::MessageIllegal
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java DefaultMessageStore#checkMessages 377-390 行：
+    /// 拼接体总长超 maxMessageSize → MESSAGE_ILLEGAL。
+    #[test]
+    fn put_messages_rejected_on_oversized_batch() {
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        let dir = std::env::temp_dir().join("arookieofc_mq_dms_bigbatch");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            max_message_size: 16,
+            ..Default::default()
+        };
+        let mut store = DefaultMessageStore::new(config);
+        store.load().unwrap();
+        let host = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut batch = MessageExtBatch {
+            topic: "TopicB".to_string(),
+            queue_id: 0,
+            flag: 0,
+            sys_flag: 0,
+            born_timestamp: 0,
+            born_host: host,
+            store_host: host,
+            born_host_v6: None,
+            store_host_v6: None,
+            reconsume_times: 0,
+            prepared_transaction_offset: 0,
+            delay_time_level: 0,
+            wait_store_msg_ok: true,
+            bodies: vec![vec![0u8; 8], vec![0u8; 9]],
+            item_flags: None,
+            item_properties: None,
+            properties: std::collections::HashMap::new(),
+            store_timestamp: 0,
+        };
+        assert_eq!(
+            store.put_messages(&mut batch).status,
+            PutMessageStatus::MessageIllegal
+        );
+        let mut bad_topic = batch.clone();
+        bad_topic.topic = "T".repeat(128);
+        bad_topic.bodies = vec![vec![0u8; 1]];
+        assert_eq!(
+            store.put_messages(&mut bad_topic).status,
+            PutMessageStatus::MessageIllegal
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 批量成功面（Java: `doAppend(MessageExtBatch)` 1483-1484 + msgId 1440-1455）：
+    /// checkpoint physic 水位随 `storeTimestamp` 推进、dispatch 后 CQ 可见、
+    /// msgId 为逗号拼接（条数段）。
+    #[test]
+    fn put_messages_success_checkpoint_and_cq_visibility() {
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        let dir = std::env::temp_dir().join("arookieofc_mq_dms_batch_ok");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = DefaultMessageStore::new(config);
+        store.load().unwrap();
+        let host = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut batch = MessageExtBatch {
+            topic: "TopicBatch".to_string(),
+            queue_id: 0,
+            flag: 0,
+            sys_flag: 0,
+            born_timestamp: 0,
+            born_host: host,
+            store_host: host,
+            born_host_v6: None,
+            store_host_v6: None,
+            reconsume_times: 0,
+            prepared_transaction_offset: 0,
+            delay_time_level: 0,
+            wait_store_msg_ok: true,
+            bodies: vec![b"b-0".to_vec(), b"b-1".to_vec(), b"b-2-longer".to_vec()],
+            item_flags: None,
+            item_properties: None,
+            properties: std::collections::HashMap::new(),
+            store_timestamp: 0,
+        };
+        let r = store.put_messages(&mut batch);
+        assert_eq!(r.status, PutMessageStatus::Ok);
+        assert_eq!(r.msg_num, 3, "Java 1483: msgNum = 条数");
+        assert_eq!(
+            r.msg_id.split(',').count(),
+            3,
+            "Java 1440-1455: msgId 逗号拼接"
+        );
+        // checkpoint physic 水位随 storeTimestamp 推进（put 内联 flush 后置数）。
+        assert!(r.store_timestamp > 0);
+        assert_eq!(
+            store
+                .store_checkpoint()
+                .lock()
+                .unwrap()
+                .get_physic_msg_timestamp(),
+            r.store_timestamp
+        );
+        // dispatch 后 CQ 可见三条（Java: reput 分发幂等）。
+        store.dispatch_commit_log();
+        let got = store
+            .get_message("TopicBatch", 0, 0, 10)
+            .expect("store readable in test");
+        assert_eq!(got.status, GetMessageStatus::Found);
+        assert_eq!(got.msg_found_list.len(), 3);
+        assert_eq!(got.msg_found_list[0].message.body, b"b-0");
+        assert_eq!(got.msg_found_list[2].message.body, b"b-2-longer");
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 批量属性超限 → MESSAGE_ILLEGAL（Java: `CommitLog#asyncPutMessages`
+    /// 800-803 行 MESSAGE_SIZE/PROPERTIES_SIZE_EXCEEDED → MESSAGE_ILLEGAL；
+    /// DMS 层收口，见 `put_messages` 注释）。
+    #[test]
+    fn put_messages_batch_props_mapped_to_message_illegal() {
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        let dir = std::env::temp_dir().join("arookieofc_mq_dms_batch_props");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = DefaultMessageStore::new(config);
+        store.load().unwrap();
+        let host = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut props = std::collections::HashMap::new();
+        props.insert("k".to_string(), "v".repeat(33000));
+        let mut batch = MessageExtBatch {
+            topic: "TopicBP".to_string(),
+            queue_id: 0,
+            flag: 0,
+            sys_flag: 0,
+            born_timestamp: 0,
+            born_host: host,
+            store_host: host,
+            born_host_v6: None,
+            store_host_v6: None,
+            reconsume_times: 0,
+            prepared_transaction_offset: 0,
+            delay_time_level: 0,
+            wait_store_msg_ok: true,
+            bodies: vec![b"x".to_vec()],
+            item_flags: None,
+            item_properties: None,
+            properties: props,
+            store_timestamp: 0,
+        };
+        assert_eq!(
+            store.put_messages(&mut batch).status,
+            PutMessageStatus::MessageIllegal
+        );
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 批量 topic 按 UTF-16 单元计：64 个 astral 字符 = 128 单元 > 127
+    /// → MESSAGE_ILLEGAL（Java: `checkMessages` 378 行
+    /// `messageExtBatch.getTopic().length() > Byte.MAX_VALUE`）。
+    #[test]
+    fn put_messages_astral_topic_rejected() {
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        let dir = std::env::temp_dir().join("arookieofc_mq_dms_batch_astral");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = DefaultMessageStore::new(config);
+        store.load().unwrap();
+        let host = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut batch = MessageExtBatch {
+            topic: "\u{1F600}".repeat(64),
+            queue_id: 0,
+            flag: 0,
+            sys_flag: 0,
+            born_timestamp: 0,
+            born_host: host,
+            store_host: host,
+            born_host_v6: None,
+            store_host_v6: None,
+            reconsume_times: 0,
+            prepared_transaction_offset: 0,
+            delay_time_level: 0,
+            wait_store_msg_ok: true,
+            bodies: vec![b"x".to_vec()],
+            item_flags: None,
+            item_properties: None,
+            properties: std::collections::HashMap::new(),
+            store_timestamp: 0,
+        };
+        assert_eq!(
+            store.put_messages(&mut batch).status,
+            PutMessageStatus::MessageIllegal
+        );
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// shutdown 落 checkpoint + 删 abort；reload 恢复水位与消息
+    ///（Java: `shutdown` 299-353 行 `storeCheckpoint.flush()` + 330 行删 abort；
+    /// `load` 189-204 行重建）。
+    #[test]
+    fn shutdown_flushes_checkpoint_and_reload_restores() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_dms_ckpt_reload");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let (physic_ts, logics_ts);
+        {
+            let mut store = DefaultMessageStore::new(config.clone());
+            store.load().unwrap();
+            assert!(
+                store.abort_file_path().exists(),
+                "load（兼 start）须落 abort 文件（Java start 295 行）"
+            );
+            let mut m = inner_msg("TopicCkpt", 0, b"ckpt-0");
+            assert_eq!(store.put_message(&mut m).status, PutMessageStatus::Ok);
+            store.dispatch_commit_log();
+            physic_ts = store
+                .store_checkpoint()
+                .lock()
+                .unwrap()
+                .get_physic_msg_timestamp();
+            logics_ts = store
+                .store_checkpoint()
+                .lock()
+                .unwrap()
+                .get_logics_msg_timestamp();
+            assert!(physic_ts > 0 && logics_ts > 0);
+            store.shutdown();
+            assert!(
+                !store.abort_file_path().exists(),
+                "正常 shutdown 须删 abort（Java shutdown 330 行）"
+            );
+        }
+        // checkpoint 文件已 flush：新实例 load 读回同一水位（StoreCheckpoint 24 字节 BE）。
+        let mut store2 = DefaultMessageStore::new(config);
+        store2.load().unwrap();
+        assert_eq!(
+            store2
+                .store_checkpoint()
+                .lock()
+                .unwrap()
+                .get_physic_msg_timestamp(),
+            physic_ts,
+            "physic 水位须经 shutdown→reload 存活"
+        );
+        assert_eq!(
+            store2
+                .store_checkpoint()
+                .lock()
+                .unwrap()
+                .get_logics_msg_timestamp(),
+            logics_ts,
+            "logics 水位须经 shutdown→reload 存活"
+        );
+        store2.dispatch_commit_log();
+        let got = store2
+            .get_message("TopicCkpt", 0, 0, 10)
+            .expect("store readable in test");
+        assert_eq!(got.status, GetMessageStatus::Found);
+        assert_eq!(got.msg_found_list.len(), 1);
+        assert_eq!(got.msg_found_list[0].message.body, b"ckpt-0");
+        store2.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// abort 残留 → 异常恢复：未 shutdown 即 drop（模拟崩溃）后 reload，
+    /// `load_with_last_exit_ok(false)` 重建 topicQueueTable，
+    /// 后续 put 的 queueOffset 续编（正常路径新实例表空会从 0 重编）。
+    ///（Java: `load` 189 行 `lastExitOK = !isTempFileExist()` +
+    /// `recover` 1401-1408 行选 `recoverAbnormally` 440-534 行。）
+    #[test]
+    fn abort_present_selects_abnormal_recovery() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_dms_abort");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        {
+            let mut store = DefaultMessageStore::new(config.clone());
+            store.load().unwrap();
+            for i in 0..2 {
+                let mut m = inner_msg("TopicCrash", 0, format!("c-{}", i).as_bytes());
+                assert_eq!(store.put_message(&mut m).status, PutMessageStatus::Ok);
+            }
+            store.dispatch_commit_log();
+            // 不 shutdown 直接 drop → abort 残留（Java 异常退出同款）。
+        }
+        assert!(
+            dir.join("abort").exists(),
+            "崩溃后 abort 文件须残留"
+        );
+        let mut store2 = DefaultMessageStore::new(config);
+        store2.load().unwrap();
+        let got = store2
+            .get_message("TopicCrash", 0, 0, 10)
+            .expect("store readable in test");
+        assert_eq!(got.status, GetMessageStatus::Found);
+        assert_eq!(got.msg_found_list.len(), 2);
+        // 异常恢复重建了 CommitLog topicQueueTable：续写 queueOffset=2。
+        let mut m = inner_msg("TopicCrash", 0, b"c-2");
+        let r = store2.put_message(&mut m);
+        assert_eq!(r.status, PutMessageStatus::Ok);
+        assert_eq!(
+            r.queue_offset, 2,
+            "abnormal 恢复须续编 queueOffset（normal 新表从 0 重编）"
+        );
+        store2.dispatch_commit_log();
+        let got = store2
+            .get_message("TopicCrash", 0, 0, 10)
+            .expect("store readable in test");
+        assert_eq!(got.msg_found_list.len(), 3);
+        assert_eq!(got.msg_found_list[2].message.body, b"c-2");
+        store2.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// CQ 写失败后 shutdown 须保留 abort，下次 load 走异常恢复
+    ///（Java: `shutdown` 329-333 行 `isWriteable() && dispatchBehindBytes() == 0`
+    /// 才删 abort；std-only dispatch 同步恒 0 落后，条件收敛为 `isWriteable()`）。
+    /// `make_logics_queue_error` 置 `WRITE_LOGICS_QUEUE_ERROR_BIT` 使
+    /// `isWriteable()` 为假（Java: reput CQ 写失败 → `makeLogicsQueueError`）。
+    #[test]
+    fn cq_write_failure_shutdown_keeps_abort_and_recovers_abnormally() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_dms_abort_cqerr");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        {
+            let mut store = DefaultMessageStore::new(config.clone());
+            store.load().unwrap();
+            for i in 0..2 {
+                let mut m = inner_msg("TopicCQErr", 0, format!("e-{}", i).as_bytes());
+                assert_eq!(store.put_message(&mut m).status, PutMessageStatus::Ok);
+            }
+            store.dispatch_commit_log();
+            // 强制 CQ 写失败（Java: reput 落 CQ 失败 → makeLogicsQueueError）。
+            store.running_flags().make_logics_queue_error();
+            assert!(
+                !store.running_flags().is_writeable(),
+                "CQ 写失败后 isWriteable 须为假"
+            );
+            store.shutdown();
+            assert!(
+                dir.join("abort").exists(),
+                "CQ 写失败后 shutdown 须保留 abort（Java shutdown 329-333 行）"
+            );
+        }
+        // abort 残留 → 下次 load 走异常恢复（lastExitOK=false →
+        // recoverAbnormally 重建 topicQueueTable，续写 queueOffset=2）。
+        let mut store2 = DefaultMessageStore::new(config);
+        store2.load().unwrap();
+        let got = store2
+            .get_message("TopicCQErr", 0, 0, 10)
+            .expect("store readable in test");
+        assert_eq!(got.status, GetMessageStatus::Found);
+        assert_eq!(got.msg_found_list.len(), 2);
+        let mut m = inner_msg("TopicCQErr", 0, b"e-2");
+        let r = store2.put_message(&mut m);
+        assert_eq!(r.status, PutMessageStatus::Ok);
+        assert_eq!(
+            r.queue_offset, 2,
+            "abnormal 恢复须续编 queueOffset（写失败 shutdown 后仍走异常恢复）"
+        );
+        store2.dispatch_commit_log();
+        let got = store2
+            .get_message("TopicCQErr", 0, 0, 10)
+            .expect("store readable in test");
+        assert_eq!(got.msg_found_list.len(), 3);
+        // 新实例 flags 干净（可写）→ shutdown 删 abort（正常路径不受影响）。
+        store2.shutdown();
+        assert!(
+            !dir.join("abort").exists(),
+            "可写态 shutdown 仍须删 abort"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// CQ 过期 janitor（Java: `CleanConsumeQueueService#deleteExpiredFiles`
+    /// 1807-1829 行）：`commitLog.getMinOffset()` 未推进时跳过（返 0）；
+    /// 首 commitlog 文件被保留删除后 minOffset 推进，janitor 删掉整文件
+    /// 过期的 CQ 文件（返 1），过期位点不可读、后续位点仍可读。
+    #[test]
+    fn clean_expired_consume_queue_files_evicts_whole_old_files() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_dms_janitor");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 128,
+            // 注意：consume_queue 的该配置项以"单元数"计（ConsumeQueue 68/81 行，
+            // 单文件字节数 = units * UNIT_SIZE=20）；1 即每消息独占一索引文件。
+            mapped_file_size_consume_queue: 1,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        {
+            let mut store = DefaultMessageStore::new(config.clone());
+            store.load().unwrap();
+            for i in 0..6 {
+                let mut m = inner_msg("JTopic", 0, format!("jan-{}", i).as_bytes());
+                assert_eq!(store.put_message(&mut m).status, PutMessageStatus::Ok);
+            }
+            store.dispatch_commit_log();
+            // minOffset 仍为首文件起点 → janitor 跳过（lastPhysicalMinOffset 守卫）。
+            assert_eq!(store.clean_expired_consume_queue_files(), 0);
+            let got = store
+                .get_message("JTopic", 0, 0, 10)
+                .expect("store readable in test");
+            assert_eq!(got.msg_found_list.len(), 6);
+            store.shutdown();
+        }
+        // 模拟 commitlog 保留删除：删首文件（000…0）→ reload 后 minOffset 推进。
+        let first = config
+            .commit_log_store_path()
+            .join("00000000000000000000");
+        assert!(first.exists(), "首 commitlog 文件须存在");
+        std::fs::remove_file(&first).unwrap();
+        let mut store2 = DefaultMessageStore::new(config);
+        store2.load().unwrap();
+        assert_eq!(
+            store2.clean_expired_consume_queue_files(),
+            1,
+            "尾物理位点 0 的 CQ 首文件须被删（minOffset=128 前进）"
+        );
+        // 守卫：minOffset 未再推进 → 返 0。
+        assert_eq!(store2.clean_expired_consume_queue_files(), 0);
+        // 过期位点不可读（索引文件已删），后续位点仍可读。
+        let gone = store2
+            .get_message("JTopic", 0, 0, 10)
+            .expect("store readable in test");
+        assert_ne!(gone.status, GetMessageStatus::Found);
+        assert!(gone.msg_found_list.is_empty());
+        let kept = store2
+            .get_message("JTopic", 0, 1, 10)
+            .expect("store readable in test");
+        assert_eq!(kept.status, GetMessageStatus::Found);
+        assert_eq!(kept.msg_found_list[0].message.body, b"jan-1");
+        store2.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java DefaultMessageStore#isOSPageCacheBusy 522-528 行：
+    /// 默认非临界区 begin=0 → false；begin 置为近期 → true，
+    /// 此时 put 门控返回 OS_PAGECACHE_BUSY。
+    #[test]
+    fn os_page_cache_busy_gate() {
+        let (store, dir) = store("ospage");
+        assert!(!store.is_os_page_cache_busy());
+        let now = crate::common::message::now_millis();
+        store.commit_log.set_begin_time_for_test(now - 2000);
+        assert!(store.is_os_page_cache_busy());
+        let mut m = inner_msg("TopicG", 0, b"g");
+        assert_eq!(
+            store.put_message(&mut m).status,
+            PutMessageStatus::OsPageCacheBusy
+        );
+        store.commit_log.set_begin_time_for_test(0);
+        assert!(!store.is_os_page_cache_busy());
+        let mut m2 = inner_msg("TopicG", 0, b"g");
+        assert_eq!(store.put_message(&mut m2).status, PutMessageStatus::Ok);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java CommitLogDispatcherBuildConsumeQueue 1552-1567 行：
+    /// NOT/COMMIT 建 CQ；PREPARED/ROLLBACK 跳过。
+    #[test]
+    fn dispatcher_skips_prepared_and_rollback() {
+        use crate::common::message::message_sys_flag;
+        let (store, dir) = store("dispatch_gate");
+        let mk = |sys_flag: i32, cq_offset: i64| DispatchRequest {
+            topic: "TopicX".to_string(),
+            queue_id: 0,
+            commit_log_offset: cq_offset * 100,
+            msg_size: 100,
+            tags_code: 0,
+            store_timestamp: 12345,
+            consume_queue_offset: cq_offset,
+            keys: String::new(),
+            uniq_key: None,
+            sys_flag,
+            prepared_transaction_offset: 0,
+            properties_map: std::collections::HashMap::new(),
+        };
+        store.do_dispatch(&mk(message_sys_flag::TRANSACTION_PREPARED_TYPE, 0));
+        assert_eq!(store.get_max_offset_in_queue("TopicX", 0), 0);
+        store.do_dispatch(&mk(message_sys_flag::TRANSACTION_ROLLBACK_TYPE, 0));
+        assert_eq!(store.get_max_offset_in_queue("TopicX", 0), 0);
+        store.do_dispatch(&mk(message_sys_flag::TRANSACTION_NOT_TYPE, 0));
+        assert_eq!(store.get_max_offset_in_queue("TopicX", 0), 1);
+        store.do_dispatch(&mk(message_sys_flag::TRANSACTION_COMMIT_TYPE, 1));
+        assert_eq!(store.get_max_offset_in_queue("TopicX", 0), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java CommitLogDispatcherBuildIndex 1569-1576 行 + logics/index 水位：
+    /// keys/uniq feeding 建索引文件；logics 与 index 水位推进到 storeTimestamp。
+    #[test]
+    fn dispatch_feeds_index_and_checkpoints() {
+        use crate::common::message::message_sys_flag;
+        let (store, dir) = store("indexfeed");
+        let ts = crate::common::message::now_millis();
+        let req = DispatchRequest {
+            topic: "TopicI".to_string(),
+            queue_id: 0,
+            commit_log_offset: 0,
+            msg_size: 100,
+            tags_code: 0,
+            store_timestamp: ts,
+            consume_queue_offset: 0,
+            keys: "k1 k2".to_string(),
+            uniq_key: Some("U1".to_string()),
+            sys_flag: message_sys_flag::TRANSACTION_NOT_TYPE,
+            prepared_transaction_offset: 0,
+            properties_map: std::collections::HashMap::new(),
+        };
+        store.do_dispatch(&req);
+        assert_eq!(store.get_max_offset_in_queue("TopicI", 0), 1);
+        assert!(
+            store.index_service().lock().unwrap().file_count() > 0,
+            "index feeding 须落索引文件"
+        );
+        assert_eq!(store.store_checkpoint().lock().unwrap().get_logics_msg_timestamp(), ts);
+        assert_eq!(store.store_checkpoint().lock().unwrap().get_index_msg_timestamp(), ts);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// put 成功即推进 physic 水位（GroupCommit/FlushRealTime 取值侧的
+    /// 同值 stand-in，无后台刷盘线程）。
+    #[test]
+    fn put_advances_physic_checkpoint() {
+        let (store, dir) = store("physckpt");
+        let mut m = inner_msg("TopicP", 0, b"p");
+        let r = store.put_message(&mut m);
+        assert_eq!(r.status, PutMessageStatus::Ok);
+        assert!(r.store_timestamp > 0);
+        assert_eq!(
+            store.store_checkpoint().lock().unwrap().get_physic_msg_timestamp(),
+            r.store_timestamp
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java CommitLog 截断尾段 240-244/518-522 行 + load 尾补调：
+    /// truncate_dirty_logic_files 截掉物理越界的索引单元。
+    #[test]
+    fn truncate_dirty_logic_files_drops_overflow_units() {
+        let (store, dir) = store("truncfiles");
+        let mut offs = Vec::new();
+        for i in 0..3 {
+            let mut m = inner_msg("TopicW", 0, format!("w{}", i).as_bytes());
+            let r = store.put_message(&mut m);
+            assert_eq!(r.status, PutMessageStatus::Ok);
+            offs.push(r.wrote_offset);
+        }
+        store.dispatch_commit_log();
+        assert_eq!(store.get_max_offset_in_queue("TopicW", 0), 3);
+        store.truncate_dirty_logic_files(offs[1]);
+        assert_eq!(store.get_max_offset_in_queue("TopicW", 0), 1);
+        let r = store.get_message("TopicW", 0, 0, 10).expect("store readable in test");
+        assert_eq!(r.status, GetMessageStatus::Found);
+        assert_eq!(r.msg_found_list.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

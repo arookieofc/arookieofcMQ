@@ -23,6 +23,11 @@ pub enum AppendMessageStatus {
     EndOfFile,
     /// 参数非法（如 body 超限）
     MessageSizeExceeded,
+    /// Java: PROPERTIES_SIZE_EXCEEDED（AppendMessageStatus.java:25）——
+    /// 属性串超限（`CommitLog#doAppend` 与批量 `doAppend` 共用；
+    /// `CommitLog#asyncPutMessage/asyncPutMessages` 666-691/818-823 行
+    /// 统一映射为 `PutMessageStatus#MESSAGE_ILLEGAL`）。
+    PropertiesSizeExceeded,
     /// 未知错误
     UnknownError,
 }
@@ -39,6 +44,18 @@ pub struct AppendMessageResult {
     pub logics_offset: i64,
     /// 存储 (CommitLog) 时间戳
     pub store_timestamp: i64,
+    /// Java: `AppendMessageResult#msgId` —— `storeHost + wroteOffset` 的 hex
+    ///（`CommitLog$DefaultAppendMessageCallback#doAppend` 的 `msgIdSupplier`，
+    ///CommitLog.java:1286-1294；批量为逗号拼接，CommitLog.java:1440-1455）。
+    /// `MappedFile` 层不知道 storeHost，此处恒空串，由 `CommitLog#put_message`
+    /// 经 `MessageDecoder#create_message_id` 回填（与 Java 懒求值同值）。
+    pub msg_id: String,
+    /// Java: `AppendMessageResult#pagecacheRT` —— doAppend 内落盘耗时
+    ///（`defaultMessageStore.now() - beginTimeMills`，CommitLog.java:1367/1394）。
+    pub pagecache_rt: i64,
+    /// Java: `AppendMessageResult#msgNum`（默认 1；批量 doAppend 置条数，
+    /// CommitLog.java:1483）。
+    pub msg_num: i32,
     /// 写入的 ByteBuffer 索引（Java 版 transient，保留字段位）
     pub left: i32,
 }
@@ -169,10 +186,14 @@ impl MappedFile {
                 wrote_offset,
                 logics_offset: 0,
                 store_timestamp: 0,
+                msg_id: String::new(),
+                pagecache_rt: 0,
+                msg_num: 1,
                 left: 0,
             };
         }
         let store_timestamp = crate::common::message::now_millis();
+        let begin = std::time::Instant::now();
         let mut file = self.file.lock().unwrap();
         if file
             .seek(SeekFrom::Start(*pos as u64))
@@ -185,6 +206,9 @@ impl MappedFile {
                 wrote_offset: self.file_from_offset + *pos as i64,
                 logics_offset: 0,
                 store_timestamp: 0,
+                msg_id: String::new(),
+                pagecache_rt: 0,
+                msg_num: 1,
                 left: 0,
             };
         }
@@ -197,6 +221,14 @@ impl MappedFile {
             wrote_offset,
             logics_offset: 0,
             store_timestamp,
+            msg_id: String::new(),
+            // Java: `AppendMessageResult#pagecacheRT`（AppendMessageResult.java:38）——
+            // doAppend 内 `defaultMessageStore.now() - beginTimeMills`，
+            // `now()` 即 `SystemClock#now` 毫秒（DefaultMessageStore.java:1007-1009），
+            // 单位为毫秒。此处 `Instant::elapsed` 取 `as_millis` 对齐
+            //（旧 `as_micros` 大 1000 倍）。
+            pagecache_rt: begin.elapsed().as_millis() as i64,
+            msg_num: 1,
             left: 0,
         }
     }
