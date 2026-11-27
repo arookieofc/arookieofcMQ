@@ -166,12 +166,18 @@ pub struct ScheduleMessageService {
     offset_table: HashMap<i32, i64>,
     /// Java: maxDelayLevel（parseDelayLevel 时记录）
     max_delay_level: i32,
+    /// Java: `started`（`AtomicBoolean`，`start()` 首行 `compareAndSet(false, true)`、
+    /// `shutdown()` 首行 `compareAndSet(true, false)`；`isStarted()` 读数侧）。
+    /// std-only 下投递线程由 `start_delivery_thread` 另行驱动，此处仅 giữ
+    /// Java 的启停门控语义（`DeliverDelayedMessageTimerTask#run` 首行
+    /// `isStarted()` 检查的对等门）。
+    started: std::sync::atomic::AtomicBool,
     /// Java: `defaultMessageStore.getMessageStoreConfig().getMessageDelayLevel()` ——
     /// load 阶段重解析用的级别串（Java 每次 parse 都从配置重读）；
     /// `new()` 传入后保存，`load()` 复用同一串。
     level_string: String,
     /// Java: `StorePathConfigHelper#getDelayOffsetStorePath(root)` 的 root 部分 ——
-    /// `<root>/config/delayOffset.json`（StorePathConfigHelper.java:52-54）。
+    /// `<root>/config/delayOffset.json`（StorePathConfigHelper.java:47-49）。
     /// 由持有方（CommitLog::new / DefaultMessageStore::new）经
     /// `set_store_root_dir` 装配；空即未装配（单测直构），persist/load 跳过落盘。
     store_path_root_dir: PathBuf,
@@ -187,6 +193,7 @@ impl ScheduleMessageService {
             delay_level_table: HashMap::new(),
             offset_table: HashMap::new(),
             max_delay_level: 0,
+            started: std::sync::atomic::AtomicBool::new(false),
             level_string: message_delay_level.to_string(),
             store_path_root_dir: PathBuf::new(),
             last_persist_millis: 0,
@@ -199,6 +206,49 @@ impl ScheduleMessageService {
     /// 此处由持有方显式装配（CommitLog::new / DefaultMessageStore::new）。
     pub fn set_store_root_dir(&mut self, root: PathBuf) {
         self.store_path_root_dir = root;
+    }
+
+    /// Java: `ScheduleMessageService#isStarted` 读数侧。
+    pub fn is_started(&self) -> bool {
+        self.started
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Java: `ScheduleMessageService#start` 首行的
+    /// `started.compareAndSet(false, true)` —— 首次置起返回 true，
+    /// 重复调用返回 false（幂等）。
+    /// （Java `start()` 后续的 load/timer 装配由持有方
+    /// `load()`/`start_delivery_thread` 承担，此处仅启停门控。
+    /// 返回值是 std-only 显式化（Java 为 void）；调用方不依赖时可忽略。）
+    pub fn start(&self) -> bool {
+        self.started
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// Java: `ScheduleMessageService#shutdown` 首行的
+    /// `started.compareAndSet(true, false)` + `timer.cancel()` —— 置落
+    ///（幂等；投递线程停机经 `ScheduleDeliveryHandle::shutdown`，与 Java
+    /// Timer.cancel 对等）。
+    pub fn shutdown(&self) {
+        self.started
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 投递进度快照（`offsetTable` 的 `(level, offset)`，按键升序）。
+    /// Java `buildRunningStats` 直接迭代 `offsetTable`；store 侧统计入口
+    /// （`DefaultMessageStore::build_schedule_running_stats`）经此读数，
+    /// 无进度级别不出条目（与 Java 一致）。
+    pub(crate) fn progress_snapshot(&self) -> Vec<(i32, i64)> {
+        let mut entries: Vec<(i32, i64)> =
+            self.offset_table.iter().map(|(k, v)| (*k, *v)).collect();
+        entries.sort_unstable_by_key(|(level, _)| *level);
+        entries
     }
 
     pub fn max_delay_level(&self) -> i32 {
@@ -486,11 +536,18 @@ impl ScheduleMessageService {
     /// - 未到期 → updateOffset(nextOffset) + 下轮 countdown 后再来
     /// - 队列扫尽 → 下轮 DELAY_FOR_A_WHILE(100ms) 再扫
     ///
+    /// - `cq` 为空（Java `cq == null`，本移植 find-or-create 永不空 → 调用方
+    ///   给 `None` 表此分支）→ `failScheduleOffset = offset` 原样重排。
+    ///
     /// `now_millis` 由调用方传入（测试可控）。
+    ///
+    /// `cq_bounds`: 该 level SCHEDULE CQ 的 `(minOffset, maxOffset)`（`None` =
+    /// Java `cq == null`，`failScheduleOffset` 不钳位、原样重排）。
     pub fn deliver_once<F>(
         &mut self,
         delay_level: i32,
         now_millis: i64,
+        cq_bounds: Option<(i64, i64)>,
         // read_entry(queue_offset) → Option<(commitLogOffset, tagsCode, look_message 结果)>
         mut read_entry: F,
         // write_store(&MessageExtBrokerInner) -> bool（PUT_OK）
@@ -560,7 +617,31 @@ impl ScheduleMessageService {
                         next_delay_millis: countdown.max(1) as u64,
                     };
                 }
-                None => break, // 队列扫尽（Java: for 出循环 → DELAY_FOR_A_WHILE）
+                None => {
+                    // Java: 任务起步 `bufferCQ = cq.getIndexBuffer(offset)` 取空
+                    //（302/411 行）→ else 分支钳位（411-422 行）+ 重排 428 行，
+                    // 而非按"扫尽"推进。本移植逐单元读与该语义的对应：首读
+                    //（i == 0）落空且 CQ 存在时，把 `failScheduleOffset` 钳入
+                    // `[cqMinOffset, cqMaxOffset]` 后重排（`DELAY_FOR_A_WHILE`）。
+                    // 后续落空（i > 0）= for 扫尽 → 下方统一收尾。
+                    if i == 0 {
+                        if let Some((cq_min, cq_max)) = cq_bounds {
+                            let clamped = start_offset.clamp(cq_min, cq_max);
+                            // 偏差注记：Java 此处只重排下个 Task（`failScheduleOffset`
+                            // 为任务参数，`updateOffset` 不写表）；std-only 无任务
+                            // 参数，游标即 `offset_table`，故把钳位写表（否则同一
+                            // stale 位点无限重排）。成功路径的表写回与 Java
+                            // `updateOffset` 一致，此处是其 stand-in。
+                            self.offset_table.insert(delay_level, clamped);
+                            self.maybe_persist(now_millis);
+                            return DeliverOnceOutcome {
+                                next_offset: clamped,
+                                next_delay_millis: DELAY_FOR_A_WHILE_MILLIS,
+                            };
+                        }
+                    }
+                    break;
+                }
             }
         }
         // Java: for 结束 → updateOffset(nextOffset) + schedule(DELAY_FOR_A_WHILE)
@@ -577,23 +658,30 @@ impl ScheduleMessageService {
     /// `1..=maxDelayLevel`（存在的级别）执行一轮 `deliver_once`，
     /// 返回每级的 `(delayLevel, outcome)`（Java 每级独立 Timer，此处同步聚合
     /// 供上层/线程驱动；线程驱动见 `start_delivery_thread`）。
-    pub fn deliver_all_levels_once<F, W>(
+    ///
+    /// `queue_bounds(level)` 给出该 level SCHEDULE CQ 的 `(min, max)`（`None` =
+    /// Java `cq == null`，见 `deliver_once` 的 `cq_bounds` 参数）。
+    pub fn deliver_all_levels_once<F, W, B>(
         &mut self,
         now_millis: i64,
+        mut queue_bounds: B,
         mut read_entry: F,
         mut write_store: W,
     ) -> Vec<(i32, DeliverOnceOutcome)>
     where
         F: FnMut(i32, i64) -> Option<(i64, i64, Option<MessageExt>)>,
         W: FnMut(i32, &MessageExtBrokerInner) -> bool,
+        B: FnMut(i32) -> Option<(i64, i64)>,
     {
         let mut levels: Vec<i32> = self.delay_level_table.keys().copied().collect();
         levels.sort_unstable();
         let mut outcomes = Vec::with_capacity(levels.len());
         for level in levels {
+            let bounds = queue_bounds(level);
             let outcome = self.deliver_once(
                 level,
                 now_millis,
+                bounds,
                 |queue_offset| read_entry(level, queue_offset),
                 |inner| write_store(level, inner),
             );
@@ -615,19 +703,23 @@ impl ScheduleMessageService {
     ///
     /// `service` 须为外部持有的共享服务（如 DefaultMessageStore 装配的那份）；
     /// `read_entry(level, queue_offset)` / `write_store(level, inner)` 语义同
-    /// `deliver_once`（线程内串行调用）。
-    pub fn start_delivery_thread<F, W>(
+    /// `deliver_once`（线程内串行调用）；`queue_bounds(level)` 语义同
+    /// `deliver_all_levels_once`。
+    pub fn start_delivery_thread<F, W, B>(
         service: std::sync::Arc<std::sync::Mutex<ScheduleMessageService>>,
+        queue_bounds: B,
         read_entry: F,
         write_store: W,
     ) -> ScheduleDeliveryHandle
     where
         F: FnMut(i32, i64) -> Option<(i64, i64, Option<MessageExt>)> + Send + 'static,
         W: FnMut(i32, &MessageExtBrokerInner) -> bool + Send + 'static,
+        B: FnMut(i32) -> Option<(i64, i64)> + Send + 'static,
     {
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped_in_thread = std::sync::Arc::clone(&stopped);
         // 闭包移入线程内部串行调用（线程内独占，无需再同步）
+        let mut queue_bounds = queue_bounds;
         let mut read_entry = read_entry;
         let mut write_store = write_store;
         let handle = std::thread::Builder::new()
@@ -645,6 +737,7 @@ impl ScheduleMessageService {
                         };
                         let outcomes = svc.deliver_all_levels_once(
                             now,
+                            |level| queue_bounds(level),
                             |level, queue_offset| read_entry(level, queue_offset),
                             |level, inner| write_store(level, inner),
                         );
@@ -788,6 +881,7 @@ mod tests {
         let outcome = svc.deliver_once(
             1,
             now,
+            None,
             |_off| it.next().flatten(),
             |inner| {
                 written.lock().unwrap().push(inner.message_ext.queue_id);
@@ -834,6 +928,7 @@ mod tests {
         let outcome = svc.deliver_once(
             1,
             now,
+            None,
             |_off| it.next().flatten(),
             |inner| {
                 written.lock().unwrap().push(inner.message_ext.queue_id);
@@ -870,7 +965,7 @@ mod tests {
         ];
         let mut it = entries.into_iter();
         let mut wrote = 0;
-        let outcome = svc.deliver_once(1, now, |_off| it.next().flatten(), |_| {
+        let outcome = svc.deliver_once(1, now, None, |_off| it.next().flatten(), |_| {
             wrote += 1;
             true
         });
@@ -897,7 +992,7 @@ mod tests {
         let entries = vec![Some((0i64, now - 1000, Some(half))), None];
         let mut it = entries.into_iter();
         let mut wrote = 0;
-        let outcome = svc.deliver_once(1, now, |_off| it.next().flatten(), |_| {
+        let outcome = svc.deliver_once(1, now, None, |_off| it.next().flatten(), |_| {
             wrote += 1;
             true
         });
@@ -926,13 +1021,50 @@ mod tests {
             None,
         ];
         let mut it = entries.into_iter();
-        let outcome = svc.deliver_once(1, now, |_off| it.next().flatten(), |_| false);
+        let outcome = svc.deliver_once(1, now, None, |_off| it.next().flatten(), |_| false);
         assert_eq!(outcome.next_offset, 0, "停在写失败的条目");
         assert_eq!(
             outcome.next_delay_millis, DELAY_FOR_A_PERIOD_MILLIS,
             "Java: schedule(DELAY_FOR_A_PERIOD=10s) 退避"
         );
         assert_eq!(svc.get_offset(1), 0, "updateOffset 已写回");
+    }
+
+    /// Java: `executeOnTimeup` 的 CQ 空缓冲分支（ScheduleMessageService.java:
+    /// 411-422 行 + 428 行重排）—— `bufferCQ == null` 时 `failScheduleOffset`
+    /// 钳入 `[cqMinOffset, cqMaxOffset]`，而非按"扫尽"推进 stale 位点。
+    #[test]
+    fn deliver_once_null_buffer_clamps_into_cq_bounds() {
+        // stale 位点低于下界 → 钳到 cqMin，且写表（stand-in 偏差见 deliver_once 注记）。
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        svc.update_offset(1, 3); // stale：低于 CQ 下界 10
+        let outcome = svc.deliver_once(1, 10_000, Some((10, 20)), |_| None, |_| true);
+        assert_eq!(outcome.next_offset, 10, "钳到 cqMinOffset");
+        assert_eq!(
+            outcome.next_delay_millis, DELAY_FOR_A_WHILE_MILLIS,
+            "Java 428 行：DELAY_FOR_A_WHILE 重排"
+        );
+        assert_eq!(svc.get_offset(1), 10);
+
+        // stale 位点高于上界 → 钳到 cqMax。
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        svc.update_offset(1, 99);
+        let outcome = svc.deliver_once(1, 10_000, Some((10, 20)), |_| None, |_| true);
+        assert_eq!(outcome.next_offset, 20, "钳到 cqMaxOffset");
+        assert_eq!(svc.get_offset(1), 20);
+
+        // 界内空洞（位点在界内但首读落空）→ 原样重排，不推进。
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        svc.update_offset(1, 15);
+        let outcome = svc.deliver_once(1, 10_000, Some((10, 20)), |_| None, |_| true);
+        assert_eq!(outcome.next_offset, 15, "界内空洞保持原位点");
+        assert_eq!(svc.get_offset(1), 15);
+
+        // cq == null（None）→ 不钳位，原样重排。
+        let mut svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        svc.update_offset(1, 3);
+        let outcome = svc.deliver_once(1, 10_000, None, |_| None, |_| true);
+        assert_eq!(outcome.next_offset, 3, "cq 缺失时原样重排");
     }
 
     /// Java: queueId2DelayLevel —— delayLevel2QueueId 的反函数
@@ -1080,6 +1212,7 @@ mod tests {
         let mut seen: Vec<i32> = Vec::new();
         let outcomes = svc.deliver_all_levels_once(
             10_000,
+            |_| None,
             |level, _off| -> Option<(i64, i64, Option<MessageExt>)> {
                 seen.push(level);
                 None // 各级队列终点 → 扫尽出口
@@ -1114,6 +1247,7 @@ mod tests {
         let writes_in = std::sync::Arc::clone(&writes);
         let handle = ScheduleMessageService::start_delivery_thread(
             std::sync::Arc::clone(&svc),
+            |_| None,
             move |_, _| -> Option<(i64, i64, Option<MessageExt>)> {
                 reads_in.fetch_add(1, Ordering::SeqCst);
                 None
@@ -1150,6 +1284,7 @@ mod tests {
         let reads_in = std::sync::Arc::clone(&reads);
         let handle = ScheduleMessageService::start_delivery_thread(
             std::sync::Arc::clone(&svc),
+            |_| None,
             move |_, _| -> Option<(i64, i64, Option<MessageExt>)> {
                 reads_in.fetch_add(1, Ordering::SeqCst);
                 None
@@ -1163,5 +1298,21 @@ mod tests {
             0,
             "首跑延迟未结束，不得扫描"
         );
+    }
+
+    /// started CAS 门控（Java `start()` 首行 compareAndSet(false, true) /
+    /// `shutdown()` 置落）：初建未启，首次 start 置起并返回 true，
+    /// 重复调用返回 false（幂等），shutdown 后可再次置起。
+    #[test]
+    fn started_flag_compare_and_set() {
+        let svc = ScheduleMessageService::new(DEFAULT_MESSAGE_DELAY_LEVEL);
+        assert!(!svc.is_started(), "初建未启");
+        assert!(svc.start(), "首次置起");
+        assert!(svc.is_started());
+        assert!(!svc.start(), "重复调用幂等 false");
+        svc.shutdown();
+        assert!(!svc.is_started(), "shutdown 置落");
+        svc.shutdown(); // 幂等：重复置落不 panic
+        assert!(svc.start(), "shutdown 后可再次置起");
     }
 }

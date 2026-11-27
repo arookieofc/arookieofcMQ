@@ -838,6 +838,18 @@ pub struct OpPullOutcome {
     pub msgs: Vec<MessageExt>,
 }
 
+/// `fillOpRemoveMap` 的状态机分支（`check` 推进/保持 op 消费进度的判决）。
+/// 对齐 `fillOpRemoveMap` 305-323 行 + bridge 投影 switch。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpPullPlan {
+    /// OFFSET_ILLEGAL 系 + NO_MATCHED_MSG → 推进 op 消费进度后返回。
+    Advance,
+    /// NO_NEW_MSG 系 → 原样返回，进度不变。
+    Keep,
+    /// FOUND → 解析 op 消息体。
+    Found,
+}
+
 /// Java: `GetResult`（`broker.transaction.queue` 包独立类）——
 /// `{msg, pullResult}`；`check()` 只读 `getMsg()` 与 `getPullResult()` 的
 /// status/`nextBeginOffset`，此处取三项的最小投影。
@@ -1034,6 +1046,33 @@ impl TransactionalMessageService {
     ///
     /// 返回拉取结果（`check()` 的 refill 循环需要 `msgs`/`nextBeginOffset`；
     /// Java 直接复用 `PullResult`）。
+    /// Java: bridge `getMessage` 的 `GetMessageStatus → PullStatus` 投影
+    ///（TransactionalMessageBridge.java `getMessage` switch）+ `fillOpRemoveMap`
+    /// 的处理分支（TransactionalMessageServiceImpl.java:311-323 行）：
+    /// - `Advance` = OFFSET_ILLEGAL 系 + NO_MATCHED_MSG → 推进 op 消费进度
+    ///   后返回（283-288 行）；
+    /// - `Keep` = NO_NEW_MSG 系（NoMessageInQueue/OffsetOverflowOne）→
+    ///   原样返回，进度不变（290-294 行）。
+    ///
+    /// 特别：`NoMatchedLogicQueue` 投影为 OFFSET_ILLEGAL（bridge switch），
+    /// 故归 `Advance`（与 NO_NEW_MSG 严格区分，见 651-656 行投影）。
+    fn plan_op_pull(status: GetMessageStatus) -> OpPullPlan {
+        match status {
+            GetMessageStatus::OffsetOverflowBadly
+            | GetMessageStatus::OffsetTooSmall
+            | GetMessageStatus::NoMatchedMessage
+            | GetMessageStatus::OffsetFoundNull
+            | GetMessageStatus::MessageWasRemoving
+            | GetMessageStatus::NoMatchedLogicQueue => OpPullPlan::Advance,
+            GetMessageStatus::NoMessageInQueue | GetMessageStatus::OffsetOverflowOne => {
+                OpPullPlan::Keep
+            }
+            GetMessageStatus::Found => OpPullPlan::Found,
+        }
+    }
+    /// Java: `fillOpRemoveMap`（TransactionalMessageServiceImpl.java:283-311 行）——
+    /// `getOpMessage` 回 null（store 关停）→ `None`（Java 303 行 `return null`，
+    /// 调用方 `check` 151-156 行跳过本队列）；`None` 与"空拉取"严格区分。
     pub fn fill_op_remove_map(
         &self,
         remove_map: &mut HashMap<i64, i64>,
@@ -1041,50 +1080,37 @@ impl TransactionalMessageService {
         op_queue_id: i32,
         op_offset: i64,
         mini_half_offset: i64,
-    ) -> OpPullOutcome {
+    ) -> Option<OpPullOutcome> {
         let result = self.bridge.get_op_message(op_queue_id, op_offset, 32);
-        // Java: store 关停时 bridge 回 null → fillOpRemoveMap 抛异常被捕获、
-        // 调用方跳过该队列；此处按"空 op 拉取"处理（进度不变、无消息）。
+        // Java: store 关停时 bridge 回 null → fillOpRemoveMap 回 null（303 行），
+        // 调用方 `check` 跳过本队列（151-156 行）。此处 `None` 即该 null，
+        // 与"空 op 拉取"（Some 空 outcome）严格区分。
         let Some(result) = result else {
-            return OpPullOutcome {
-                next_begin_offset: op_offset,
-                msgs: Vec::new(),
-            };
+            return None;
         };
-        match result.status {
-            GetMessageStatus::OffsetOverflowBadly
-            | GetMessageStatus::OffsetTooSmall
-            | GetMessageStatus::NoMatchedMessage
-            // A6a 修复（并行任务新增三变体，Java PullStatus 投影）：
-            // OffsetFoundNull（索引越界 ≈ OFFSET_ILLEGAL）与
-            // MessageWasRemoving（索引在而 CommitLog 消息已删，无可解析 op，
-            // 按 NO_MATCHED_MSG 同处理）→ 推进 op 消费进度后跳过；
-            // NoMatchedLogicQueue（op 队列为空 ≈ NO_NEW_MSG）→ 原样返回。
-            | GetMessageStatus::OffsetFoundNull
-            | GetMessageStatus::MessageWasRemoving => {
+        match Self::plan_op_pull(result.status) {
+            OpPullPlan::Advance => {
                 let mq = MessageQueue::new(build_op_topic(), &self.bridge.broker_name, op_queue_id);
                 self.bridge
                     .update_consume_offset(&mq, result.next_begin_offset);
-                return OpPullOutcome {
+                return Some(OpPullOutcome {
                     next_begin_offset: result.next_begin_offset,
                     msgs: Vec::new(),
-                };
+                });
             }
-            GetMessageStatus::NoMessageInQueue
-            | GetMessageStatus::OffsetOverflowOne
-            | GetMessageStatus::NoMatchedLogicQueue => {
-                return OpPullOutcome {
+            OpPullPlan::Keep => {
+                return Some(OpPullOutcome {
                     next_begin_offset: op_offset,
                     msgs: Vec::new(),
-                };
+                });
             }
-            GetMessageStatus::Found => {}
+            OpPullPlan::Found => {}
         }
         if result.msg_found_list.is_empty() {
-            return OpPullOutcome {
+            return Some(OpPullOutcome {
                 next_begin_offset: op_offset,
                 msgs: Vec::new(),
-            };
+            });
         }
         let msgs = result.msg_found_list.clone();
         // Java 不在循环内推进 offset：调用方用 PullResult.getNextBeginOffset
@@ -1109,10 +1135,10 @@ impl TransactionalMessageService {
                 remove_map.insert(half_offset, msg.queue_offset);
             }
         }
-        OpPullOutcome {
+        Some(OpPullOutcome {
             next_begin_offset: next_begin,
             msgs,
-        }
+        })
     }
 
     /// Java: `calculateOpOffset(doneOffset, oldOffset)` —— doneOffset 排序后
@@ -1340,13 +1366,19 @@ impl TransactionalMessageService {
             }
             let mut done_op_offset: Vec<i64> = Vec::new();
             let mut remove_map: HashMap<i64, i64> = HashMap::new();
-            let mut pull_result = self.fill_op_remove_map(
+            // Java: `fillOpRemoveMap` 回 null（store 关停）→ `check` 跳过本队列
+            //（TransactionalMessageServiceImpl.java:151-156 行）；null 与空 outcome
+            // 严格区分，本轮不做半队列扫描、不推进任何进度。
+            let mut pull_result = match self.fill_op_remove_map(
                 &mut remove_map,
                 &mut done_op_offset,
                 op_queue.queue_id,
                 op_offset,
                 half_offset,
-            );
+            ) {
+                Some(p) => p,
+                None => continue,
+            };
             let mut get_message_null_count = 1;
             let mut new_offset = half_offset;
             let mut i = half_offset;
@@ -1430,13 +1462,19 @@ impl TransactionalMessageService {
                         }
                         listener.resolve_half_msg(&msg_ext);
                     } else {
-                        pull_result = self.fill_op_remove_map(
+                        // Java 原文此处无 null 复查（`fillOpRemoveMap` 空结果恒非 null）；
+                        // 关停竞态下 refill 回 null 时停本队列（Java 会 NPE，
+                        // 此处按"跳过本队列"收敛，不推进进度）。
+                        pull_result = match self.fill_op_remove_map(
                             &mut remove_map,
                             &mut done_op_offset,
                             op_queue.queue_id,
                             pull_result.next_begin_offset,
                             half_offset,
-                        );
+                        ) {
+                            Some(p) => p,
+                            None => break,
+                        };
                         continue;
                     }
                 }
@@ -1868,7 +1906,9 @@ mod tests {
 
         let mut remove_map = HashMap::new();
         let mut done = Vec::new();
-        let outcome = svc.fill_op_remove_map(&mut remove_map, &mut done, 0, 0, 0);
+        let outcome = svc
+            .fill_op_remove_map(&mut remove_map, &mut done, 0, 0, 0)
+            .expect("op 墓碑可拉取");
         assert_eq!(outcome.next_begin_offset, 1);
         assert_eq!(outcome.msgs.len(), 1);
         assert_eq!(remove_map.get(&0), Some(&0));
@@ -1894,7 +1934,9 @@ mod tests {
 
         let mut remove_map = HashMap::new();
         let mut done = Vec::new();
-        let outcome = svc.fill_op_remove_map(&mut remove_map, &mut done, 0, 0, 0);
+        let outcome = svc
+            .fill_op_remove_map(&mut remove_map, &mut done, 0, 0, 0)
+            .expect("坏 body 照常解析为 done");
         assert!(remove_map.is_empty());
         // -1 < mini(0) → doneOp 记录该 op 自身的 queueOffset
         assert_eq!(done, vec![0]);
@@ -1905,7 +1947,7 @@ mod tests {
     /// 关停 store → half/op 拉取回 None（Java: store 关停时 `getMessage`
     /// 回 null，`DefaultMessageStore#getMessage` 526-534 行）：
     /// `get_half_message`/`get_op_message` 透传 None；
-    /// `fill_op_remove_map` 按"空 op 拉取"处理（进度不变、无消息），不 panic。
+    /// `fill_op_remove_map` 回 None（Java 303 行 `return null`），不 panic。
     #[test]
     fn none_paths_when_store_shutdown() {
         let (store, dir) = test_store("shutdown_none");
@@ -1915,10 +1957,79 @@ mod tests {
         assert!(svc.bridge.get_op_message(0, 0, 32).is_none());
         let mut remove_map = HashMap::new();
         let mut done = Vec::new();
-        let outcome = svc.fill_op_remove_map(&mut remove_map, &mut done, 0, 0, 0);
-        assert_eq!(outcome.next_begin_offset, 0);
-        assert!(outcome.msgs.is_empty());
+        assert!(
+            svc.fill_op_remove_map(&mut remove_map, &mut done, 0, 0, 0)
+                .is_none(),
+            "bridge null → None（Java return null），与空 outcome 严格区分"
+        );
         assert!(remove_map.is_empty() && done.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 状态投影金子（TransactionalMessageBridge.java `getMessage` switch +
+    /// `fillOpRemoveMap` 305-323 行）：NO_MATCHED_LOGIC_QUEUE → OFFSET_ILLEGAL →
+    /// 推进（Advance），与 NO_NEW_MSG 系（Keep）严格区分。
+    #[test]
+    fn op_pull_plan_projection_matches_java_bridge() {
+        use OpPullPlan::*;
+        // Advance: OFFSET_ILLEGAL 系 + NO_MATCHED_MSG。
+        for s in [
+            GetMessageStatus::OffsetOverflowBadly,
+            GetMessageStatus::OffsetTooSmall,
+            GetMessageStatus::NoMatchedMessage,
+            GetMessageStatus::OffsetFoundNull,
+            GetMessageStatus::MessageWasRemoving,
+            GetMessageStatus::NoMatchedLogicQueue,
+        ] {
+            assert_eq!(
+                TransactionalMessageService::plan_op_pull(s),
+                Advance,
+                "{:?} 必须推进 op 消费进度",
+                s
+            );
+        }
+        // Keep: NO_NEW_MSG 系（进度不变）。
+        for s in [
+            GetMessageStatus::NoMessageInQueue,
+            GetMessageStatus::OffsetOverflowOne,
+        ] {
+            assert_eq!(
+                TransactionalMessageService::plan_op_pull(s),
+                Keep,
+                "{:?} 不得推进",
+                s
+            );
+        }
+        assert_eq!(
+            TransactionalMessageService::plan_op_pull(GetMessageStatus::Found),
+            Found
+        );
+    }
+
+    /// check() 空 op 拉取跳过（TransactionalMessageServiceImpl.java:151-156 行）：
+    /// 半队列有待查消息但 store 关停（op 拉取回 null）→ 本轮不做半队列扫描、
+    /// 不推进任何进度、不触发 listener。
+    #[test]
+    fn check_skips_half_pass_on_null_op_pull() {
+        let (store, dir) = test_store("check_null_op");
+        let svc = TransactionalMessageService::new(store.clone(), "broker-a");
+        let r = svc.prepare_message(prepared_inner("NTopic", 0, "PG_N"));
+        assert_eq!(r.status, PutMessageStatus::Ok);
+        // 关停：getOpMessage 回 null，但回查进度（in-memory CQ 下界）仍 ≥ 0，
+        // 故 `check` 走到 fillOpRemoveMap 的 null 分支。
+        store.shutdown();
+        let half_mq = MessageQueue::new(build_half_topic(), "broker-a", 0);
+        let op_mq = MessageQueue::new(build_op_topic(), "broker-a", 0);
+        assert!(svc.bridge.fetch_consume_offset(&half_mq) >= 0);
+        assert!(svc.bridge.fetch_consume_offset(&op_mq) >= 0);
+        let listener = CountingCheckListener::default();
+        svc.check(6000, 15, &listener);
+        assert_eq!(*listener.half_calls.lock().unwrap(), 0);
+        assert_eq!(*listener.discard_calls.lock().unwrap(), 0);
+        assert!(
+            svc.bridge.consume_offsets.lock().unwrap().is_empty(),
+            "null op 拉取不得推进任何进度"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

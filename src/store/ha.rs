@@ -117,41 +117,44 @@ pub struct GroupTransferService {
 }
 
 impl GroupTransferService {
-    pub fn new() -> Self {
+    /// 非公开构造（宿主 `HaService` 持有；测试经同 crate 可见）。
+    pub(crate) fn new() -> Self {
         Self {
             requests: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
         }
     }
 
-    /// Java: `GroupTransferService#putRequest`。
-    pub fn put_request(&self, req: Arc<GroupCommitRequest>) {
+    /// Java: `GroupTransferService#putRequest`（非公开入队面；
+    /// 生产调用方经 `HaService::put_request`，remoting 落地前无外部调用）。
+    pub(crate) fn put_request(&self, req: Arc<GroupCommitRequest>) {
         self.requests.lock().unwrap().push(req);
     }
 
-    /// 当前排队请求数。
-    pub fn pending_count(&self) -> usize {
+    /// 当前排队请求数（非公开；测试/诊断用）。
+    pub(crate) fn pending_count(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
 
     /// Java: `swapRequests` 对等实现 —— 取出全部挂起请求并清空队列
-    /// （`submit` 等待路径与 `shutdown` 路径共用，避免请求悬挂）。
-    pub fn drain(&self) -> Vec<Arc<GroupCommitRequest>> {
+    /// （`submit` 等待路径与 `shutdown` 路径共用，避免请求悬挂；非公开）。
+    pub(crate) fn drain(&self) -> Vec<Arc<GroupCommitRequest>> {
         std::mem::take(&mut *self.requests.lock().unwrap())
     }
 
     /// Java: 服务 `shutdown` 语义 —— 置停机标志，排空队列并以
     /// FLUSH_SLAVE_TIMEOUT 唤醒全部挂起者（Java 侧停机后等待者按超时语义返回，
     /// 此处主动唤醒免等 deadline）；此后提交直接回超时，不再入队悬挂。
-    pub fn shutdown(&self) {
+    /// 非公开（停机面由 `HaService` 持有驱动；测试经同 crate 可见）。
+    pub(crate) fn shutdown(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         for req in self.drain() {
             req.wakeup(PutMessageStatus::FlushSlaveTimeout);
         }
     }
 
-    /// 是否已停机（`shutdown` 后为 true）。
-    pub fn is_stopped(&self) -> bool {
+    /// 是否已停机（`shutdown` 后为 true；测试/诊断用）。
+    pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
 
@@ -166,7 +169,9 @@ impl GroupTransferService {
     /// 感知对等实现）：`shutdown` 置位后 1 个切片内即以 FLUSH_SLAVE_TIMEOUT
     /// 返回，不等满 `timeout_ms`。返回前本请求恒出队（`pending_count` 不泄漏），
     /// 并 `wakeup` 终态（Java `wakeupCustomer`）。
-    pub fn submit_replica_request(
+    /// 非公开（生产复制等待走 `CommitLog#submit_replica_request` 经共享
+    /// tracker 直等；此队列版为 HA 服务自有接缝，remoting 落地前无生产调用方）。
+    pub(crate) fn submit_replica_request(
         &self,
         tracker: &SlaveAckTracker,
         next_offset: i64,
@@ -243,8 +248,12 @@ pub struct HaServiceConfig {
     /// 传输超此时长则清理。
     pub housekeeping_interval_ms: u64,
     /// Java: `haSendHeartbeatInterval`（MessageStoreConfig.java:123）—— 空闲
-    /// 连接的心跳帧（`(maxOffset, 0)`）周期。
+    /// 连接的心跳帧（`(nextTransferFromWhere, 0)`）周期。
     pub heartbeat_interval_ms: u64,
+    /// Java: `mappedFileSizeCommitLog` —— slave 首报 0（空从）时发送游标按
+    /// 文件大小对齐（`HAConnection$WriteSocketService#run` 的
+    /// `masterOffset - (masterOffset % mappedFileSizeCommitLog)`）。
+    pub mapped_file_size_commit_log: usize,
 }
 
 impl HaServiceConfig {
@@ -255,6 +264,7 @@ impl HaServiceConfig {
             fallbehind_max: config.ha_slave_fallbehind_max,
             housekeeping_interval_ms: config.ha_housekeeping_interval,
             heartbeat_interval_ms: config.ha_send_heartbeat_interval,
+            mapped_file_size_commit_log: config.mapped_file_size_commit_log,
         }
     }
 }
@@ -265,12 +275,25 @@ struct ConnState {
     addr: String,
     /// Java: `HAConnection#slaveAckOffset`（该连接上报的最大位点）。
     slave_ack: AtomicI64,
+    /// Java: `HAConnection#slaveRequestOffset` 首报标记（Java 初值 -1，
+    /// 首个 8 字节上报到达后置位；写泵此前 `Thread.sleep(10)` 等待）。
+    /// 此处 bool 表达同一门控（0 合法位点不可兼作"未请求"哨兵）。
+    requested: AtomicBool,
     alive: AtomicBool,
     last_active_ms: AtomicI64,
 }
 
 struct HaServiceInner {
     config: HaServiceConfig,
+    /// Java: `HAService#groupTransferService` —— SYNC_MASTER 下 put 线程的
+    /// 复制等待队列宿主（`putRequest` 入队；`submit_replica_request` 的等待
+    /// 经 `GroupTransferService` 的同一实例，避免与 `CommitLog` 直调分叉）。
+    group_transfer: GroupTransferService,
+    /// Java: `HAService#haClient`（HAService.java:66 行 `private final HAClient haClient`；
+    /// `HAService#updateMasterAddress` 86-90 行唯一委托目标）—— 单进程下
+    /// master 侧服务同样持有该实例，仅作 master 地址装配面（slave 侧另行
+    /// 装配各自 `HaClient`）；本侧不另存地址镜像。
+    ha_client: HaClient,
     /// Java: `HAService#push2SlaveMaxOffset` 聚合（多连接取 max）—— slave ack
     /// 的唯一来源：与 `CommitLog#slave_acks` 共享同一 `Arc`（见
     /// `HaService::with_tracker`），本侧只读引用/委托，不另存第二份位点；
@@ -305,9 +328,23 @@ impl HaService {
     /// `submit_replica_request` 读数即同一位点，不可分叉。
     /// Java: `HAService#push2SlaveMaxOffset`（canonical 4.9.2）唯一聚合语义。
     pub fn with_tracker(config: HaServiceConfig, tracker: Arc<SlaveAckTracker>) -> Self {
+        // Java: `HAService` 构造同时 `new HAClient()`（HAService.java:66/76 行）——
+        // 地址初值 null（`AtomicReference` 初值），此处经 `update_master_address(None)`
+        // 清除配置初值；其余节拍沿用 `HaServiceConfig`（该实例仅作地址装配面，
+        // 永不 `run` 建连）。
+        let ha_client = HaClient::new(HaClientConfig {
+            master_addr: String::new(),
+            master_port: config.listen_port,
+            heartbeat_interval_ms: config.heartbeat_interval_ms,
+            housekeeping_interval_ms: config.housekeeping_interval_ms,
+            ..HaClientConfig::default()
+        });
+        ha_client.update_master_address(None);
         Self {
             inner: Arc::new(HaServiceInner {
                 config,
+                group_transfer: GroupTransferService::new(),
+                ha_client,
                 tracker,
                 conns: Mutex::new(Vec::new()),
                 sockets: Mutex::new(Vec::new()),
@@ -325,6 +362,46 @@ impl HaService {
     /// slave 确认位点聚合（`CommitLog#submit_replica_request` 的等待上游）。
     pub fn tracker(&self) -> &SlaveAckTracker {
         &self.inner.tracker
+    }
+
+    /// Java: `HAService#updateMasterAddress`（HAService.java:86-90 行）——
+    /// 唯一委托 `HAClient#updateMasterAddress`（Java void；`None` = Java null
+    /// 清除，相等不写）；本侧不另存镜像。
+    pub fn update_master_address(&self, new_addr: Option<&str>) {
+        self.inner.ha_client.update_master_address(new_addr);
+    }
+
+    /// 当前 master 地址（`update_master_address` 写入侧；`None` = Java null）。
+    /// 非公开 API（Java `HAClient#masterAddress` 私有字段；测试经同 crate 可见）。
+    pub(crate) fn master_address(&self) -> Option<String> {
+        self.inner.ha_client.master_address()
+    }
+
+    /// Java: `HAService#putRequest`（HAService.java:92-94 行）—— 转交
+    /// `GroupTransferService#putRequest`（SYNC_MASTER put 线程的复制等待入队）。
+    /// 非公开装配面（std-only 下 `CommitLog#submit_replica_request` 经共享
+    /// tracker 直等，无生产调用方经此入队）。
+    pub(crate) fn put_request(&self, req: Arc<GroupCommitRequest>) {
+        self.inner.group_transfer.put_request(req);
+    }
+
+    /// Java: `HAService#notifyTransferSome`（HAService.java:110-121 行）——
+    /// CAS-max 推进聚合位点并唤醒 group 等待者；此处经 `report_slave_ack`
+    ///（CAS-max + `notify_all`，同一语义）。
+    pub fn notify_transfer_some(&self, offset: i64) {
+        self.inner.tracker.report_slave_ack(offset);
+    }
+
+    /// Java: `HAService#getPush2SlaveMaxOffset` 读数侧。
+    pub fn push2_slave_max_offset(&self) -> i64 {
+        self.inner.tracker.slave_ack()
+    }
+
+    /// Java: `HAService` 内部 `groupTransferService`（Java 字段私有，无 getter）。
+    /// 仅测试可见（put 线程经 `put_request` 入队）。
+    #[cfg(test)]
+    pub fn group_transfer_service(&self) -> &GroupTransferService {
+        &self.inner.group_transfer
     }
 
     /// Java: `HAService#getConnectionCount`。
@@ -347,14 +424,15 @@ impl HaService {
         self.inner.running.load(Ordering::SeqCst)
     }
 
-    /// Java: `HAService#isSlaveOK(masterPutWhere)` ——
-    /// 任一存活连接的 `slaveAckOffset + haSlaveFallbehindMax > masterPutWhere`
-    ///（单进程聚合位点不够时按连接明细再判一次；此处直接用聚合位点，对齐
-    /// `CommitLog#submitReplicaRequest:877` 的同一公式）。
+    /// Java: `HAService#isSlaveOK(masterPutWhere)` (HAService.java:80-85) ——
+    /// `connectionCount.get() > 0 && fallbehind` 双条件（零连接恒 false，
+    /// SYNC_MASTER 无 slave 时 `submitReplicaRequest` 走 SLAVE_NOT_AVAILABLE）。
     pub fn is_slave_ok(&self, next_offset: i64) -> bool {
-        self.inner
-            .tracker
-            .is_slave_ok(next_offset, self.inner.config.fallbehind_max)
+        self.connection_count() > 0
+            && self
+                .inner
+                .tracker
+                .is_slave_ok(next_offset, self.inner.config.fallbehind_max)
     }
 
     /// Java: `HAService#start` + `AcceptSocketService#run` —— 绑定并起 accept 线程。
@@ -393,11 +471,27 @@ impl HaService {
         for c in self.inner.conns.lock().unwrap().iter() {
             c.alive.store(false, Ordering::SeqCst);
         }
+        sync_tracker_connection_count(&self.inner);
     }
 }
 
 fn now_millis() -> i64 {
     crate::common::message::now_millis()
+}
+
+/// Java: `HAService#connectionCount` → `SlaveAckTracker` 镜像同步 ——
+/// `CommitLog#submitReplicaRequest` 仅见 tracker（无 HaService 引用），
+/// 零连接门控须经此镜像对其可见（HAService.java:80-85 首判）。
+fn sync_tracker_connection_count(inner: &HaServiceInner) {
+    let alive = inner
+        .conns
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.alive.load(Ordering::SeqCst))
+        .count()
+        .min(i32::MAX as usize) as i32;
+    inner.tracker.set_connection_count(alive);
 }
 
 /// Java: `AcceptSocketService#run`（canonical 4.9.2）—— 循环 accept；
@@ -419,10 +513,12 @@ fn accept_loop(
                 let conn = Arc::new(ConnState {
                     addr: addr.to_string(),
                     slave_ack: AtomicI64::new(0),
+                    requested: AtomicBool::new(false),
                     alive: AtomicBool::new(true),
                     last_active_ms: AtomicI64::new(now_millis()),
                 });
                 inner.conns.lock().unwrap().push(conn.clone());
+                sync_tracker_connection_count(&inner);
                 match stream.try_clone() {
                     Ok(guard) => {
                         inner
@@ -434,6 +530,7 @@ fn accept_loop(
                     }
                     Err(_) => {
                         conn.alive.store(false, Ordering::SeqCst);
+                        sync_tracker_connection_count(&inner);
                     }
                 }
             }
@@ -481,6 +578,7 @@ fn housekeeping(inner: &HaServiceInner) {
         .lock()
         .unwrap()
         .retain(|c| c.alive.load(Ordering::SeqCst));
+    sync_tracker_connection_count(inner);
 }
 
 /// Java: `HAConnection` —— 读泵（收 8 字节 ack）+ 写泵（发 12 字节头 + 数据）双线程。
@@ -512,6 +610,10 @@ fn spawn_connection(
                 Ok(()) => {
                     if let Some(ack) = decode_slave_report(&buf) {
                         read_conn.slave_ack.store(ack, Ordering::SeqCst);
+                        // Java: `ReadSocketService` 首报置 `slaveRequestOffset`
+                        //（`if (slaveRequestOffset < 0)`），后报仅刷新
+                        // `slaveAckOffset`；此处 `requested` 为同一首报门控。
+                        read_conn.requested.store(true, Ordering::SeqCst);
                         read_inner.tracker.report_slave_ack(ack);
                         read_conn
                             .last_active_ms
@@ -522,24 +624,50 @@ fn spawn_connection(
             }
         }
         read_conn.alive.store(false, Ordering::SeqCst);
+        sync_tracker_connection_count(&read_inner);
     });
 
-    // Java: WriteSocketService —— 从 slaveAck 起批量取数组帧发送。
+    // Java: WriteSocketService —— 从 slave 首报起批量取数组帧发送。
     // std-only 同步 stand-in：`sent_end` 为本连接已发送高水位（单调只增，
     // 永不重发）。Java 靠 `select(1000)` 节拍 + 对端 ack 推进避免忙重发；
     // 单机回环下 ack 回递与发送同处微秒级竞争，直接以发送进度作游标，
     // 线上行为一致（slave 按序恰好一次收到每个区间）。
+    //
+    // 首报对齐（HAConnection.java `WriteSocketService#run` 首段）：
+    // - 首报前 `slaveRequestOffset == -1` → `Thread.sleep(10)` 等待；
+    // - 首报 0（空从）→ 游标按 `mappedFileSizeCommitLog` 对齐
+    //   （`masterOffset - (masterOffset % mappedFileSize)`）；
+    // - 首报 >0 → 游标即该位点。
     let write_inner = inner;
     let write_conn = conn;
     std::thread::spawn(move || {
         let mut write_stream = stream;
         let mut last_send_ms = now_millis();
         let mut sent_end: i64 = 0;
+        let mut slave_requested = false;
         loop {
             if !write_conn.alive.load(Ordering::SeqCst)
                 || !write_inner.running.load(Ordering::SeqCst)
             {
                 break;
+            }
+            // Java: `-1 == slaveRequestOffset → Thread.sleep(10); continue`。
+            if !slave_requested {
+                if !write_conn.requested.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                slave_requested = true;
+                let first_ack = write_conn.slave_ack.load(Ordering::SeqCst);
+                if first_ack == 0 {
+                    let max_offset = (source.max_offset)();
+                    let file_size = write_inner.config.mapped_file_size_commit_log as i64;
+                    if file_size > 0 {
+                        sent_end = max_offset - (max_offset % file_size);
+                    }
+                } else {
+                    sent_end = first_ack;
+                }
             }
             let ack = write_conn.slave_ack.load(Ordering::SeqCst);
             // slave 确认超前（建连初报本地已有位点）则收敛游标；
@@ -576,12 +704,12 @@ fn spawn_connection(
                     None => std::thread::sleep(Duration::from_millis(50)),
                 }
             } else {
-                // Java: 空闲心跳（`(maxOffset, 0)` 帧，`haSendHeartbeatInterval`
-                // 节拍；slave 侧 len 0 跳过 append）。
+                // Java: 空闲心跳（`(nextTransferFromWhere, 0)` 帧，
+                // `haSendHeartbeatInterval` 节拍；slave 侧 len 0 跳过 append）。
                 if now_millis() - last_send_ms
                     >= write_inner.config.heartbeat_interval_ms as i64
                 {
-                    let header = HaFrameHeader::new(max_offset, 0);
+                    let header = HaFrameHeader::new(sent_end, 0);
                     if write_stream.write_all(&header.encode()).is_err() {
                         break;
                     }
@@ -592,6 +720,7 @@ fn spawn_connection(
             }
         }
         write_conn.alive.store(false, Ordering::SeqCst);
+        sync_tracker_connection_count(&write_inner);
     });
 }
 
@@ -606,10 +735,16 @@ pub struct HaClientConfig {
     pub master_port: u16,
     /// 连接失败/断线后重连 backoff（Java 默认 5s）。
     pub reconnect_interval_ms: u64,
-    /// socket 读超时（Java dispatch 循环的 select 节拍；超时则重上报心跳）。
+    /// socket 读超时（Java dispatch 循环的 select 节拍；超时则按心跳/housekeeping判定）。
     pub read_timeout_ms: u64,
     /// 建连超时。
     pub connect_timeout_ms: u64,
+    /// Java: `haSendHeartbeatInterval` (MessageStoreConfig.java:5s) ——
+    /// `isTimeToReportOffset` 心跳上报节拍（`now - lastWrite > heartbeat` 才上报）。
+    pub heartbeat_interval_ms: u64,
+    /// Java: `haHousekeepingInterval` (MessageStoreConfig.java:20s) ——
+    /// master 静默超此时长即关连（HAService.java:577-586）。
+    pub housekeeping_interval_ms: u64,
 }
 
 impl Default for HaClientConfig {
@@ -620,6 +755,8 @@ impl Default for HaClientConfig {
             reconnect_interval_ms: 5000,
             read_timeout_ms: 10000,
             connect_timeout_ms: 3000,
+            heartbeat_interval_ms: 5000,
+            housekeeping_interval_ms: 20000,
         }
     }
 }
@@ -629,6 +766,10 @@ impl Default for HaClientConfig {
 /// → `dispatchReadRequest`（读 12 字节头 + body → append 到本地 commitlog）。
 pub struct HaClient {
     config: HaClientConfig,
+    /// Java: `HAClient#masterAddress`（`AtomicReference<String>`，初值 null）——
+    /// `connectMaster` 每次建连现读；`updateMasterAddress` 变化才更新；
+    /// `None` = Java null（`connectMaster` 空转等待，`updateMasterAddress(null)` 清除）。
+    master_addr: Arc<Mutex<Option<String>>>,
 }
 
 /// 单帧投递上限（本地 alloc 保护；线格式本身无此限，偏差已注）。
@@ -636,7 +777,27 @@ const MAX_FRAME_BODY: i32 = 512 * 1024 * 1024;
 
 impl HaClient {
     pub fn new(config: HaClientConfig) -> Self {
-        Self { config }
+        Self {
+            master_addr: Arc::new(Mutex::new(Some(config.master_addr.clone()))),
+            config,
+        }
+    }
+
+    /// Java: `HAClient#updateMasterAddress`（HAService.java:349-354 经
+    /// `HAService#updateMasterAddress` 委托）—— `None`（Java null）清除、
+    /// 相等不写，变化才更新；void（Java void）。
+    pub fn update_master_address(&self, new_addr: Option<&str>) {
+        let mut guard = self.master_addr.lock().unwrap();
+        let next = new_addr.map(|s| s.to_string());
+        if *guard != next {
+            *guard = next;
+        }
+    }
+
+    /// 当前 master 地址（`connectMaster` 建连读数侧）。`None` = Java null。
+    /// 非公开 API（Java `masterAddress` 私有字段；测试经同 crate 可见）。
+    pub(crate) fn master_address(&self) -> Option<String> {
+        self.master_addr.lock().unwrap().clone()
     }
 
     /// Java: `HAClient#run` 主循环 —— 建连失败/断线按 `reconnect_interval_ms`
@@ -651,7 +812,13 @@ impl HaClient {
         append: &dyn Fn(i64, &[u8]) -> bool,
     ) {
         while !stop.load(Ordering::SeqCst) {
-            let addr = format!("{}:{}", self.config.master_addr, self.config.master_port);
+            // Java: `connectMaster` 每次建连现读 `masterAddress.get()`；null 则空转等待。
+            let addr_opt = self.master_address();
+            let Some(addr_host) = addr_opt else {
+                sleep_stop_aware(stop, self.config.reconnect_interval_ms);
+                continue;
+            };
+            let addr = format!("{}:{}", addr_host, self.config.master_port);
             let resolved = addr.to_socket_addrs();
             let mut addrs = match resolved {
                 Ok(a) => a,
@@ -681,7 +848,8 @@ impl HaClient {
     }
 
     /// 单次会话：上报 → 读帧分发，直至对端关闭/错误/`stop`。
-    /// Java 对等：`reportSlaveOffset` + `dispatchReadRequest` 循环。
+    /// Java 对等：`reportSlaveOffset` + `dispatchReadRequest` 循环 +
+    /// `run` 尾段 housekeeping（HAService.java:577-586）。
     pub fn serve(
         &self,
         stream: TcpStream,
@@ -691,7 +859,8 @@ impl HaClient {
     ) -> io::Result<()> {
         stream.set_read_timeout(Some(Duration::from_millis(self.config.read_timeout_ms)))?;
         let mut stream = stream;
-        // Java: 建连即上报本地最大位点。
+        // Java: 建连即上报本地最大位点；lastWriteTimestamp 即此刻。
+        let mut last_write_ms = now_millis();
         stream.write_all(&encode_slave_report(local_max()))?;
         stream.flush()?;
         let mut header = [0u8; HA_FRAME_HEADER_SIZE];
@@ -705,9 +874,24 @@ impl HaClient {
                     if e.kind() == io::ErrorKind::TimedOut
                         || e.kind() == io::ErrorKind::WouldBlock =>
                 {
-                    // Java: dispatch 间隙重上报（心跳语义）。
-                    stream.write_all(&encode_slave_report(local_max()))?;
-                    stream.flush()?;
+                    // Java: `isTimeToReportOffset` (559-564) + housekeeping (577-586) ——
+                    // 超时不无条件重报：仅 heartbeat 到期才上报（并刷新 lastWrite），
+                    // housekeeping 到期则关连（此处 Err 断连，`run` 重连），
+                    // 否则静默继续等待，避免重报-续跑永不关连。
+                    let now = now_millis();
+                    if now - last_write_ms
+                        > self.config.housekeeping_interval_ms as i64
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "HAClient master silent, housekeeping close",
+                        ));
+                    }
+                    if now - last_write_ms > self.config.heartbeat_interval_ms as i64 {
+                        stream.write_all(&encode_slave_report(local_max()))?;
+                        stream.flush()?;
+                        last_write_ms = now;
+                    }
                     continue;
                 }
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -720,6 +904,19 @@ impl HaClient {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "bad HA frame body length",
+                ));
+            }
+            // Java: `dispatchReadRequest` (HAService.java:450-458) ——
+            // slavePhyOffset 非零且与 master 推 offset 不等 → 断连，
+            // 永不 append/ack 腐坏推送。
+            let slave_phy = local_max();
+            if slave_phy != 0 && slave_phy != frame.master_offset {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "master pushed offset not equal the max phy offset in slave, SLAVE: {} MASTER: {}",
+                        slave_phy, frame.master_offset
+                    ),
                 ));
             }
             let len = frame.body_len as usize;
@@ -742,6 +939,7 @@ impl HaClient {
             // 永不抛异常；Rust debug 下裸 i64 加法在 MAX+1 时 panic，故用 wrapping_add 对齐 Java。
             stream.write_all(&encode_slave_report(frame.master_offset.wrapping_add(len as i64)))?;
             stream.flush()?;
+            last_write_ms = now_millis();
         }
     }
 }
@@ -832,8 +1030,10 @@ mod tests {
     fn group_transfer_timeout_path() {
         // Java doWaitTransfer 超时 → FLUSH_SLAVE_TIMEOUT：
         // ack=0 + fallbehind 巨大（isSlaveOK 过）但永无推进，100ms 到期。
+        // 双门控要求连接数 >0（HAService.java:80-85 / tracker 同门），此处装配 1。
         let svc = GroupTransferService::new();
         let tracker = SlaveAckTracker::new();
+        tracker.set_connection_count(1);
         let status = svc.submit_replica_request(&tracker, 64, true, true, i64::MAX / 2, 100);
         assert_eq!(status, PutMessageStatus::FlushSlaveTimeout);
     }
@@ -841,8 +1041,10 @@ mod tests {
     #[test]
     fn group_transfer_woken_by_late_slave_ack() {
         // 5s deadline 内 50ms 后上报 ack → PUT_OK（Java notifyTransferSome 唤醒侧）。
+        // 同上，双门控需先装配连接数。
         let svc = GroupTransferService::new();
         let tracker = SlaveAckTracker::new();
+        tracker.set_connection_count(1);
         std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(Duration::from_millis(50));
@@ -868,6 +1070,7 @@ mod tests {
                 fallbehind_max: 1024 * 1024 * 256,
                 housekeeping_interval_ms: 60_000,
                 heartbeat_interval_ms: 5_000,
+                mapped_file_size_commit_log: 1024 * 1024 * 1024,
             },
             shared.clone(),
         );
@@ -884,6 +1087,19 @@ mod tests {
         // CommitLog 侧上报 → HA 侧可见（含同一公式的 is_slave_ok 读数）。
         cl.slave_ack_tracker().report_slave_ack(4096);
         assert_eq!(svc.tracker().slave_ack(), 4096);
+        // 零连接 → 双门控不过（HAService.java:80-85 首判），纵使 ack 充足。
+        assert!(!svc.is_slave_ok(4096));
+        assert!(!cl.slave_ack_tracker().is_slave_ok(4096, 1024 * 1024 * 256));
+        shared.set_connection_count(1);
+        // tracker 门控过；HaService 侧另需一条存活连接（`connectionCount > 0`
+        // 首判读连接表，此处直装一条 accept 形态的存活连接）。
+        svc.inner.conns.lock().unwrap().push(Arc::new(ConnState {
+            addr: "127.0.0.1:0".to_string(),
+            slave_ack: AtomicI64::new(0),
+            requested: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            last_active_ms: AtomicI64::new(0),
+        }));
         assert!(svc.is_slave_ok(4096));
         assert!(cl.slave_ack_tracker().is_slave_ok(4096, 1024 * 1024 * 256));
         let _ = std::fs::remove_dir_all(dir);
@@ -908,6 +1124,9 @@ mod tests {
         // 不等满超时 —— 只断言最终态，不依赖紧凑时序）。
         let svc = Arc::new(svc);
         let tracker = Arc::new(SlaveAckTracker::new());
+        // 双门控（HAService.java:80-85）下等待须先过连接数门：镜像置 1，
+        // 否则首轮即 SLAVE_NOT_AVAILABLE，不入队等待。
+        tracker.set_connection_count(1);
         let svc_w = svc.clone();
         let tracker_w = tracker.clone();
         let handle = std::thread::spawn(move || {
@@ -942,6 +1161,7 @@ mod tests {
             fallbehind_max: 1024 * 1024 * 256,
             housekeeping_interval_ms: 60_000,
             heartbeat_interval_ms: 5_000,
+            mapped_file_size_commit_log: 1024 * 1024 * 1024,
         });
         let data: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let data_r = data.clone();
@@ -993,6 +1213,7 @@ mod tests {
             fallbehind_max: 1024 * 1024 * 256,
             housekeeping_interval_ms: 60_000,
             heartbeat_interval_ms: 60_000, // 测试内禁心跳帧干扰
+            mapped_file_size_commit_log: 1024 * 1024 * 1024,
         });
         svc.start(HaDataSource {
             read_at: Arc::new(move |off, n| {
@@ -1019,6 +1240,8 @@ mod tests {
             reconnect_interval_ms: 100,
             read_timeout_ms: 500,
             connect_timeout_ms: 2000,
+            heartbeat_interval_ms: 5_000,
+            housekeeping_interval_ms: 20_000,
         });
         let handle = std::thread::spawn(move || {
             let max = AtomicI64::new(0);
@@ -1062,5 +1285,233 @@ mod tests {
         let bytes = encode_slave_report(next);
         assert_eq!(&bytes, &i64::MIN.to_be_bytes());
         assert_eq!(decode_slave_report(&bytes), Some(i64::MIN));
+    }
+
+    /// Java: `HAService#updateMasterAddress`（HAService.java:86-90 行）——
+    /// 唯一委托 `HAClient#updateMasterAddress`（void；`None` = Java null 清除）；
+    /// 初值 None（`AtomicReference` 初值），相等不写。
+    #[test]
+    fn ha_service_update_master_address_delegates_to_ha_client() {
+        let svc = HaService::new(HaServiceConfig {
+            listen_port: 0,
+            transfer_batch_size: 32768,
+            fallbehind_max: 1024,
+            housekeeping_interval_ms: 60_000,
+            heartbeat_interval_ms: 5_000,
+            mapped_file_size_commit_log: 1024 * 1024,
+        });
+        assert_eq!(svc.master_address(), None);
+        svc.update_master_address(Some("10.0.0.1:10912"));
+        assert_eq!(
+            svc.master_address().as_deref(),
+            Some("10.0.0.1:10912")
+        );
+        svc.update_master_address(Some("10.0.0.1:10912"));
+        assert_eq!(
+            svc.master_address().as_deref(),
+            Some("10.0.0.1:10912"),
+            "相等不写"
+        );
+        svc.update_master_address(None);
+        assert_eq!(svc.master_address(), None, "None = Java null 清除");
+    }
+
+    /// Java: `HAClient#updateMasterAddress`（HAService.java:440-445 行）——
+    /// void；`None`（Java null）清除，相等不写；`run` 建连现读（此处直接断言读数侧）。
+    #[test]
+    fn ha_client_update_master_address_changes_only_on_change() {
+        let client = HaClient::new(HaClientConfig {
+            master_addr: "127.0.0.1".to_string(),
+            ..HaClientConfig::default()
+        });
+        assert_eq!(client.master_address().as_deref(), Some("127.0.0.1"));
+        client.update_master_address(Some("127.0.0.1"));
+        assert_eq!(client.master_address().as_deref(), Some("127.0.0.1"), "相等不写");
+        client.update_master_address(Some("10.0.0.9"));
+        assert_eq!(client.master_address().as_deref(), Some("10.0.0.9"));
+        assert_eq!(client.config.master_port, 10912, "端口仍取配置");
+        client.update_master_address(None);
+        assert_eq!(client.master_address(), None, "None 清除");
+    }
+
+    /// Java: `dispatchReadRequest`（HAService.java:450-458 行）——
+    /// slavePhyOffset（本地最大位点）非零且与 master 推送 offset 不等 → 断连，
+    /// 永不 append/ack 腐坏推送。
+    #[test]
+    fn ha_client_serve_disconnects_on_slave_master_offset_mismatch() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || listener.accept().unwrap().0);
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut server_stream: TcpStream = server.join().unwrap();
+        // master 推送帧 masterOffset=50；slave 本地最大位点 100（非零且不等）→ 断连。
+        server_stream
+            .write_all(&HaFrameHeader::new(50, 3).encode())
+            .unwrap();
+        server_stream.write_all(b"abc").unwrap();
+        server_stream.flush().unwrap();
+        let client = HaClient::new(HaClientConfig {
+            read_timeout_ms: 2000,
+            ..HaClientConfig::default()
+        });
+        let stop = AtomicBool::new(false);
+        let appended = AtomicBool::new(false);
+        let r = client.serve(
+            stream,
+            &stop,
+            &|| 100,
+            &|_, _| {
+                appended.store(true, Ordering::SeqCst);
+                true
+            },
+        );
+        assert!(r.is_err(), "位点失配必须断连: {:?}", r.ok());
+        assert!(
+            !appended.load(Ordering::SeqCst),
+            "腐坏推送永不 append"
+        );
+    }
+
+    /// Java: `HAClient#run` 尾段 housekeeping（HAService.java:577-586 行）+
+    /// 心跳门控 `isTimeToReportOffset`（559-564 行）——
+    /// master 静默超 `haHousekeepingInterval` 即关连（此处 `serve` 回 Err 断连，
+    /// 由 `run` 重连）；读超时未到 heartbeat 不重报、不续跑等待。
+    #[test]
+    fn ha_client_serve_housekeeping_closes_silent_master() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || listener.accept().unwrap().0);
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _server_stream: TcpStream = server.join().unwrap();
+        // 对端全程静默：heartbeat 设大（禁重报），housekeeping 设小（速达关连）。
+        let client = HaClient::new(HaClientConfig {
+            read_timeout_ms: 50,
+            heartbeat_interval_ms: 60_000,
+            housekeeping_interval_ms: 200,
+            ..HaClientConfig::default()
+        });
+        let stop = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+        let r = client.serve(stream, &stop, &|| 0, &|_, _| true);
+        let err = r.expect_err("静默超 housekeeping 必须关连");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "必须关连而非重报-续跑至超时"
+        );
+    }
+
+    /// Java: `HAService#putRequest` → `GroupTransferService#putRequest`
+    ///（HAService.java:92-94 行）+ `notifyTransferSome` CAS-max 推进
+    ///（HAService.java:110-121 行）+ `getPush2SlaveMaxOffset` 读数。
+    #[test]
+    fn ha_service_put_request_and_notify_transfer_some() {
+        let svc = HaService::new(HaServiceConfig {
+            listen_port: 0,
+            transfer_batch_size: 32768,
+            fallbehind_max: 1024 * 1024 * 256,
+            housekeeping_interval_ms: 60_000,
+            heartbeat_interval_ms: 5_000,
+            mapped_file_size_commit_log: 1024 * 1024,
+        });
+        // putRequest 入队到服务内建的 GroupTransferService。
+        let req = GroupCommitRequest::new(512, 60_000);
+        svc.put_request(req);
+        assert_eq!(svc.group_transfer_service().pending_count(), 1);
+        assert_eq!(svc.group_transfer_service().drain().len(), 1);
+        // notifyTransferSome 只增推进聚合位点（CAS-max，退行上报不回退）。
+        svc.notify_transfer_some(2048);
+        assert_eq!(svc.push2_slave_max_offset(), 2048);
+        assert_eq!(svc.tracker().slave_ack(), 2048);
+        svc.notify_transfer_some(1000);
+        assert_eq!(svc.push2_slave_max_offset(), 2048, "退行上报不回退");
+    }
+
+    /// Java: `WriteSocketService` 首报对齐（HAConnection.java `run` 首段）——
+    /// 首报 0（空从）时首帧 `masterOffset = max - (max % fileSize)`。
+    #[test]
+    fn ha_write_pump_aligns_empty_slave_to_file_size() {
+        // 100 字节数据，fileSize=64 → 首帧偏移 100 - 100 % 64 = 64。
+        let payload: Vec<u8> = (0u8..100).collect();
+        let data: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(payload));
+        let data_r = data.clone();
+        let svc = HaService::new(HaServiceConfig {
+            listen_port: 0,
+            transfer_batch_size: 32,
+            fallbehind_max: 1024 * 1024 * 256,
+            housekeeping_interval_ms: 60_000,
+            heartbeat_interval_ms: 60_000,
+            mapped_file_size_commit_log: 64,
+        });
+        svc.start(HaDataSource {
+            read_at: Arc::new(move |off, n| {
+                let d = data_r.lock().unwrap();
+                let off = off as usize;
+                if off >= d.len() {
+                    return None;
+                }
+                let end = std::cmp::min(off + n, d.len());
+                Some(d[off..end].to_vec())
+            }),
+            max_offset: Arc::new(move || data.lock().unwrap().len() as i64),
+        })
+        .unwrap();
+        let port = svc.local_port().unwrap();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(5000)))
+            .unwrap();
+        // 空从首报 0。
+        stream.write_all(&encode_slave_report(0)).unwrap();
+        stream.flush().unwrap();
+        let mut header = [0u8; HA_FRAME_HEADER_SIZE];
+        stream.read_exact(&mut header).unwrap();
+        let frame = HaFrameHeader::decode(&header).expect("首帧头可解");
+        assert_eq!(frame.master_offset, 64, "空从按文件大小对齐");
+        assert!(frame.body_len > 0);
+        svc.shutdown();
+    }
+
+    /// 首报 >0（断点续传）→ 游标即该位点（HAConnection.java 同分支）。
+    #[test]
+    fn ha_write_pump_starts_at_nonzero_slave_request() {
+        let payload: Vec<u8> = (0u8..100).collect();
+        let data: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(payload));
+        let data_r = data.clone();
+        let svc = HaService::new(HaServiceConfig {
+            listen_port: 0,
+            transfer_batch_size: 32,
+            fallbehind_max: 1024 * 1024 * 256,
+            housekeeping_interval_ms: 60_000,
+            heartbeat_interval_ms: 60_000,
+            mapped_file_size_commit_log: 64,
+        });
+        svc.start(HaDataSource {
+            read_at: Arc::new(move |off, n| {
+                let d = data_r.lock().unwrap();
+                let off = off as usize;
+                if off >= d.len() {
+                    return None;
+                }
+                let end = std::cmp::min(off + n, d.len());
+                Some(d[off..end].to_vec())
+            }),
+            max_offset: Arc::new(move || data.lock().unwrap().len() as i64),
+        })
+        .unwrap();
+        let port = svc.local_port().unwrap();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(5000)))
+            .unwrap();
+        stream.write_all(&encode_slave_report(40)).unwrap();
+        stream.flush().unwrap();
+        let mut header = [0u8; HA_FRAME_HEADER_SIZE];
+        stream.read_exact(&mut header).unwrap();
+        let frame = HaFrameHeader::decode(&header).expect("首帧头可解");
+        assert_eq!(frame.master_offset, 40, "非零首报即续传起点");
+        svc.shutdown();
     }
 }

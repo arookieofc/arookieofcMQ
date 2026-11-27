@@ -8,10 +8,11 @@
 //!         Consumer → InProcessBroker.get_message        → DefaultMessageStore
 //! ```
 
+use crate::broker::slave_sync::SlaveSynchronize;
 use crate::client::consumer::{PullResult, PullStatus};
 use crate::client::producer::{SendResult, SendStatus};
 use crate::common::message::{Message, MessageExt, MessageExtBrokerInner};
-use crate::store::commit_log::MessageStoreConfig;
+use crate::store::commit_log::{BrokerRole, MessageStoreConfig};
 use crate::store::default_message_store::{
     DefaultMessageStore, GetMessageStatus,
 };
@@ -21,21 +22,82 @@ pub struct InProcessBroker {
     pub message_store: DefaultMessageStore,
     /// Java: brokerConfig 的 writeQueueNums（默认 8，demo 场景调小）
     write_queue_num: usize,
+    /// Java: `brokerConfig.brokerId`（`MixAll.MASTER_ID = 0`；`changeToSlave`
+    /// 映 `brokerId == 0 ? 1 : brokerId`，BrokerController.java:1164 行，
+    /// `changeToMaster` 末置 0，1218 行）。
+    broker_id: i64,
+    /// Java: `BrokerController#slaveSynchronize`（`changeToSlave` 1182 行 /
+    /// `changeToMaster` 1201 行经 `handleSlaveSynchronize` 驱动）。
+    slave_synchronize: SlaveSynchronize,
 }
 
 impl InProcessBroker {
     /// Java: BrokerController#initialize → new DefaultMessageStore(config)
+    ///
+    /// 从机同步自守（`SlaveSynchronize` 的 master==brokerAddr 守卫，
+    /// SlaveSynchronize.java:57 / 81 / 97 / 121 行）所需本机地址：Java 取
+    /// `brokerController.getBrokerAddr()`（remoting 监听地址）；store 层无
+    /// broker 监听端口，取本层可得的 `ha_listen_port` 拼回环地址 stand-in
+    /// （`""` 空串会使自守恒不触发，此处显式装配）。
     pub fn new(config: MessageStoreConfig, write_queue_num: usize) -> Self {
+        let root = config.store_path_root_dir.clone();
+        let local_addr = format!("127.0.0.1:{}", config.ha_listen_port);
         let mut store = DefaultMessageStore::new(config);
         store.load().expect("message store 加载失败");
         Self {
             message_store: store,
             write_queue_num,
+            broker_id: 0,
+            slave_synchronize: SlaveSynchronize::new(&local_addr, root),
         }
     }
 
     pub fn read_queue_num(&self) -> usize {
         self.write_queue_num
+    }
+
+    /// Java: `BrokerController#changeToSlave(int)`（BrokerController.java:1160-1190 行）——
+    /// brokerId 映 `0 ? 1`（1164）+ store 角色置 SLAVE（1165）+
+    /// schedule 门控切 SLAVE（1169）+ 从机同步装配（1182）。
+    ///
+    /// DEFERRED（remoting 未落地）：`shutdownProcessorByHa`（1176，
+    /// 注销事务/定时处理器）、`registerBrokerAll`（1185，namesrv 注册）与
+    /// `handleSlaveSynchronize` 的定时调度（1140-1150，3s 初延 / 10s 周期）
+    /// 均无远端对端；此处仅执行定时调度的取消侧
+    /// （`setMasterAddr(null)`，1139 行），同步本体经
+    /// [`SlaveSynchronize::sync_all`] 由调用方按需触发。
+    pub fn change_to_slave(&mut self, broker_id: i64) {
+        self.broker_id = if broker_id == 0 { 1 } else { broker_id };
+        self.message_store.config.broker_role = BrokerRole::Slave;
+        self.message_store
+            .handle_schedule_message_service(BrokerRole::Slave);
+        self.slave_synchronize.set_master_addr(None);
+    }
+
+    /// Java: `BrokerController#changeToMaster(BrokerRole)`（1194-1227 行）——
+    /// SLAVE 角色直接返回（1195-1197）；否则从机同步装配（1201）+
+    /// schedule 门控切回（1205）+ brokerId 置 0（1218）+ store 角色回写（1219）。
+    ///
+    /// DEFERRED：`startProcessorByHa`（1212）与 `registerBrokerAll`（1222）
+    /// 同 `change_to_slave` 注记（无 remoting 对端）。
+    pub fn change_to_master(&mut self, role: BrokerRole) {
+        if role == BrokerRole::Slave {
+            return;
+        }
+        self.slave_synchronize.set_master_addr(None);
+        self.message_store.handle_schedule_message_service(role);
+        self.broker_id = 0;
+        self.message_store.config.broker_role = role;
+    }
+
+    /// Java: `brokerConfig.getBrokerId` 读数侧（1161 / 1189 行日志口径）。
+    pub fn broker_id(&self) -> i64 {
+        self.broker_id
+    }
+
+    /// Java: `BrokerController#getSlaveSynchronize` 读数侧（同步触发装配点）。
+    pub fn slave_synchronize(&self) -> &SlaveSynchronize {
+        &self.slave_synchronize
     }
 
     /// Java: SendMessageProcessor#sendMessage —— 处理 SEND_MESSAGE 请求
@@ -181,6 +243,12 @@ fn map_get_message_status(status: GetMessageStatus) -> PullStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::client_manager::{
+        ConsumerOffsetManager, SubscriptionGroupManager, TopicConfigManager,
+    };
+    use crate::broker::slave_sync::MasterSyncClient;
+
+    /// 抓取桩：任一抓取被调用即 panic —— 自守命中时 `sync_all` 不得触网。
 
     fn broker(name: &str) -> (InProcessBroker, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("arookieofc_mq_inproc_{}", name));
@@ -207,6 +275,120 @@ mod tests {
         assert_eq!(r.pull_status, PullStatus::NoNewMsg);
         assert_eq!(r.next_begin_offset, 7);
         assert!(r.msg_found_list.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// change_to_slave（BrokerController.java:1160-1190 行）：
+    /// brokerId 0→1（1164）、store 角色 SLAVE（1165）、schedule 门控关停（1169）、
+    /// 同步源清空（`setMasterAddr(null)`，1139 行）。
+    #[test]
+    fn change_to_slave_flips_role_id_schedule_and_sync_source() {
+        let (mut broker, dir) = broker("toslave");
+        broker.slave_synchronize().set_master_addr(Some("master:10911".to_string()));
+        broker.change_to_slave(0);
+        assert_eq!(broker.broker_id(), 1, "0 → 1（1164 行）");
+        assert_eq!(
+            broker.message_store.config.broker_role,
+            BrokerRole::Slave
+        );
+        assert!(
+            !broker
+                .message_store
+                .schedule_message_service()
+                .lock()
+                .unwrap()
+                .is_started(),
+            "SLAVE 关停 schedule 门控"
+        );
+        assert_eq!(broker.slave_synchronize().get_master_addr(), None);
+        // 非零 id 原样保留（`brokerId == 0 ? 1 : brokerId`）
+        broker.change_to_slave(7);
+        assert_eq!(broker.broker_id(), 7);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// change_to_master（1194-1227 行）：SLAVE 入参直接返回（1195-1197）；
+    /// 否则 brokerId 置 0（1218）+ 角色回写（1219）+ schedule 门控重开（1205）。
+    #[test]
+    fn change_to_master_restores_id_role_and_schedule() {
+        let (mut broker, dir) = broker("tomaster");
+        broker.change_to_slave(0);
+        // SLAVE 入参：无操作
+        broker.change_to_master(BrokerRole::Slave);
+        assert_eq!(broker.broker_id(), 1);
+        assert_eq!(
+            broker.message_store.config.broker_role,
+            BrokerRole::Slave
+        );
+        broker.change_to_master(BrokerRole::SyncMaster);
+        assert_eq!(broker.broker_id(), 0, "1218 行置 0");
+        assert_eq!(
+            broker.message_store.config.broker_role,
+            BrokerRole::SyncMaster
+        );
+        assert!(
+            broker
+                .message_store
+                .schedule_message_service()
+                .lock()
+                .unwrap()
+                .is_started(),
+            "回 master 重开 schedule 门控"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 自守装配（SlaveSynchronize.java:57 / 81 / 97 / 121 行
+    /// `!masterAddrBak.equals(brokerAddr)` 守卫）：`new` 以
+    /// `127.0.0.1:{ha_listen_port}` 为本机地址（见 `new` 注记）；
+    /// master 配成本机 → `sync_all` 直接返回（void），抓取桩不得被调用，
+    /// 各管理器状态不变。
+    #[test]
+    fn slave_sync_self_guard_uses_configured_local_addr() {
+        struct PanicClient;
+        impl MasterSyncClient for PanicClient {
+            fn fetch_topic_config(&self, _master_addr: &str) -> Result<String, String> {
+                panic!("自守命中时不得抓取 topic");
+            }
+            fn fetch_consumer_offset(&self, _master_addr: &str) -> Result<String, String> {
+                panic!("自守命中时不得抓取 offset");
+            }
+            fn fetch_delay_offset(&self, _master_addr: &str) -> Result<String, String> {
+                panic!("自守命中时不得抓取 delay");
+            }
+            fn fetch_subscription_group(&self, _master_addr: &str) -> Result<String, String> {
+                panic!("自守命中时不得抓取 subscription");
+            }
+        }
+
+        let dir = std::env::temp_dir().join("arookieofc_mq_inproc_selfguard");
+        let _ = std::fs::remove_dir_all(&dir);
+        let port = 11999u16;
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ha_listen_port: port,
+            ..Default::default()
+        };
+        let broker = InProcessBroker::new(config, 4);
+        broker
+            .slave_synchronize()
+            .set_master_addr(Some(format!("127.0.0.1:{}", port)));
+        let topics = TopicConfigManager::new();
+        let offsets = ConsumerOffsetManager::new();
+        let subs = SubscriptionGroupManager::new();
+        let subs_before = subs.subscription_group_table_snapshot();
+        broker
+            .slave_synchronize()
+            .sync_all(&topics, &offsets, &subs, &PanicClient);
+        // 无 panic 即守卫命中未触网；各管理器状态不变。
+        assert!(topics.select_topic_config("T").is_none());
+        assert_eq!(offsets.query_offset("g", "t", 0), -1);
+        assert_eq!(
+            subs.subscription_group_table_snapshot(),
+            subs_before
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering},
     Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -414,6 +414,10 @@ pub struct SlaveAckTracker {
     ack: AtomicI64,
     mu: Mutex<()>,
     changed: Condvar,
+    /// Java: `HAService#connectionCount` (HAService.java:80-85 `isSlaveOK`
+    /// 首判 `connectionCount.get() > 0`) —— 同一 `Arc` 共享给 `HaService`
+    /// 后，连接数由此字段镜像，`is_slave_ok` 双条件与 Java 一致。
+    connections: AtomicI32,
 }
 
 impl SlaveAckTracker {
@@ -422,7 +426,18 @@ impl SlaveAckTracker {
             ack: AtomicI64::new(0),
             mu: Mutex::new(()),
             changed: Condvar::new(),
+            connections: AtomicI32::new(0),
         }
+    }
+
+    /// Java: `HAService#connectionCount` 写侧（accept/housekeeping 同步）。
+    pub fn set_connection_count(&self, n: i32) {
+        self.connections.store(n.max(0), Ordering::SeqCst);
+    }
+
+    /// Java: `HAService#getConnectionCount` 读数侧。
+    pub fn connection_count(&self) -> i32 {
+        self.connections.load(Ordering::SeqCst)
     }
 
     /// slave 上报 `slaveAckOffset` → 只增推进 max 并唤醒等待者。
@@ -450,10 +465,12 @@ impl SlaveAckTracker {
         self.ack.load(Ordering::SeqCst)
     }
 
-    /// Java: `HAConnection#isSlaveOK(masterPutWhere)` ——
-    /// `slaveAckOffset + haSlaveFallbehindMax > masterPutWhere`。
+    /// Java: `HAService#isSlaveOK(masterPutWhere)` (HAService.java:80-85) ——
+    /// `connectionCount.get() > 0 && masterPutWhere - push2SlaveMaxOffset < fallbehind`.
+    /// 等价形 `ack + fallbehind > next` 且连接数 > 0；零连接恒 false
+    /// （SYNC_MASTER 无 slave 时 `submitReplicaRequest` 走 SLAVE_NOT_AVAILABLE）。
     pub fn is_slave_ok(&self, next_offset: i64, fallbehind_max: i64) -> bool {
-        self.slave_ack() + fallbehind_max > next_offset
+        self.connection_count() > 0 && self.slave_ack() + fallbehind_max > next_offset
     }
 
     /// Java: `GroupTransferService#doWaitTransfer` 切片等待（1s 粒度直至 deadline）。
@@ -2403,6 +2420,8 @@ mod tests {
     }
 
     /// SYNC_MASTER + slave 已确认 → PUT_OK（Java doWaitTransfer 唤醒侧）。
+    /// 注：`is_slave_ok` 双门控（HAService.java:80-85）要求连接数 > 0，
+    /// 此处经 tracker 镜像置 1（HA accept/housekeeping 在生产中同步该值）。
     #[test]
     fn replica_sync_master_with_slave_ack() {
         let mut config = MessageStoreConfig {
@@ -2414,8 +2433,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         config.store_path_root_dir = dir.clone();
         let cl = CommitLog::new(config);
+        cl.slave_ack_tracker().set_connection_count(1);
         cl.slave_ack_tracker().report_slave_ack(1 << 30);
         assert_eq!(cl.submit_replica_request(1024, true), PutMessageStatus::Ok);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// SYNC_MASTER + 零连接但 ack 充足 → 仍 SLAVE_NOT_AVAILABLE
+    ///（HAService.java:80-85 首判 `connectionCount.get() > 0`；零 slave 不得 PUT_OK）。
+    #[test]
+    fn replica_sync_master_zero_connections_not_available() {
+        let mut config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024,
+            ..Default::default()
+        };
+        config.broker_role = BrokerRole::SyncMaster;
+        let dir = std::env::temp_dir().join("arookieofc_mq_cl_replica_zero");
+        let _ = std::fs::remove_dir_all(&dir);
+        config.store_path_root_dir = dir.clone();
+        let cl = CommitLog::new(config);
+        // ack 远超 next（单门控下本可 PUT_OK），但连接数为 0 → 仍不可用。
+        cl.slave_ack_tracker().report_slave_ack(1 << 40);
+        assert_eq!(cl.slave_ack_tracker().connection_count(), 0);
+        assert_eq!(
+            cl.submit_replica_request(1024, true),
+            PutMessageStatus::SlaveNotAvailable
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2434,7 +2477,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         config.store_path_root_dir = dir.clone();
         let cl = CommitLog::new(config);
-        // ack=0 + fallbehind 默认 256MB > next=1024 → isSlaveOK 过，等待 100ms 到期。
+        // ack=0 + fallbehind 默认 256MB > next=1024 → isSlaveOK 过（连接数镜像置 1），
+        // 等待 100ms 到期。
+        cl.slave_ack_tracker().set_connection_count(1);
         assert_eq!(
             cl.submit_replica_request(1024, true),
             PutMessageStatus::FlushSlaveTimeout

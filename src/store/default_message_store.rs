@@ -1061,6 +1061,48 @@ impl DefaultMessageStore {
         *reput = (*reput).max(pos).min(max);
     }
 
+    /// Java: DefaultMessageStore#handleScheduleMessageService(BrokerRole)
+    ///（DefaultMessageStore.java load/start 路径 + BrokerController
+    /// `changeToSlave`/`changeToMaster` 调用点）—— SLAVE 关停延迟投递门控，
+    /// 其余角色开启（Java `start()`/`shutdown()` 的线程装配由
+    /// `load()`/`start_delivery_thread` 另行承担，此处为启停门控）。
+    pub fn handle_schedule_message_service(&self, role: BrokerRole) {
+        let svc = self.schedule_message_service.lock().unwrap();
+        if role == BrokerRole::Slave {
+            svc.shutdown();
+        } else {
+            svc.start();
+        }
+    }
+
+    /// Java: DefaultMessageStore#schedule_message_service 读数侧。
+    pub fn schedule_message_service(&self) -> &Arc<Mutex<ScheduleMessageService>> {
+        &self.schedule_message_service
+    }
+
+    /// Java: `ScheduleMessageService#buildRunningStats`
+    /// （ScheduleMessageService.java:92-102 行）—— 逐 level 写
+    /// `scheduleMessageOffset_<level> = "<delayOffset>,<maxOffset>"`
+    /// （key 形如 `RunningStats.scheduleMessageOffset.name() + "_" + level`，
+    /// value 为 `offsetTable` 进度与该 level SCHEDULE 队列最大位点）。
+    ///
+    /// Java 方法挂在 `ScheduleMessageService` 上经其持有的
+    /// `defaultMessageStore.getMaxOffsetInQueue` 读数；此处收敛至 store 侧，
+    /// 进度与最大位点均内部读取，无回调接缝（`delayLevel2QueueId` 换算内聚）。
+    /// 条目按键升序写出（Java 迭代 `offsetTable.entrySet` 无序，此处确定性）。
+    pub fn build_schedule_running_stats(&self, stats: &mut HashMap<String, String>) {
+        use crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC;
+        let svc = self.schedule_message_service.lock().unwrap();
+        for (level, delay_offset) in svc.progress_snapshot() {
+            let queue_id = delay_level_to_queue_id(level);
+            let max_offset = self.get_max_offset_in_queue(RMQ_SYS_SCHEDULE_TOPIC, queue_id);
+            stats.insert(
+                format!("scheduleMessageOffset_{}", level),
+                format!("{},{}", delay_offset, max_offset),
+            );
+        }
+    }
+
     /// Java: `DeliverDelayedMessageTimerTask#executeOnTimeup` 的真实 store 驱动。
     ///
     /// 对应 Java 调用链（ScheduleMessageService 302-355 行）：
@@ -1084,11 +1126,19 @@ impl DefaultMessageStore {
 
         let queue_id = delay_level_to_queue_id(delay_level);
         let cq = self.find_consume_queue(RMQ_SYS_SCHEDULE_TOPIC, queue_id);
+        // Java: `executeOnTimeup` 起步的 CQ 空检查（302 行）+ buffer 空钳位
+        //（411-422 行）：`[cqMinOffset, cqMaxOffset]` 随本次调用现取，
+        // 首读落空即钳位重排（`deliver_once` 的 `cq_bounds` 参数）。
+        let bounds = {
+            let g = cq.lock().unwrap();
+            (g.min_offset_in_queue(), g.max_offset_in_queue())
+        };
         let outcome = {
             let mut svc = self.schedule_message_service.lock().unwrap();
             svc.deliver_once(
                 delay_level,
                 now_millis,
+                Some(bounds),
                 |queue_offset| {
                     let (phys_offset, _size, tags_code) =
                         cq.lock().unwrap().get_index_buffer(queue_offset)?;
@@ -1420,6 +1470,36 @@ mod tests {
         MessageExtBrokerInner::from_ext(ext)
     }
 
+    /// buildRunningStats（ScheduleMessageService.java:92-102 行）收敛至 store 侧：
+    /// `scheduleMessageOffset_<level> = "<delayOffset>,<maxOffset>"`，maxOffset
+    /// 经 delayLevel2QueueId（queueId = level - 1）换算后内部读数，无回调接缝；
+    /// 无进度级别不出条目（Java 迭代 offsetTable）。
+    #[test]
+    fn build_schedule_running_stats_reads_offsets_internally() {
+        let (store, dir) = store("schedstats");
+        {
+            let mut svc = store.schedule_message_service.lock().unwrap();
+            svc.update_offset(1, 50);
+            svc.update_offset(3, 70);
+        }
+        let mut stats = HashMap::new();
+        store.build_schedule_running_stats(&mut stats);
+        // 空 SCHEDULE CQ → max 均为 0；level1→queue0，level3→queue2。
+        assert_eq!(
+            stats.get("scheduleMessageOffset_1").map(String::as_str),
+            Some("50,0")
+        );
+        assert_eq!(
+            stats.get("scheduleMessageOffset_3").map(String::as_str),
+            Some("70,0")
+        );
+        assert!(
+            !stats.contains_key("scheduleMessageOffset_2"),
+            "无进度级别不出条目"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// (a) 写 3 条 → dispatch → 按 queueOffset 拉取全量
     #[test]
     fn put_dispatch_then_get_all() {
@@ -1492,6 +1572,7 @@ mod tests {
         let outcome = svc.deliver_once(
             1,
             deliver_ts, // now = deliverTimestamp → countdown = 0 到期
+            None,
             |_off| it.next().flatten(),
             |inner| {
                 written.push((
