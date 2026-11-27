@@ -13,13 +13,18 @@
 //! 直写 extFields（与 broker/namesrv 处理器的解析侧对称）。
 
 use crate::client::consumer::PullResult;
-use crate::client::producer::SendResult;
+use crate::client::producer::{SendResult, SendStatus};
 use crate::client::rebalance::MessageQueue;
 use crate::common::message::MessageExt;
 use crate::namesrv::route::{TopicList, TopicRouteData};
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
-use crate::remoting::net::RemotingClient;
+use crate::remoting::net::{InvokeCallback, InvokeError, RemotingClient};
 use crate::store::transaction::EndTransactionRequestHeader;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Instant;
 
 /// Java: MQClientAPIImpl —— 顶层唯一的 remoting 封装器。
 ///
@@ -31,6 +36,9 @@ pub struct MQClientAPIImpl {
     client: RemotingClient,
     /// Java: topAddressList —— RPC 层无需感知，仅用于日志
     pub addr: String,
+    /// Java: `ClientConfig#namespace` —— `processSendResponse` 去命名空间用
+    /// （`NamespaceUtil.withoutNamespace`），默认空（无命名空间）。
+    pub namespace: String,
 }
 
 impl MQClientAPIImpl {
@@ -39,7 +47,14 @@ impl MQClientAPIImpl {
         Ok(Self {
             client: RemotingClient::connect(addr).map_err(|e| e.to_string())?,
             addr: addr.to_string(),
+            namespace: String::new(),
         })
+    }
+
+    /// Java: `ClientConfig#setNamespace` —— 设置后 `process_send_response`
+    /// 对回包队列的 topic 做 `namespace%` 前缀剥离。
+    pub fn set_namespace(&mut self, namespace: &str) {
+        self.namespace = namespace.to_string();
     }
 
     /// Java: `MQClientAPIImpl#getTopicRouteInfoFromNameServer(topic, timeout, allowTopicNotExist)`
@@ -84,7 +99,8 @@ impl MQClientAPIImpl {
         }
     }
 
-    /// Java: `MQClientAPIImpl#sendMessage`（同步形态）
+    /// Java: `MQClientAPIImpl#sendMessage`（SYNC 分支经 `sendMessageSync`
+    /// → `processSendResponse`，见 Java 484-507 行）。
     ///
     /// SendMessageRequestHeader: producerGroup/topic/defaultTopic/
     /// queueId/sysFlag/bornTimestamp/flag/properties/body
@@ -96,6 +112,26 @@ impl MQClientAPIImpl {
         properties: &str,
         flag: i32,
     ) -> Result<SendResult, String> {
+        let request = Self::build_send_request(topic, queue_id, body, properties, flag);
+        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        // Java: sendMessageSync → processSendResponse（FLUSH_*/SLAVE_NOT_AVAILABLE
+        // 映射为 SendResult 状态而非抛错；此前实现把非 SUCCESS 一律 Err，
+        // 现与 process_send_response 统一，见方法上的偏差注）。
+        self.process_send_response(&self.addr.clone(), topic, &response)
+    }
+
+    /// SYNC/ASYNC/ONEWAY 共用的请求装配（Java 外层 `sendMessage` 436-469 行：
+    /// 组 `SendMessageRequestHeader` + `request.setBody(msg.getBody())`）。
+    ///
+    /// 此处为 std-only 简化头：producerGroup 取固定值（Java 由 producer 传入），
+    /// sysFlag/bornTimestamp 取 0（压缩/事务标记位尚未移植）。
+    fn build_send_request(
+        topic: &str,
+        queue_id: i32,
+        body: &[u8],
+        properties: &str,
+        flag: i32,
+    ) -> RemotingCommand {
         let mut request = RemotingCommand::create_request(RequestCode::SendMessage);
         request.set_ext_field("producerGroup", "default-producer");
         request.set_ext_field("topic", topic);
@@ -105,32 +141,135 @@ impl MQClientAPIImpl {
         request.set_ext_field("flag", &flag.to_string());
         request.set_ext_field("properties", properties);
         request.body = Some(body.to_vec());
+        request
+    }
 
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
-        if response.code != ResponseCode::Success as i32 {
-            return Err(format!(
-                "send message failed, code={}, remark={:?}",
-                response.code, response.remark
-            ));
+    /// Java: `MQClientAPIImpl#sendMessage` ONEWAY 分支（471-474 行）：
+    /// `remotingClient.invokeOneway(addr, request, timeoutMillis); return null;`
+    ///
+    /// 不等响应（broker 侧对 oneway 帧不回包，见 `net.rs`）。
+    pub fn send_message_oneway(
+        &self,
+        topic: &str,
+        queue_id: i32,
+        body: &[u8],
+        properties: &str,
+        flag: i32,
+    ) -> Result<(), String> {
+        let request = Self::build_send_request(topic, queue_id, body, properties, flag);
+        self.client.invoke_oneway(request).map_err(|e| e.to_string())
+    }
+
+    /// Java: `MQClientAPIImpl#processSendResponse`（643-707 行）。
+    ///
+    /// - 回码 → `SendStatus`：SUCCESS→SEND_OK / FLUSH_DISK_TIMEOUT /
+    ///   FLUSH_SLAVE_TIMEOUT / SLAVE_NOT_AVAILABLE；其余抛
+    ///   `MQBrokerException`（此处为 `Err(code + remark)`，broker 地址入串）；
+    /// - `SendMessageResponseHeader` 反射装配 ↔ 此处直读 extFields
+    ///   `msgId/queueId/queueOffset`（与 broker `processor.rs` 发送回填对称）；
+    /// - `MessageQueue(topic, brokerName, queueId)` 组装 ↔ 此处装配
+    ///   `SendResult.message_queue_*`（见下偏差）；
+    /// - namespace 非空时对 topic 做 `NamespaceUtil.withoutNamespace` 剥离。
+    ///
+    /// 偏差：
+    /// - `SendResult` 无 broker 名槽位（Java `MessageQueue.brokerName`），
+    ///   `broker_name` 仅用于错误串与回调归属；
+    /// - `transactionId/regionId/traceOn` 无槽位，略去（Java 691-706 行）；
+    /// - `MessageBatch` 的 uniq 串联无对应概念，略去；
+    ///   `msg_id` 取 broker 回传 `msgId`（与本文件既有同步实现一致）。
+    pub fn process_send_response(
+        &self,
+        broker_name: &str,
+        msg_topic: &str,
+        response: &RemotingCommand,
+    ) -> Result<SendResult, String> {
+        decode_send_response(broker_name, msg_topic, &self.namespace, response)
+    }
+
+    /// Java: `MQClientAPIImpl#sendMessage` ASYNC 分支（475-483 行）经
+    /// `sendMessageAsync`（510-584 行）+ `onExceptionImpl`（586-641 行）。
+    ///
+    /// - 入口 `timeout < costTime` 即错（Java 抛
+    ///   `RemotingTooMuchRequestException("sendMessage call timeout")`，
+    ///   此处为同步 `Err`；进入后台线程后不再同步抛错；`u64` 下该检查
+    ///   几乎恒通过，超时主要靠各尝试的 `timeout - cost` 扣减落地）；
+    /// - 完成回调语义对齐 `operationComplete`：有响应 → `processSendResponse`
+    ///   成功则 `hookAfter + onSuccess + updateFaultItem(isolation=false)`，
+    ///   解码失败（`MQBrokerException` 口径）则 `updateFaultItem(isolation=true)`
+    ///   后进 `onExceptionImpl(needRetry=false)`；
+    ///   无响应（发送失败/超时/未知）→ `updateFaultItem(isolation=true)` 后进
+    ///   `onExceptionImpl(needRetry=true)`；
+    /// - `onExceptionImpl`：`times.incrementAndGet() <= retryTimesWhenSendFailed`
+    ///   则换队列重选（`selectOneMessageQueue(tpInfo, lastBrokerName)` 口径，
+    ///   见 `select_retry_queue`）+ 地址重解析后递归 `sendMessageAsync`，
+    ///   否则 `hookAfter(exception) + onException`；
+    /// - `sendCallback == null` 分支（Java 530-543 行）：仅
+    ///   `process + hookAfter + updateFaultItem`，失败吞掉（`catch (Throwable){}`）。
+    ///
+    /// 参数 `broker_name` 为首选 broker（`MessageQueue` 归属与 fault 归属）；
+    /// 跨 broker 重试时经 `options.resolve_addr` 重解析地址（`None` 则沿用上次
+    /// 地址；Java `findBrokerAddressInPublish` 为 null 时递归抛
+    /// `RemotingConnectException` 再按连接失败重试，效果等价于耗尽前反复尝试）。
+    ///
+    /// 偏差：
+    /// - std-only 无 `MQClientInstance/producer`：队列重选输入由
+    ///   `options.queues`（`TopicPublishInfo.messageQueueList` 等价）提供，
+    ///   为空则固定同一 broker 重试（Java `topicPublishInfo == null` 分支）；
+    /// - fault 容错由 `options.fault_hook(broker, rt_ms, isolation)` 透出
+    ///   （Java `producer.updateFaultItem`），`None` 即不记录；
+    /// - 同步 catch 四分支（`Interrupted/Connect/TooMuch/Remoting`）坍缩为：
+    ///   传输错误一律 `isolation=true + needRetry=true`
+    ///   （Java 仅 `Interrupted/TooMuch` 为 `needRetry=false`；
+    ///   std-only 线程模型无中断与信号量语义，见偏差注）；
+    /// - `callback == None` 且重试耗尽时直接停止（Java 会 NPE，此处修正）。
+    pub fn send_message_async(
+        &self,
+        broker_name: &str,
+        topic: &str,
+        queue_id: i32,
+        body: Vec<u8>,
+        properties: &str,
+        flag: i32,
+        options: AsyncSendOptions,
+        callback: Option<Arc<dyn SendCallback>>,
+    ) -> Result<(), String> {
+        // Java 外层 sendMessage ASYNC 分支：costTimeAsync 检查（477-480 行）
+        let begin = Instant::now();
+        if options.timeout_ms < begin.elapsed().as_millis() as u64 {
+            return Err("sendMessage call timeout".to_string());
         }
-        // Java: SendResult 从 SendMessageResponseHeader 反射装配
-        Ok(SendResult {
-            send_status: crate::client::producer::SendStatus::SendOk,
-            msg_id: response
-                .get_ext_field("msgId")
-                .unwrap_or("")
-                .to_string(),
-            message_queue_topic: topic.to_string(),
-            message_queue_id: queue_id,
-            queue_offset: response
-                .get_ext_field("queueOffset")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0),
-            queue_commit_log_offset: response
-                .get_ext_field("msgLogOffset")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0),
-        })
+        let shared = Arc::new(AsyncSendShared {
+            topic: topic.to_string(),
+            body,
+            properties: properties.to_string(),
+            flag,
+            namespace: self.namespace.clone(),
+            default_addr: self.addr.clone(),
+            timeout_ms: options.timeout_ms,
+            retry_times: options.retry_times_when_send_failed,
+            queues: options.queues,
+            resolve_addr: options.resolve_addr,
+            fault_hook: options.fault_hook,
+            send_hook: options.send_hook,
+            callback,
+            times: AtomicUsize::new(0),
+            round_robin: AtomicUsize::new(0),
+            begin,
+        });
+        let initial_queue = MessageQueue {
+            topic: topic.to_string(),
+            broker_name: broker_name.to_string(),
+            queue_id,
+        };
+        let addr = shared.resolve(&shared.default_addr, broker_name);
+        let attempt = AsyncSendAttempt {
+            shared,
+            queue: initial_queue,
+            addr,
+            attempt_begin: Instant::now(),
+        };
+        attempt.dispatch();
+        Ok(())
     }
 
     /// Java: `MQClientAPIImpl#pullMessage`（同步形态）
@@ -1123,7 +1262,6 @@ fn parse_json_string_array(body: &[u8], key: &str) -> Result<Vec<String>, String
     let mut out = Vec::new();
     cur.skip_ws();
     if cur.b.get(cur.pos) == Some(&b']') {
-        cur.pos += 1;
         return Ok(out);
     }
     loop {
@@ -1134,7 +1272,6 @@ fn parse_json_string_array(body: &[u8], key: &str) -> Result<Vec<String>, String
                 cur.pos += 1;
             }
             Some(b']') => {
-                cur.pos += 1;
                 return Ok(out);
             }
             _ => return Err(cur.err("array separator")),
@@ -1150,7 +1287,6 @@ fn parse_mq_array(body: &[u8], key: &str) -> Result<Vec<MessageQueue>, String> {
     let mut out = Vec::new();
     cur.skip_ws();
     if cur.b.get(cur.pos) == Some(&b']') {
-        cur.pos += 1;
         return Ok(out);
     }
     loop {
@@ -1193,11 +1329,382 @@ fn parse_mq_array(body: &[u8], key: &str) -> Result<Vec<MessageQueue>, String> {
                 cur.pos += 1;
             }
             Some(b']') => {
-                cur.pos += 1;
                 return Ok(out);
             }
             _ => return Err(cur.err("array separator")),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 异步发送 + processSendResponse —— 对齐 MQClientAPIImpl#sendMessageAsync /
+// onExceptionImpl / processSendResponse
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.client.producer.SendCallback` —— 异步发送回调。
+pub trait SendCallback: Send + Sync {
+    /// Java: `onSuccess(SendResult)`（异常吞掉，见 `AsyncSendAttempt`）。
+    fn on_success(&self, send_result: SendResult);
+    /// Java: `onException(Throwable)`（异常吞掉）。
+    fn on_exception(&self, err: String);
+}
+
+/// Java: `org.apache.rocketmq.client.hook.SendMessageContext` —— hook 上下文。
+///
+/// 偏差：Java 侧还带 `producer/DefaultMQProducerImpl/message` 引用；
+/// 此处仅保留 hook 可观察的最小字段（topic/归属/结果二选一）。
+#[derive(Debug, Clone)]
+pub struct SendMessageContext {
+    /// 发送 topic（去命名空间前的值；Java: `message.getTopic()`）。
+    pub topic: String,
+    /// 本次尝试的 broker（Java: 归属 `messageQueue.getBrokerName()`）。
+    pub broker_name: String,
+    /// 本次尝试的地址（Java: `brokerAddr`，日志用）。
+    pub broker_addr: String,
+    /// 成功时为结果（Java: `context.setSendResult(sendResult)`）。
+    pub send_result: Option<SendResult>,
+    /// 失败时为原因（Java: `context.setException(e)`）。
+    pub exception: Option<String>,
+}
+
+/// Java: `org.apache.rocketmq.client.hook.SendMessageHook` —— `hookAfter`。
+///
+/// 对齐 `DefaultMQProducerImpl#executeSendMessageHookAfter`（成功/失败都触发）。
+pub trait SendMessageHook: Send + Sync {
+    fn hook_after(&self, ctx: &mut SendMessageContext);
+}
+
+/// `send_message_async` 的可选项（Java 递归携带的 `topicPublishInfo/instance/
+/// producer/context` 等价物，打包为一次克隆进后台线程的配置）。
+pub struct AsyncSendOptions {
+    /// Java: `retryTimesWhenSendFailed`（`DefaultMQProducer` 默认 2）。
+    /// 注意与 Java 同名参数的含义一致：**重试次数**（`onExceptionImpl` 中
+    /// `times.incrementAndGet() <= timesTotal` 才重试，总尝试 = 1 + 该值）。
+    pub retry_times_when_send_failed: u32,
+    /// Java: `timeoutMillis`（每次尝试扣减已耗，`timeout - cost` 往下传）。
+    pub timeout_ms: u64,
+    /// Java: `TopicPublishInfo.messageQueueList` —— 换队列重选的候选集；
+    /// 为空则固定同一 broker 重试（Java `topicPublishInfo == null` 分支）。
+    pub queues: Vec<MessageQueue>,
+    /// Java: `instance.findBrokerAddressInPublish(brokerName)` —— broker 名
+    /// 到地址的解析；返回 `None` 则沿用上次地址（偏差见 `send_message_async`）。
+    pub resolve_addr: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    /// Java: `producer.updateFaultItem(brokerName, rt, isolation)` —— 延迟容错
+    /// 钩子；`None` 即不记录。
+    pub fault_hook: Option<Arc<dyn Fn(&str, u64, bool) + Send + Sync>>,
+    /// Java: `context.getProducer().executeSendMessageHookAfter(context)`。
+    pub send_hook: Option<Arc<dyn SendMessageHook>>,
+}
+
+/// `send_message_async` 后台线程共享态（`Arc` 持有，跨重试尝试共享计数器）。
+struct AsyncSendShared {
+    topic: String,
+    body: Vec<u8>,
+    properties: String,
+    flag: i32,
+    namespace: String,
+    default_addr: String,
+    timeout_ms: u64,
+    retry_times: u32,
+    queues: Vec<MessageQueue>,
+    resolve_addr: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    fault_hook: Option<Arc<dyn Fn(&str, u64, bool) + Send + Sync>>,
+    send_hook: Option<Arc<dyn SendMessageHook>>,
+    callback: Option<Arc<dyn SendCallback>>,
+    /// Java: `AtomicInteger times`（`sendMessageAsync` 543 行传入的计数器）。
+    times: AtomicUsize,
+    /// 重选队列的轮询下标（Java: `TopicPublishInfo.sendWhichQueue`）。
+    round_robin: AtomicUsize,
+    /// Java: 外层 `beginStartTime`（超时扣减基准）。
+    begin: Instant,
+}
+
+impl AsyncSendShared {
+    /// 地址解析：`resolve(broker)` 命中则用，否则沿用上次地址。
+    fn resolve(&self, last_addr: &str, broker_name: &str) -> String {
+        (self.resolve_addr)(broker_name)
+            .unwrap_or_else(|| last_addr.to_string())
+    }
+
+    /// `updateFaultItem` 透出（`None` 即 no-op）。
+    fn fault(&self, broker_name: &str, rt_ms: u64, isolation: bool) {
+        if let Some(hook) = &self.fault_hook {
+            hook(broker_name, rt_ms, isolation);
+        }
+    }
+
+    /// `executeSendMessageHookAfter` 透出（`None` 即 no-op；hook 抛 panic
+    /// 也被吞掉，与 Java `catch (Throwable){}` 同构，永不破坏发送路径）。
+    fn hook_after(&self, ctx: &mut SendMessageContext) {
+        if let Some(hook) = &self.send_hook {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.hook_after(ctx);
+            }));
+        }
+    }
+}
+
+/// 单次尝试态（每次重试新建；`times` 等计数器经 `shared` 共享）。
+///
+/// 对齐 `sendMessageAsync(addr, brokerName, msg, timeoutMillis, request,
+/// sendCallback, topicPublishInfo, instance, retryTimesWhenSendFailed, times,
+/// context, producer)` 一次调用：`operationComplete` 即 Java
+/// `InvokeCallback` 匿名类（525-583 行）。
+struct AsyncSendAttempt {
+    shared: Arc<AsyncSendShared>,
+    /// 本次尝试的目标队列（`MessageQueue` 归属；`queue_id` 入请求头）。
+    queue: MessageQueue,
+    /// 本次尝试的目标地址。
+    addr: String,
+    /// 本次尝试开始时刻（fault RT 口径：Java
+    /// `System.currentTimeMillis() - responseFuture.getBeginTimestamp()`）。
+    attempt_begin: Instant,
+}
+
+impl AsyncSendAttempt {
+    /// 发起本次尝试：短连 client → `invoke_async`（opaque 由其覆盖）。
+    ///
+    /// 建连同步失败时直接走 `operation_complete(Err(Connect))`
+    /// （Java: `sendMessageAsync` 同步抛 `RemotingConnectException` 即被
+    /// `onExceptionImpl` 的 try/catch 捕获，见 617-620 行）。
+    fn dispatch(&self) {
+        let request = MQClientAPIImpl::build_send_request(
+            &self.shared.topic,
+            self.queue.queue_id,
+            &self.shared.body,
+            &self.shared.properties,
+            self.shared.flag,
+        );
+        let remain = self
+            .shared
+            .timeout_ms
+            .saturating_sub(self.shared.begin.elapsed().as_millis() as u64);
+        match RemotingClient::connect(&self.addr) {
+            Ok(_) => {
+                let next = Self {
+                    shared: Arc::clone(&self.shared),
+                    queue: self.queue.clone(),
+                    addr: self.addr.clone(),
+                    attempt_begin: Instant::now(),
+                };
+                // 会师注记：`invoke_async` 为关联函数（`net.rs` 回调执行器版），
+                // 建连检查仍经 `connect` 前置（Java 同步抛 Connect 口径）。
+                RemotingClient::invoke_async(&self.addr, request, remain, Arc::new(next));
+            }
+            Err(e) => {
+                self.on_exception(InvokeError::Connect(e.to_string()));
+            }
+        }
+    }
+
+    /// Java: `onExceptionImpl`（586-641 行）。
+    ///
+    /// `tmp = times.incrementAndGet()`；`needRetry && tmp <= retryTimes` 则
+    /// 换队列重选 + 地址重解析后递归（`request.setOpaque(newRequestId)` 由
+    /// `invoke_async` 按次覆盖，等价），否则 `hookAfter(exception)` +
+    /// `onException`（`callback == None` 时到此停止，偏差见方法文档）。
+    fn on_exception_impl(&self, need_retry: bool, err: String) {
+        let tmp = self.shared.times.fetch_add(1, Ordering::SeqCst) + 1;
+        if need_retry && (tmp as u64) <= self.shared.retry_times as u64 {
+            let last_broker = self.queue.broker_name.as_str();
+            let queue = select_retry_queue(
+                &self.shared.queues,
+                last_broker,
+                &self.shared.round_robin,
+            )
+            .unwrap_or_else(|| self.queue.clone());
+            let addr = self.shared.resolve(&self.addr, &queue.broker_name);
+            let next = Self {
+                shared: Arc::clone(&self.shared),
+                queue,
+                addr,
+                attempt_begin: Instant::now(),
+            };
+            next.dispatch();
+            return;
+        }
+        let mut ctx = SendMessageContext {
+            topic: self.shared.topic.clone(),
+            broker_name: self.queue.broker_name.clone(),
+            broker_addr: self.addr.clone(),
+            send_result: None,
+            exception: Some(err.clone()),
+        };
+        self.shared.hook_after(&mut ctx);
+        if let Some(callback) = &self.shared.callback {
+            // Java: try { sendCallback.onException(e); } catch (Exception ignored) {}
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                callback.on_exception(err);
+            }));
+        }
+    }
+}
+
+impl InvokeCallback for AsyncSendAttempt {
+    /// Java: `operationComplete(ResponseFuture)` 成功分支（527-564 行）。
+    ///
+    /// 会师注记：按 `net.rs` 两路回调形态拆分 —— 成功走本方法，
+    /// 超时/传输失败走 [`InvokeCallback::on_exception`]（下）。
+    fn on_success(&self, response: RemotingCommand) {
+        let rt_ms = self.attempt_begin.elapsed().as_millis() as u64;
+        // Java: null == sendCallback && response != null → 仅 process +
+        // hookAfter + updateFaultItem(false)，失败吞掉（530-543 行）
+        if self.shared.callback.is_none() {
+            let processed =
+                decode_send_response(
+                    &self.queue.broker_name,
+                    &self.shared.topic,
+                    &self.shared.namespace,
+                    &response,
+                );
+            let mut ctx = SendMessageContext {
+                topic: self.shared.topic.clone(),
+                broker_name: self.queue.broker_name.clone(),
+                broker_addr: self.addr.clone(),
+                send_result: processed.ok(),
+                exception: None,
+            };
+            self.shared.hook_after(&mut ctx);
+            self.shared.fault(&self.queue.broker_name, rt_ms, false);
+            return;
+        }
+        match decode_send_response(
+            &self.queue.broker_name,
+            &self.shared.topic,
+            &self.shared.namespace,
+            &response,
+        ) {
+            Ok(send_result) => {
+                let mut ctx = SendMessageContext {
+                    topic: self.shared.topic.clone(),
+                    broker_name: self.queue.broker_name.clone(),
+                    broker_addr: self.addr.clone(),
+                    send_result: Some(send_result.clone()),
+                    exception: None,
+                };
+                self.shared.hook_after(&mut ctx);
+                if let Some(callback) = &self.shared.callback {
+                    // Java: try { sendCallback.onSuccess(sendResult); }
+                    // catch (Throwable e) {}（554-557 行）
+                    let _ = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            callback.on_success(
+                                ctx.send_result.clone().expect("刚装配"),
+                            );
+                        }),
+                    );
+                }
+                self.shared.fault(&self.queue.broker_name, rt_ms, false);
+            }
+            Err(e) => {
+                // Java: processSendResponse 抛错 → updateFaultItem(true) +
+                // onExceptionImpl(needRetry=false)（560-564 行）
+                self.shared.fault(&self.queue.broker_name, rt_ms, true);
+                self.on_exception_impl(false, e);
+            }
+        }
+    }
+
+    /// Java: `operationComplete(ResponseFuture)` 失败分支（566-580 行）。
+    ///
+    /// `response == null` → `updateFaultItem(true)`，按三态进
+    /// `onExceptionImpl(needRetry=true)`。文案口径均由 `InvokeError#Display`
+    /// 承载（Connect/SendRequest → "send request failed"，Timeout →
+    /// "wait response timeout"，其余 → "unknown reason"，见 `net.rs`）。
+    fn on_exception(&self, err: InvokeError) {
+        let rt_ms = self.attempt_begin.elapsed().as_millis() as u64;
+        self.shared.fault(&self.queue.broker_name, rt_ms, true);
+        self.on_exception_impl(true, err.to_string());
+    }
+}
+
+/// Java: `producer.selectOneMessageQueue(topicPublishInfo, lastBrokerName)`
+/// （`MQFaultStrategy` 未启用容错时的纯轮询避让口径，
+/// 见 `producer.rs#plain_select_avoid`）。
+///
+/// 在候选中轮询并避开 `last_broker`；全命中/表空时退化为：非空则纯轮询首个，
+/// 空表返回 `None`（调用方沿用原队列，Java `topicPublishInfo == null` 分支）。
+fn select_retry_queue(
+    queues: &[MessageQueue],
+    last_broker: &str,
+    round_robin: &AtomicUsize,
+) -> Option<MessageQueue> {
+    if queues.is_empty() {
+        return None;
+    }
+    let index = round_robin.fetch_add(1, Ordering::SeqCst);
+    for i in 0..queues.len() {
+        let pos = index.wrapping_add(i) % queues.len();
+        if queues[pos].broker_name != last_broker {
+            return Some(queues[pos].clone());
+        }
+    }
+    let pos = round_robin.fetch_add(1, Ordering::SeqCst) % queues.len();
+    Some(queues[pos].clone())
+}
+
+/// `processSendResponse` 的无 `self` 内核（`send_message` 与异步完成回调共用；
+/// `namespace` 由调用方传入——同步为 `self.namespace`，异步为共享态快照）。
+fn decode_send_response(
+    broker_name: &str,
+    msg_topic: &str,
+    namespace: &str,
+    response: &RemotingCommand,
+) -> Result<SendResult, String> {
+    // Java: switch (response.getCode())（650-670 行）
+    let send_status = match response.code {
+        c if c == ResponseCode::Success as i32 => SendStatus::SendOk,
+        c if c == ResponseCode::FlushDiskTimeout as i32 => SendStatus::FlushDiskTimeout,
+        c if c == ResponseCode::FlushSlaveTimeout as i32 => SendStatus::FlushSlaveTimeout,
+        c if c == ResponseCode::SlaveNotAvailable as i32 => SendStatus::SlaveNotAvailable,
+        // Java: default → throw new MQBrokerException(code, remark, addr)
+        c => {
+            return Err(format!(
+                "send message failed, broker={}, code={}, remark={:?}",
+                broker_name, c, response.remark
+            ));
+        }
+    };
+    // Java: (SendMessageResponseHeader) response.decodeCommandCustomHeader(...)
+    // （672-673 行）—— broker 侧回填见 `broker/processor.rs` 发送应答。
+    let queue_id = response
+        .get_ext_field("queueId")
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
+    let queue_offset = response
+        .get_ext_field("queueOffset")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    // Java: reset Topic without namespace（675-679 行）
+    let topic = strip_namespace(msg_topic, namespace);
+    // Java: new MessageQueue(topic, brokerName, responseHeader.getQueueId())（681 行）
+    // + new SendResult(sendStatus, uniqMsgId, msgId, messageQueue, queueOffset)（691 行）
+    Ok(SendResult {
+        send_status,
+        msg_id: response.get_ext_field("msgId").unwrap_or("").to_string(),
+        message_queue_topic: topic,
+        message_queue_id: queue_id,
+        queue_offset,
+        // remoting 头无 commitLog 位点（`msgLogOffset` 为历史键，缺省 0；
+        // 与本文件既有同步实现一致）。
+        queue_commit_log_offset: response
+            .get_ext_field("msgLogOffset")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+    })
+}
+
+/// Java: `NamespaceUtil.withoutNamespace(topic, namespace)` —— 仅当 topic 形如
+/// `namespace%topic`（前缀精确等于 namespace）时剥离，否则原样返回；
+/// namespace 或 topic 为空时直接返回 topic。
+fn strip_namespace(topic: &str, namespace: &str) -> String {
+    if namespace.is_empty() || topic.is_empty() {
+        return topic.to_string();
+    }
+    let prefix = format!("{}%", namespace);
+    match topic.strip_prefix(prefix.as_str()) {
+        Some(rest) => rest.to_string(),
+        None => topic.to_string(),
     }
 }
 
@@ -1975,5 +2482,444 @@ mod tests {    use super::*;
         // 非法 JSON → Err
         assert!(parse_json_string_array(b"{oops", "consumerIdList").is_err());
         assert!(parse_mq_array(b"{\"mqSet\":[{\"topic\":1}]}", "mqSet").is_err());
+    }
+
+    // ---------------- C2 异步发送 / oneway / 回码映射 ----------------
+
+    /// SEND_MESSAGE fake：回指定码 + msgId/queueId/queueOffset 头，捕获请求帧。
+    fn spawn_send_fake(
+        code: ResponseCode,
+    ) -> (String, Arc<Mutex<Vec<RemotingCommand>>>) {
+        let captured: Arc<Mutex<Vec<RemotingCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let cloned = Arc::clone(&captured);
+        let addr = spawn_fake(vec![(
+            RequestCode::SendMessage,
+            Arc::new(move |cmd: &RemotingCommand| {
+                cloned.lock().unwrap().push(cmd.clone());
+                let mut resp =
+                    RemotingCommand::create_response(code, cmd.opaque);
+                resp.set_ext_field("msgId", "MID-7");
+                resp.set_ext_field("queueId", "5");
+                resp.set_ext_field("queueOffset", "42");
+                resp
+            }),
+        )]);
+        (addr, captured)
+    }
+
+    fn send_resp(code: ResponseCode) -> RemotingCommand {
+        let mut r = RemotingCommand::create_response(code, 1);
+        r.set_ext_field("msgId", "MID-7");
+        r.set_ext_field("queueId", "5");
+        r.set_ext_field("queueOffset", "42");
+        r
+    }
+
+    /// 占一个端口后释放，得到大概率无监听的地址（建连被拒/超时）。
+    fn dead_addr() -> String {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        addr
+    }
+
+    /// 轮询等待异步回调（`wait_captured` 的条件版）。
+    fn wait_until(desc: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !cond() {
+            if std::time::Instant::now() > deadline {
+                panic!("超时等待: {}", desc);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// C2-1: `send_message_oneway` —— 请求帧字段齐（Java ONEWAY 分支只发不收）。
+    #[test]
+    fn c2_send_message_oneway_frame_shape() {
+        let (addr, captured) = spawn_send_fake(ResponseCode::Success);
+        let api = MQClientAPIImpl::new(&addr).expect("connect must succeed");
+        api.send_message_oneway("TopicTest", 2, b"hi", "k=v", 0)
+            .expect("oneway must succeed");
+        wait_captured(&captured, 1);
+        let got = captured.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        let req = &got[0];
+        assert_eq!(req.code, RequestCode::SendMessage as i32);
+        assert!(req.is_oneway(), "oneway 帧须置位");
+        assert_eq!(req.get_ext_field("topic"), Some("TopicTest"));
+        assert_eq!(req.get_ext_field("queueId"), Some("2"));
+        assert_eq!(req.get_ext_field("properties"), Some("k=v"));
+        assert_eq!(req.get_ext_field("flag"), Some("0"));
+        assert_eq!(req.body.as_deref(), Some(&b"hi"[..]));
+    }
+
+    /// C2-2: `process_send_response` 回码 → `SendStatus` 全映射
+    /// （Java `processSendResponse` switch，643-670 行）。
+    #[test]
+    fn c2_process_send_response_status_mapping() {
+        let (addr, _) = spawn_send_fake(ResponseCode::Success);
+        let api = MQClientAPIImpl::new(&addr).expect("connect must succeed");
+        let cases = vec![
+            (ResponseCode::Success, Some(SendStatus::SendOk)),
+            (
+                ResponseCode::FlushDiskTimeout,
+                Some(SendStatus::FlushDiskTimeout),
+            ),
+            (
+                ResponseCode::FlushSlaveTimeout,
+                Some(SendStatus::FlushSlaveTimeout),
+            ),
+            (
+                ResponseCode::SlaveNotAvailable,
+                Some(SendStatus::SlaveNotAvailable),
+            ),
+        ];
+        for (code, want) in cases {
+            let r = api
+                .process_send_response("broker-a", "T", &send_resp(code))
+                .expect("映射码必须 Ok");
+            assert_eq!(r.send_status, want.unwrap(), "code {:?}", code);
+            assert_eq!(r.message_queue_id, 5, "queueId 取自响应头而非请求");
+            assert_eq!(r.queue_offset, 42);
+            assert_eq!(r.msg_id, "MID-7");
+        }
+        // 非映射码 → Err（Java: throw MQBrokerException(code, remark, addr)）
+        for code in [
+            ResponseCode::SystemError,
+            ResponseCode::MessageIllegal,
+            ResponseCode::ServiceNotAvailable,
+            ResponseCode::TopicNotExist,
+        ] {
+            let err = api
+                .process_send_response("broker-a", "T", &send_resp(code))
+                .expect_err("非映射码必须 Err");
+            assert!(
+                err.contains(&(code as i32).to_string()),
+                "错误串须带回码，实际: {}",
+                err
+            );
+            assert!(err.contains("broker-a"), "错误串须带 broker，实际: {}", err);
+        }
+    }
+
+    /// C2-3: 响应头解码 + `MessageQueue` 组装 + namespace 剥离
+    /// （Java 672-681 行）。
+    #[test]
+    fn c2_process_send_response_namespace_and_header() {
+        let (addr, _) = spawn_send_fake(ResponseCode::Success);
+        let mut api = MQClientAPIImpl::new(&addr).expect("connect must succeed");
+        // 无命名空间：原样
+        let r = api
+            .process_send_response("broker-a", "TopicTest", &send_resp(ResponseCode::Success))
+            .unwrap();
+        assert_eq!(r.message_queue_topic, "TopicTest");
+        // 命名空间精确前缀剥离
+        api.set_namespace("NS1");
+        let r = api
+            .process_send_response("broker-a", "NS1%TopicTest", &send_resp(ResponseCode::Success))
+            .unwrap();
+        assert_eq!(r.message_queue_topic, "TopicTest");
+        // 前缀不一致 → 不剥离
+        let r = api
+            .process_send_response(
+                "broker-a",
+                "OTHER%TopicTest",
+                &send_resp(ResponseCode::Success),
+            )
+            .unwrap();
+        assert_eq!(r.message_queue_topic, "OTHER%TopicTest");
+        // 缺 header 字段 → 0（不炸）
+        let bare = RemotingCommand::create_response(ResponseCode::Success, 1);
+        let r = api.process_send_response("broker-a", "T", &bare).unwrap();
+        assert_eq!(r.message_queue_id, 0);
+        assert_eq!(r.queue_offset, 0);
+        assert_eq!(r.msg_id, "");
+    }
+
+    /// C2-4: 同步 `send_message` 经 `process_send_response`（重构回归）——
+    /// 队列取响应头；FLUSH 码走 Ok 状态（Java `sendMessageSync` 口径）。
+    #[test]
+    fn c2_send_message_sync_uses_process_send_response() {
+        let (addr, captured) = spawn_send_fake(ResponseCode::Success);
+        let api = MQClientAPIImpl::new(&addr).expect("connect must succeed");
+        let r = api
+            .send_message("TopicTest", 2, b"hi", "", 0)
+            .expect("sync send must succeed");
+        assert_eq!(r.send_status, SendStatus::SendOk);
+        assert_eq!(r.message_queue_id, 5, "队列号取自响应头 queueId");
+        assert_eq!(r.message_queue_topic, "TopicTest");
+        assert_eq!(captured.lock().unwrap().len(), 1);
+
+        let (addr2, _) = spawn_send_fake(ResponseCode::FlushDiskTimeout);
+        let api2 = MQClientAPIImpl::new(&addr2).expect("connect must succeed");
+        let r2 = api2
+            .send_message("TopicTest", 2, b"hi", "", 0)
+            .expect("FLUSH 码按 Java 口径为 Ok 状态");
+        assert_eq!(r2.send_status, SendStatus::FlushDiskTimeout);
+    }
+
+    /// 回调/hook/fault 记录桩。
+    struct RecCallback {
+        ok: Mutex<Vec<SendResult>>,
+        err: Mutex<Vec<String>>,
+    }
+    impl SendCallback for RecCallback {
+        fn on_success(&self, send_result: SendResult) {
+            self.ok.lock().unwrap().push(send_result);
+        }
+        fn on_exception(&self, err: String) {
+            self.err.lock().unwrap().push(err);
+        }
+    }
+
+    struct RecHook {
+        ctxs: Mutex<Vec<SendMessageContext>>,
+    }
+    impl SendMessageHook for RecHook {
+        fn hook_after(&self, ctx: &mut SendMessageContext) {
+            self.ctxs.lock().unwrap().push(ctx.clone());
+        }
+    }
+
+    fn async_opts(
+        retry: u32,
+        queues: Vec<MessageQueue>,
+        resolve: std::collections::HashMap<String, String>,
+        faults: Arc<Mutex<Vec<(String, u64, bool)>>>,
+    ) -> AsyncSendOptions {
+        AsyncSendOptions {
+            retry_times_when_send_failed: retry,
+            timeout_ms: 5000,
+            queues,
+            resolve_addr: Arc::new(move |name: &str| resolve.get(name).cloned()),
+            fault_hook: Some(Arc::new(move |b: &str, rt: u64, iso: bool| {
+                faults.lock().unwrap().push((b.to_string(), rt, iso));
+            })),
+            send_hook: None,
+        }
+    }
+
+    /// C2-5: `send_message_async` 成功路 —— `hookAfter + onSuccess +
+    /// updateFaultItem(isolation=false)`（Java 545-559 行）。
+    #[test]
+    fn c2_send_message_async_success() {
+        let (addr, captured) = spawn_send_fake(ResponseCode::Success);
+        let api = MQClientAPIImpl::new(&addr).expect("connect must succeed");
+        let cb = Arc::new(RecCallback {
+            ok: Mutex::new(Vec::new()),
+            err: Mutex::new(Vec::new()),
+        });
+        let hook = Arc::new(RecHook {
+            ctxs: Mutex::new(Vec::new()),
+        });
+        let faults: Arc<Mutex<Vec<(String, u64, bool)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let mut opts = async_opts(
+            2,
+            vec![MessageQueue {
+                topic: "TopicTest".to_string(),
+                broker_name: "broker-a".to_string(),
+                queue_id: 5,
+            }],
+            std::collections::HashMap::from([("broker-a".to_string(), addr.clone())]),
+            Arc::clone(&faults),
+        );
+        opts.send_hook = Some(hook.clone());
+        api.send_message_async(
+            "broker-a",
+            "TopicTest",
+            5,
+            b"hi".to_vec(),
+            "",
+            0,
+            opts,
+            Some(cb.clone()),
+        )
+        .expect("async submit must succeed");
+        wait_until("on_success", || !cb.ok.lock().unwrap().is_empty());
+        let ok = cb.ok.lock().unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].send_status, SendStatus::SendOk);
+        assert_eq!(ok[0].msg_id, "MID-7");
+        assert_eq!(ok[0].message_queue_id, 5);
+        assert!(cb.err.lock().unwrap().is_empty());
+        // fault：一次，非隔离
+        let f = faults.lock().unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].0, "broker-a");
+        assert!(!f[0].2, "成功须 isolation=false");
+        // hookAfter：一次，带 send_result
+        let h = hook.ctxs.lock().unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].broker_name, "broker-a");
+        assert!(h[0].send_result.is_some());
+        assert!(h[0].exception.is_none());
+        assert_eq!(captured.lock().unwrap().len(), 1);
+    }
+
+    /// C2-6: 首选 broker 不可达 → 按 `retryTimesWhenSendFailed` 换队列重选
+    /// 到另一 broker 成功（Java `onExceptionImpl` 600-614 行）。
+    #[test]
+    fn c2_send_message_async_retry_reselects_queue() {
+        let (good_addr, captured) = spawn_send_fake(ResponseCode::Success);
+        let bad_addr = dead_addr();
+        let api = MQClientAPIImpl::new(&good_addr).expect("connect must succeed");
+        let cb = Arc::new(RecCallback {
+            ok: Mutex::new(Vec::new()),
+            err: Mutex::new(Vec::new()),
+        });
+        let faults: Arc<Mutex<Vec<(String, u64, bool)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let queues = vec![
+            MessageQueue {
+                topic: "TopicTest".to_string(),
+                broker_name: "broker-a".to_string(),
+                queue_id: 0,
+            },
+            MessageQueue {
+                topic: "TopicTest".to_string(),
+                broker_name: "broker-b".to_string(),
+                queue_id: 1,
+            },
+        ];
+        let opts = async_opts(
+            2,
+            queues,
+            std::collections::HashMap::from([
+                ("broker-a".to_string(), bad_addr),
+                ("broker-b".to_string(), good_addr),
+            ]),
+            Arc::clone(&faults),
+        );
+        api.send_message_async(
+            "broker-a",
+            "TopicTest",
+            0,
+            b"hi".to_vec(),
+            "",
+            0,
+            opts,
+            Some(cb.clone()),
+        )
+        .expect("async submit must succeed");
+        wait_until("retry success", || !cb.ok.lock().unwrap().is_empty());
+        let ok = cb.ok.lock().unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].send_status, SendStatus::SendOk);
+        assert!(cb.err.lock().unwrap().is_empty());
+        // 重选证明：fake 只收到 broker-b 的那一次请求（queueId=1）；
+        // broker-a 尝试走死地址，无请求到达
+        wait_until("retry captured", || captured.lock().unwrap().len() == 1);
+        let got = captured.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].get_ext_field("queueId"), Some("1"));
+        // fault：broker-a 隔离 true → broker-b 成功 false
+        let f = faults.lock().unwrap();
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].0, "broker-a");
+        assert!(f[0].2, "传输失败须 isolation=true");
+        assert_eq!(f[1].0, "broker-b");
+        assert!(!f[1].2);
+    }
+
+    /// C2-7: 全部不可达且耗尽 → `hookAfter(exception) + onException`
+    ///（Java `onExceptionImpl` 629-640 行）。
+    #[test]
+    fn c2_send_message_async_exhausts_to_on_exception() {
+        let (addr, _) = spawn_send_fake(ResponseCode::Success);
+        let mut api = MQClientAPIImpl::new(&addr).expect("connect must succeed");
+        let cb = Arc::new(RecCallback {
+            ok: Mutex::new(Vec::new()),
+            err: Mutex::new(Vec::new()),
+        });
+        let hook = Arc::new(RecHook {
+            ctxs: Mutex::new(Vec::new()),
+        });
+        let faults: Arc<Mutex<Vec<(String, u64, bool)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let bad = dead_addr();
+        let mut opts = async_opts(
+            1,
+            vec![MessageQueue {
+                topic: "TopicTest".to_string(),
+                broker_name: "broker-x".to_string(),
+                queue_id: 0,
+            }],
+            std::collections::HashMap::from([("broker-x".to_string(), bad)]),
+            Arc::clone(&faults),
+        );
+        opts.send_hook = Some(hook.clone());
+        api.set_namespace(""); // 显式无命名空间
+        api.send_message_async(
+            "broker-x",
+            "TopicTest",
+            0,
+            b"hi".to_vec(),
+            "",
+            0,
+            opts,
+            Some(cb.clone()),
+        )
+        .expect("async submit must succeed");
+        wait_until("on_exception", || !cb.err.lock().unwrap().is_empty());
+        assert!(cb.ok.lock().unwrap().is_empty());
+        let errs = cb.err.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert!(
+            errs[0].contains("send request failed"),
+            "耗尽错误须为发送失败口径，实际: {}",
+            errs[0]
+        );
+        // fault：1 + retryTimes(1) = 2 次，均为隔离
+        let f = faults.lock().unwrap();
+        assert_eq!(f.len(), 2);
+        assert!(f.iter().all(|(_, _, iso)| *iso));
+        // hookAfter：一次，带 exception
+        let h = hook.ctxs.lock().unwrap();
+        assert_eq!(h.len(), 1);
+        assert!(h[0].send_result.is_none());
+        assert!(h[0].exception.is_some());
+    }
+
+    /// C2-8: broker 拒收（`MQBrokerException` 口径）不重试，直接
+    /// `onException`（Java 560-564 行 `needRetry=false`）。
+    #[test]
+    fn c2_send_message_async_broker_error_no_retry() {
+        let (addr, captured) = spawn_send_fake(ResponseCode::TopicNotExist);
+        let api = MQClientAPIImpl::new(&addr).expect("connect must succeed");
+        let cb = Arc::new(RecCallback {
+            ok: Mutex::new(Vec::new()),
+            err: Mutex::new(Vec::new()),
+        });
+        let faults: Arc<Mutex<Vec<(String, u64, bool)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let opts = async_opts(
+            3,
+            vec![MessageQueue {
+                topic: "TopicTest".to_string(),
+                broker_name: "broker-a".to_string(),
+                queue_id: 5,
+            }],
+            std::collections::HashMap::from([("broker-a".to_string(), addr)]),
+            Arc::clone(&faults),
+        );
+        api.send_message_async(
+            "broker-a",
+            "TopicTest",
+            5,
+            b"hi".to_vec(),
+            "",
+            0,
+            opts,
+            Some(cb.clone()),
+        )
+        .expect("async submit must succeed");
+        wait_until("broker on_exception", || !cb.err.lock().unwrap().is_empty());
+        assert!(cb.ok.lock().unwrap().is_empty());
+        assert_eq!(captured.lock().unwrap().len(), 1, "解码失败不得重试");
+        let f = faults.lock().unwrap();
+        assert_eq!(f.len(), 1);
+        assert!(f[0].2, "解码失败须 isolation=true");
     }
 }
