@@ -137,6 +137,18 @@ impl InProcessBroker {
             max_nums as u32,
             filter,
         );
+        // Java: PullMessageProcessor#getMessage null（shutdown/不可读）→
+        // SYSTEM_ERROR。进程内形态无错误回码通道，按"暂无新消息"返回空结果
+        //（可重试语义；与 NoNewMsg 的消费侧行为一致），偏差见上注记。
+        let Some(result) = result else {
+            return PullResult {
+                pull_status: PullStatus::NoNewMsg,
+                next_begin_offset: offset,
+                min_offset: 0,
+                max_offset: 0,
+                msg_found_list: Vec::new(),
+            };
+        };
         PullResult {
             pull_status: map_get_message_status(result.status),
             next_begin_offset: result.next_begin_offset,
@@ -163,5 +175,38 @@ fn map_get_message_status(status: GetMessageStatus) -> PullStatus {
         GetMessageStatus::OffsetFoundNull => PullStatus::OffsetIllegal,
         GetMessageStatus::NoMatchedLogicQueue => PullStatus::NoMatchedMsg,
         GetMessageStatus::MessageWasRemoving => PullStatus::NoMatchedMsg,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn broker(name: &str) -> (InProcessBroker, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_inproc_{}", name));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        (InProcessBroker::new(config, 4), dir)
+    }
+
+    /// store 关停 → `get_message_with_filter` 回 None（Java:
+    /// `DefaultMessageStore#getMessage` 526-534 行 shutdown 回 null）→
+    /// 进程内形态按"暂无新消息"返回空结果：`NoNewMsg` 且
+    /// `next_begin_offset` 回传入 offset（可重试语义；远端形态同分支
+    /// 回 SYSTEM_ERROR，见 `processor.rs`）。
+    #[test]
+    fn get_message_none_branch_returns_no_new_msg() {
+        let (broker, dir) = broker("none");
+        broker.message_store.shutdown();
+        let r = broker.get_message("NoTopic", 0, 7, 10);
+        assert_eq!(r.pull_status, PullStatus::NoNewMsg);
+        assert_eq!(r.next_begin_offset, 7);
+        assert!(r.msg_found_list.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

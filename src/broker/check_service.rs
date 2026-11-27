@@ -580,7 +580,7 @@ mod tests {
         let listener = test_listener(sender, &store);
         let msg = check_msg();
         listener.resolve_discard_msg_inner(&msg);
-        let got = store.get_message(RMQ_SYS_TRANS_CHECK_MAX_TIME_TOPIC, 0, 0, 10);
+        let got = store.get_message(RMQ_SYS_TRANS_CHECK_MAX_TIME_TOPIC, 0, 0, 10).expect("store readable in test");
         assert_eq!(got.msg_found_list.len(), 1);
         assert_eq!(got.msg_found_list[0].message.body, b"half".to_vec());
     }

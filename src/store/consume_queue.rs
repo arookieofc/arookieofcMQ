@@ -140,7 +140,7 @@ impl ConsumeQueue {
     /// （文件字节数是 20 的倍数 ⟹ 末文件恰好写满）按偏移滚动新文件后重试。
     /// 返回是否写入成功（Java 版返回 boolean）。
     pub fn put_message_position_index(
-        &mut self,
+        &self,
         tags_code: i64,
         phys_offset: i64,
         phys_size: i32,
@@ -338,6 +338,89 @@ impl ConsumeQueue {
         } else {
             left_offset
         }
+    }
+
+    /// Java: ConsumeQueue#deleteExpiredFile(long offset)（333-337 行）——
+    /// `mappedFileQueue.deleteExpiredFileByOffset(offset, CQ_STORE_UNIT_SIZE)`
+    /// 删过期文件后 `correctMinOffset(offset)` 推进逻辑下界。返回删除文件数。
+    pub fn delete_expired_file(&self, offset: i64) -> i32 {
+        let cnt = self
+            .mapped_file_queue
+            .delete_expired_file_by_offset(offset, UNIT_SIZE);
+        self.correct_min_offset(offset);
+        cnt
+    }
+
+    /// Java: ConsumeQueue#putMessagePositionInfoWrapper(DispatchRequest)
+    ///（379-422 行）的 std-only 等价：`isCQWriteable` 门控 + 至多 30 次重试，
+    /// 成功写单元后返回 true。
+    ///
+    /// 参数扁平化（调用方 DMS dispatcher 从 `DispatchRequest` 拆字段传入；
+    /// CQ 自身不持有 store 引用，避免循环依赖）。
+    /// 偏差：
+    /// - Java CQExt 扩展文件（`isExtWriteEnable`，SQL92 位图/tagsCode 改写）
+    ///   未移植：`tagsCode` 原样落盘（SQL92 位图初筛本就占位全过，无行为差）。
+    /// - Java 失败重试间隔 `Thread.sleep(1000)` 省略：单进程写路径无并发竞态，
+    ///   失败只源于文件滚动（同循环内已处理），不阻塞写线程 30 秒。
+    /// - 总失败时 Java 置 `runningFlags.makeLogicsQueueError()`；此处返回 false，
+    ///   由调用方 dispatcher 置位（见 `CommitLogDispatcherBuildConsumeQueue`）。
+    pub fn put_message_position_info_wrapper(
+        &self,
+        tags_code: i64,
+        phys_offset: i64,
+        phys_size: i32,
+        is_cq_writeable: bool,
+    ) -> bool {
+        if !is_cq_writeable {
+            return false;
+        }
+        for _ in 0..30 {
+            // Java: putMessagePositionInfo(offset, size, tagsCode, cqOffset)；
+            // 此处 cqOffset 恒为"当前队尾即新单元位置"（见下注记）。
+            if self.put_message_position_index(tags_code, phys_offset, phys_size) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Java: ConsumeQueue#maxPhysicOffset（putMessagePositionIndex 维护：
+    /// `maxPhysicOffset = offset + size`）—— 已落盘单元的最大物理尾。
+    /// std-only 无内存水位字段，此处读末文件末单元回算（O(1)，空队列得 0）；
+    /// 供 `DefaultMessageStore#load` 的
+    /// `maxPhyOffsetOfConsumeQueue >= processOffset → truncateDirtyLogicFiles`
+    /// 判定（RecoverNormally/Abnormally 240-244/518-522 行）。
+    pub fn max_physic_offset(&self) -> i64 {
+        let files = self.mapped_file_queue.get_files();
+        let Some(last) = files.last() else {
+            return 0;
+        };
+        let wrote = last.wrote_position();
+        if wrote < UNIT_SIZE {
+            // wrote==0（load 后未恢复）时盘上内容仍可信：回退扫描文件尾有效单元。
+            // 仅在 wrote 已推进时走快路；否则按文件容量上限向前找首个合法单元。
+            let size = last.file_size();
+            let mut pos = size.saturating_sub(UNIT_SIZE);
+            loop {
+                let Ok(unit) = last.read_bytes(pos, UNIT_SIZE) else {
+                    return 0;
+                };
+                let offset_py = get_i64(&unit, 0);
+                let size_py = get_i32(&unit, 8);
+                if offset_py >= 0 && size_py > 0 {
+                    return offset_py + size_py as i64;
+                }
+                if pos == 0 {
+                    return 0;
+                }
+                pos = pos.saturating_sub(UNIT_SIZE);
+            }
+        }
+        let unit = match last.read_bytes(wrote - UNIT_SIZE, UNIT_SIZE) {
+            Ok(u) => u,
+            Err(_) => return 0,
+        };
+        get_i64(&unit, 0) + get_i32(&unit, 8) as i64
     }
 
     /// Java: ConsumeQueue#truncateDirty(long phyOffset)
@@ -660,5 +743,44 @@ mod tests {
         assert_eq!(cq2.get_offset_in_queue_by_time(1234, |_, _| None), 0);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    /// Java ConsumeQueue#deleteExpiredFile 333-337 行：整文件过期（尾单元
+    /// 物理偏移 < 下界）则删盘，末文件恒保留；随后 correctMinOffset 推进下界。
+    #[test]
+    fn delete_expired_file_removes_whole_old_files() {
+        // 单文件 2 单元：[u0,u1] [u2,u3] [u4]
+        let (config, dir) = test_config("expire", 2);
+        let cq = ConsumeQueue::new("TopicX", 0, &dir, config);
+        for i in 0..5i64 {
+            assert!(cq.put_message_position_index(i, 100 + i * 50, 50));
+        }
+        assert_eq!(cq.mapped_file_queue.get_files().len(), 3);
+
+        // file0 尾 phys=150 < 200 → 删；file1 尾 phys=250 → 停
+        let cnt = cq.delete_expired_file(200);
+        assert_eq!(cnt, 1);
+        assert_eq!(cq.mapped_file_queue.get_files().len(), 2);
+        assert_eq!(cq.min_offset_in_queue(), 2, "首个 phys>=200 的单元即新下界");
+        assert_eq!(cq.max_offset_in_queue(), 5);
+        assert_eq!(cq.get_index_buffer(0), None);
+        assert_eq!(cq.get_index_buffer(1), None);
+        assert_eq!(cq.get_index_buffer(2), Some((200, 50, 2)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java ConsumeQueue#putMessagePositionInfoWrapper 379-397 行：
+    /// !isCQWriteable 直接返回 false（调用方置 logics-queue-error）；
+    /// 可写时写单元返回 true。
+    #[test]
+    fn wrapper_respects_cq_writeable_gate() {
+        let (config, dir) = test_config("wrapper_gate", 300_000);
+        let cq = ConsumeQueue::new("TopicW", 0, &dir, config);
+        assert!(!cq.put_message_position_info_wrapper(7, 100, 50, false));
+        assert_eq!(cq.max_offset_in_queue(), 0, "门控关闭时不落单元");
+        assert!(cq.put_message_position_info_wrapper(7, 100, 50, true));
+        assert_eq!(cq.max_offset_in_queue(), 1);
+        assert_eq!(cq.get_index_buffer(0), Some((100, 50, 7)));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

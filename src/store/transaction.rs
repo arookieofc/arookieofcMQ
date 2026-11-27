@@ -541,12 +541,14 @@ impl TransactionalMessageBridge {
 
     /// Java: `getHalfMessage(queueId, offset, nums)` ——
     /// `getMessage(group=CID_RMQ_SYS_TRANS, topic=HALF, sub=*)` 糖。
+    /// Java: store 关停/不可读时 `getMessage` 可 null；此处 `None` 透传，
+    /// 由 `fill_op_remove_map`/`get_half_msg` 按"空拉取"处理。
     pub fn get_half_message(
         &self,
         queue_id: i32,
         offset: i64,
         nums: u32,
-    ) -> super::default_message_store::GetMessageResult {
+    ) -> Option<super::default_message_store::GetMessageResult> {
         self.store
             .get_message(build_half_topic(), queue_id, offset, nums)
     }
@@ -557,7 +559,7 @@ impl TransactionalMessageBridge {
         queue_id: i32,
         offset: i64,
         nums: u32,
-    ) -> super::default_message_store::GetMessageResult {
+    ) -> Option<super::default_message_store::GetMessageResult> {
         self.store
             .get_message(build_op_topic(), queue_id, offset, nums)
     }
@@ -1041,6 +1043,14 @@ impl TransactionalMessageService {
         mini_half_offset: i64,
     ) -> OpPullOutcome {
         let result = self.bridge.get_op_message(op_queue_id, op_offset, 32);
+        // Java: store 关停时 bridge 回 null → fillOpRemoveMap 抛异常被捕获、
+        // 调用方跳过该队列；此处按"空 op 拉取"处理（进度不变、无消息）。
+        let Some(result) = result else {
+            return OpPullOutcome {
+                next_begin_offset: op_offset,
+                msgs: Vec::new(),
+            };
+        };
         match result.status {
             GetMessageStatus::OffsetOverflowBadly
             | GetMessageStatus::OffsetTooSmall
@@ -1204,9 +1214,18 @@ impl TransactionalMessageService {
     /// `pullHalfMsg(mq, offset, PULL_MSG_RETRY_NUMBER)`；`msg = 首条`
     /// （Java `messageExts.get(0)`，空列此处得 `None` 而非越界）。
     fn get_half_msg(&self, message_queue: &MessageQueue, offset: i64) -> GetResult {
-        let result =
-            self.bridge
-                .get_half_message(message_queue.queue_id, offset, Self::PULL_MSG_RETRY_NUMBER);
+        // Java: store 关停时 getHalfMessage 回 null → getHalfMsg NPE；
+        // 此处按"本轮无半消息"处理（NO_MESSAGE_IN_QUEUE，进度不变）。
+        let Some(result) = self
+            .bridge
+            .get_half_message(message_queue.queue_id, offset, Self::PULL_MSG_RETRY_NUMBER)
+        else {
+            return GetResult {
+                msg: None,
+                pull_status: GetMessageStatus::NoMessageInQueue,
+                next_begin_offset: offset,
+            };
+        };
         GetResult {
             msg: result.msg_found_list.first().cloned(),
             pull_status: result.status,
@@ -1734,10 +1753,10 @@ mod tests {
         let r = svc.prepare_message(prepared_inner("RealTopic", 3, "PG"));
         assert_eq!(r.status, PutMessageStatus::Ok);
 
-        let half = store.get_message(build_half_topic(), 0, 0, 10);
+        let half = store.get_message(build_half_topic(), 0, 0, 10).expect("store readable in test");
         assert_eq!(half.status, GetMessageStatus::Found);
         assert_eq!(half.msg_found_list.len(), 1);
-        let real = store.get_message("RealTopic", 3, 0, 10);
+        let real = store.get_message("RealTopic", 3, 0, 10).expect("store readable in test");
         assert_eq!(real.status, GetMessageStatus::NoMessageInQueue);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1751,7 +1770,7 @@ mod tests {
         let r = store.put_message(&mut inner);
         assert_eq!(r.status, PutMessageStatus::Ok);
         store.dispatch_commit_log();
-        let half = store.get_message(build_half_topic(), 0, 0, 10);
+        let half = store.get_message(build_half_topic(), 0, 0, 10).expect("store readable in test");
         assert_eq!(half.status, GetMessageStatus::Found);
         assert_eq!(
             half.msg_found_list[0]
@@ -1793,12 +1812,12 @@ mod tests {
         assert!(svc.delete_prepare_message(&half_msg));
 
         // 真实 topic 可拉 + op 墓碑存在
-        let real = store.get_message("OrderTopic", 2, 0, 10);
+        let real = store.get_message("OrderTopic", 2, 0, 10).expect("store readable in test");
         assert_eq!(real.status, GetMessageStatus::Found);
         assert_eq!(real.msg_found_list[0].message.body, b"txn-body");
         // Java: opQueue 与 half 同 brokerName/queueId（half 改写后恒 queueId=0），
         // 故 op 墓碑落在 op topic queue 0，body=half queueOffset("0")
-        let ops = store.get_message(build_op_topic(), 0, 0, 10);
+        let ops = store.get_message(build_op_topic(), 0, 0, 10).expect("store readable in test");
         assert_eq!(ops.status, GetMessageStatus::Found);
         assert_eq!(ops.msg_found_list[0].message.body, b"0");
         let _ = std::fs::remove_dir_all(dir);
@@ -1825,10 +1844,10 @@ mod tests {
         assert!(op.is_success());
         assert!(svc.delete_prepare_message(&op.prepare_message.clone().unwrap()));
 
-        let real = store.get_message("PayTopic", 1, 0, 10);
+        let real = store.get_message("PayTopic", 1, 0, 10).expect("store readable in test");
         assert_eq!(real.status, GetMessageStatus::NoMessageInQueue);
         // Java: opQueue 镜像 half 队列（恒 queueId=0），与原业务 queueId 无关
-        let ops = store.get_message(build_op_topic(), 0, 0, 10);
+        let ops = store.get_message(build_op_topic(), 0, 0, 10).expect("store readable in test");
         assert_eq!(ops.status, GetMessageStatus::Found);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1880,6 +1899,26 @@ mod tests {
         // -1 < mini(0) → doneOp 记录该 op 自身的 queueOffset
         assert_eq!(done, vec![0]);
         assert_eq!(outcome.next_begin_offset, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 关停 store → half/op 拉取回 None（Java: store 关停时 `getMessage`
+    /// 回 null，`DefaultMessageStore#getMessage` 526-534 行）：
+    /// `get_half_message`/`get_op_message` 透传 None；
+    /// `fill_op_remove_map` 按"空 op 拉取"处理（进度不变、无消息），不 panic。
+    #[test]
+    fn none_paths_when_store_shutdown() {
+        let (store, dir) = test_store("shutdown_none");
+        let svc = TransactionalMessageService::new(store.clone(), "broker-a");
+        store.shutdown();
+        assert!(svc.bridge.get_half_message(0, 0, 32).is_none());
+        assert!(svc.bridge.get_op_message(0, 0, 32).is_none());
+        let mut remove_map = HashMap::new();
+        let mut done = Vec::new();
+        let outcome = svc.fill_op_remove_map(&mut remove_map, &mut done, 0, 0, 0);
+        assert_eq!(outcome.next_begin_offset, 0);
+        assert!(outcome.msgs.is_empty());
+        assert!(remove_map.is_empty() && done.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1963,7 +2002,7 @@ mod tests {
         // 原半消息消费（0→1）+ 重排副本落 half 队列（共 2 条）
         let half_mq = MessageQueue::new(build_half_topic(), "broker-a", 0);
         assert_eq!(svc.bridge.fetch_consume_offset(&half_mq), 1);
-        let half = store.get_message(build_half_topic(), 0, 0, 10);
+        let half = store.get_message(build_half_topic(), 0, 0, 10).expect("store readable in test");
         assert_eq!(half.msg_found_list.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2020,7 +2059,7 @@ mod tests {
         // 落盘字节同样无 TRAN_MSG（bytes_props 与属性表一致）
         let send = svc.bridge.put_message_return_result(restored);
         assert_eq!(send.status, PutMessageStatus::Ok);
-        let real = store.get_message("GoldTopic", 7, 0, 10);
+        let real = store.get_message("GoldTopic", 7, 0, 10).expect("store readable in test");
         assert_eq!(real.status, GetMessageStatus::Found);
         assert!(!real.msg_found_list[0]
             .message
@@ -2042,10 +2081,10 @@ mod tests {
         assert_eq!(r.queue_offset, 0);
         store.dispatch_commit_log();
         // 未分发：原 topic 拉不到
-        let real = store.get_message("SoloTopic", 0, 0, 10);
+        let real = store.get_message("SoloTopic", 0, 0, 10).expect("store readable in test");
         assert_eq!(real.status, GetMessageStatus::NoMessageInQueue);
         // 未改写：half topic 无此消息
-        let half = store.get_message(build_half_topic(), 0, 0, 10);
+        let half = store.get_message(build_half_topic(), 0, 0, 10).expect("store readable in test");
         assert_ne!(half.status, GetMessageStatus::Found);
         // 但 CommitLog 存有原文且 queueOffset=0
         let stored = store.commit_log.get_message(r.wrote_offset).unwrap();
@@ -2063,7 +2102,7 @@ mod tests {
         assert_eq!(put.status, PutMessageStatus::Ok);
         let half = svc.get_half_message_by_offset(put.wrote_offset);
         assert!(svc.delete_prepare_message(&half.prepare_message.clone().unwrap()));
-        let ops = store.get_message(build_op_topic(), 0, 0, 10);
+        let ops = store.get_message(build_op_topic(), 0, 0, 10).expect("store readable in test");
         assert_eq!(ops.status, GetMessageStatus::Found);
         let op = &ops.msg_found_list[0];
         assert_eq!(op.message.body, b"0");

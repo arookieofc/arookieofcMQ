@@ -190,6 +190,58 @@ impl MappedFileQueue {
             .store(next, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Java: `MappedFileQueue#deleteExpiredFileByOffset(long offset, int unitSize)`
+    ///（MappedFileQueue.java:396-437）—— ConsumeQueue 过期删除的底层：
+    /// 逐文件（末文件除外）读**尾单元**（`mappedFileSize - unitSize` 处）的
+    /// 首个 i64 `maxOffsetInLogicQueue`，`< offset` 即整文件过期 → 删盘 + 移除；
+    /// 首个不满足即停（Java 428-430 `break`），返回删除文件数。
+    /// 注意：该 i64 是 CQ 单元首槽的 **commitLog 物理偏移**
+    /// （ConsumeQueue.java:433-437 `putLong(offset)/putInt(size)/putLong(tagsCode)`，
+    /// 首槽即 `request.getCommitLogOffset()`），与之比较的 `offset` 亦为
+    /// commitLog 物理最小位点（`CleanConsumeQueueService` 取
+    /// `commitLog.getMinOffset()`，DefaultMessageStore.java:1811），
+    /// 并非逻辑 queueOffset。变量名 `maxOffsetInLogicQueue` 为 Java 原名，
+    /// 语义实为"该 CQ 文件尾单元指向的最大物理位点"。
+    /// 偏差：Java 另处理"hanged 文件"（`!mappedFile.isAvailable()` 直接删）；
+    /// std-only 无 mmap 清理失败态，`MappedFile` 恒可用，该分支省略。
+    /// 读尾单元失败（空文件）同样 `break`（Java 420-422 `warn + break`）。
+    pub fn delete_expired_file_by_offset(&self, offset: i64, unit_size: usize) -> i32 {
+        use crate::common::message::get_i64;
+        let files = self.get_files();
+        if files.is_empty() {
+            return 0;
+        }
+        let last = files.len() - 1; // Java: mfsLength = mfs.length - 1，末文件保留
+        let mut delete_count = 0i32;
+        let mut doomed: Vec<std::sync::Arc<MappedFile>> = Vec::new();
+        for f in files.iter().take(last) {
+            let tail = match f.read_bytes(f.file_size() - unit_size, unit_size) {
+                Ok(b) => b,
+                Err(_) => break,
+            };
+            // 尾单元首个 i64 即该文件尾单元指向的最大 commitLog 物理偏移
+            //（CQ 单元首槽，见上注记；CQ 单元/CQExt 无此布局时
+            // 调用方保证只传 CQ 队列；此处按 Java 直接取 long）。
+            let max_offset_in_file = get_i64(&tail, 0);
+            if max_offset_in_file < offset {
+                f.destroy();
+                doomed.push(f.clone());
+                delete_count += 1;
+            } else {
+                break;
+            }
+        }
+        if !doomed.is_empty() {
+            let mut kept = self.files.write().unwrap();
+            kept.retain(|f| {
+                !doomed
+                    .iter()
+                    .any(|d| std::sync::Arc::ptr_eq(d, f))
+            });
+        }
+        delete_count
+    }
+
     /// Java: load() —— 启动时从目录加载既有文件。
     ///
     /// Java 版对不存在的目录返回 true（空队列合法，后续写入时按需创建），
@@ -325,6 +377,47 @@ mod tests {
         // getFirstMappedFile
         assert_eq!(queue.get_first_mapped_file().unwrap().file_from_offset, 0);
         assert!(empty.get_first_mapped_file().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java MappedFileQueue#deleteExpiredFileByOffset 396-436 行：
+    /// 逐文件（末文件除外）读尾单元首个 long，< offset 即整文件过期；
+    /// 首个不满足即停；空文件读尾失败同样停。
+    #[test]
+    fn delete_expired_file_by_offset_drops_old_files() {
+        use crate::common::message::get_i64;
+        let dir = tmp_dir("expire");
+        // 单元 20B：首 8B 为比较用的 long，余 12B 填充
+        let unit = |v: i64| {
+            let mut u = vec![0u8; 20];
+            u[..8].copy_from_slice(&v.to_be_bytes());
+            u
+        };
+        let queue = MappedFileQueue::new(&dir, 40);
+        let f0 = queue.get_last_mapped_file_by_offset(0, true).unwrap();
+        assert!(f0.append(&unit(0)));
+        assert!(f0.append(&unit(5)));
+        assert!(f0.is_full());
+        let f1 = queue.get_last_mapped_file_by_offset(40, true).unwrap();
+        assert!(f1.append(&unit(10)));
+        assert!(f1.append(&unit(15)));
+        assert!(f1.is_full());
+        let f2 = queue.get_last_mapped_file_by_offset(80, true).unwrap();
+        assert!(f2.append(&unit(20)));
+        assert_eq!(queue.get_files().len(), 3);
+
+        // f0 尾=5 < 10 → 删；f1 尾=15 → 停；末文件恒保留
+        assert_eq!(queue.delete_expired_file_by_offset(10, 20), 1);
+        assert_eq!(queue.get_files().len(), 2);
+        // 读回确认尾单元语义：首个 long 即比较水位
+        let tail = queue.get_files()[0].read_bytes(20, 20).unwrap();
+        assert_eq!(get_i64(&tail, 0), 15);
+        // 更大下界 → f1（尾=15 < 100）亦删，仅剩末文件
+        assert_eq!(queue.delete_expired_file_by_offset(100, 20), 1);
+        assert_eq!(queue.get_files().len(), 1);
+        // 空队列 → 0
+        let empty = MappedFileQueue::new(tmp_dir("expire_empty"), 40);
+        assert_eq!(empty.delete_expired_file_by_offset(10, 20), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }
