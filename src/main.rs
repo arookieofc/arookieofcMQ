@@ -24,7 +24,8 @@ use arookieofcMQ::broker::client_manager::{
 };
 use arookieofcMQ::broker::outer_api::BrokerOuterAPI;
 use arookieofcMQ::broker::processor::{
-    pull_message_processor, send_message_processor, BrokerRequestContext,
+    end_transaction_processor, pull_message_processor, send_message_processor,
+    BrokerRequestContext,
 };
 use arookieofcMQ::client::mq_client_api::MQClientAPIImpl;
 use arookieofcMQ::namesrv::processor::{
@@ -76,12 +77,15 @@ fn main() {
         mapped_file_size_commit_log: 1024 * 1024,
         mapped_file_size_consume_queue: 32,
         max_message_size: 1024 * 1024 * 4, // Java: MessageStoreConfig 默认 4MB
+        file_reserved_time: 72, // Java: MessageStoreConfig.fileReservedTime 默认 72 小时
         store_path_root_dir: store_dir.into(),
     };
     let mut store = DefaultMessageStore::new(config);
     store.load().expect("message store 加载失败");
     let ctx = Arc::new(BrokerRequestContext {
         message_store: Arc::new(store),
+        // Java: BrokerConfig#rejectTransactionMessage 默认 false
+        reject_transaction_message: false,
     });
 
     let broker = RemotingServer::bind("127.0.0.1:10911").expect("端口 10911 绑定失败");
@@ -94,6 +98,12 @@ fn main() {
         let pull_ctx = ctx.clone();
         broker.register_processor(RequestCode::PullMessage, Arc::new(move |req| {
             pull_message_processor(&pull_ctx, req)
+        }));
+        // Java: BrokerController#616 registerProcessor(END_TRANSACTION,
+        //       new EndTransactionProcessor(this), endTransactionExecutor)
+        let end_ctx = ctx.clone();
+        broker.register_processor(RequestCode::EndTransaction, Arc::new(move |req| {
+            end_transaction_processor(&end_ctx, req)
         }));
         // Java: brokerController 注册 ClientManageProcessor(HEART_BEAT/
         //       UNREGISTER_CLIENT) 与 ConsumerManageProcessor(

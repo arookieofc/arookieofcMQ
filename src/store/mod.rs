@@ -17,6 +17,7 @@ pub mod default_message_store;
 pub mod mapped_file;
 pub mod mapped_file_queue;
 pub mod schedule;
+pub mod transaction;
 
 pub use commit_log::*;
 pub use consume_queue::*;

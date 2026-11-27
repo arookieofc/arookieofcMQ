@@ -119,7 +119,11 @@ pub enum RequestCode {
     UpdateConsumerOffset = 15,
     HeartBeat = 34,
     UnregisterClient = 35,
+    /// Java: `RequestCode#END_TRANSACTION` = 37（producer 提交/回滚半消息，一最大 oneway）
+    EndTransaction = 37,
     GetConsumerListByGroup = 38,
+    /// Java: `RequestCode#CHECK_TRANSACTION_STATE` = 39（broker → producer 回查方向）
+    CheckTransactionState = 39,
     RegisterBroker = 103,
     UnregisterBroker = 104,
     GetTopicRouteInfo = 105,
@@ -142,7 +146,9 @@ impl RequestCode {
             15 => Some(RequestCode::UpdateConsumerOffset),
             34 => Some(RequestCode::HeartBeat),
             35 => Some(RequestCode::UnregisterClient),
+            37 => Some(RequestCode::EndTransaction),
             38 => Some(RequestCode::GetConsumerListByGroup),
+            39 => Some(RequestCode::CheckTransactionState),
             103 => Some(RequestCode::RegisterBroker),
             104 => Some(RequestCode::UnregisterBroker),
             105 => Some(RequestCode::GetTopicRouteInfo),
@@ -168,6 +174,9 @@ pub enum ResponseCode {
     FlushDiskTimeout = 10,
     SlaveNotAvailable = 11,
     MessageIllegal = 13,
+    /// Java: `ResponseCode#SERVICE_NOT_AVAILABLE` = 14
+    ///（`EndTransactionProcessor#sendFinalMessage` 的 putMessage 映射出口）
+    ServiceNotAvailable = 14,
     TopicNotExist = 17,
     /// Java: NO_PERMISSION —— isNotAllowedSendTopic 拒发
     NoPermission = 16,
@@ -305,8 +314,14 @@ mod tests {
         assert_eq!(ResponseCode::TopicNotExist as i32, 17);
         assert_eq!(ResponseCode::NoMessage as i32, 208, "Java 原文 NO_MESSAGE=208（旧值 19 是偏差）");
         assert_eq!(ResponseCode::MessageIllegal as i32, 13, "Java 原文 MESSAGE_ILLEGAL=13（旧值 12 是偏差）");
+        assert_eq!(ResponseCode::ServiceNotAvailable as i32, 14);
+        assert_eq!(RequestCode::EndTransaction as i32, 37, "Java 原文 END_TRANSACTION=37");
+        assert_eq!(RequestCode::CheckTransactionState as i32, 39);
+        assert_eq!(RequestCode::from_i32(37), Some(RequestCode::EndTransaction));
+        assert_eq!(RequestCode::from_i32(39), Some(RequestCode::CheckTransactionState));
         // RemotingSysResponseCode 4.9.2: SUCCESS=0, SYSTEM_ERROR=1, SYSTEM_BUSY=2,
-        // REQUEST_CODE_NOT_SUPPORTED=3
+        // REQUEST_CODE_NOT_SUPPORTED=3；RequestCode 4.9.2: END_TRANSACTION=37,
+        // CHECK_TRANSACTION_STATE=39（均为事务链路码，数值逐一核对原文）
         assert_eq!(ResponseCode::SystemError as i32, 1);
         assert_eq!(ResponseCode::SystemBusy as i32, 2);
         assert_eq!(

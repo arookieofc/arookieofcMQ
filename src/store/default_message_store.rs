@@ -21,7 +21,7 @@ use super::consume_queue::ConsumeQueue;
 use super::schedule::{
     delay_level_to_queue_id, DeliverOnceOutcome, ScheduleMessageService,
 };
-use crate::common::message::{MessageDecoder, MessageExt, MessageExtBrokerInner};
+use crate::common::message::{message_sys_flag, MessageDecoder, MessageExt, MessageExtBrokerInner};
 
 // ---------------------------------------------------------------------------
 // GetMessageStatus —— 对齐 org.apache.rocketmq.store.GetMessageStatus
@@ -200,7 +200,20 @@ impl DefaultMessageStore {
                     Err(_) => break,
                 };
                 if let Some(msg) = MessageDecoder::decode(&raw) {
-                    // Java: DispatchRequest#tagsCode —— tag 字符串哈希
+                    // Java: CommitLogDispatcherBuildConsumeQueue#dispatch
+                    // （DefaultMessageStore 1552-1567 行）：
+                    //   switch (getTransactionValue(sysFlag)) {
+                    //     case NOT/COMMIT: buildConsumeQueue(request); break;
+                    //     case PREPARED/ROLLBACK: break;  // 不建消费队列
+                    //   }
+                    // 半/op 消息落盘时 sysFlag 已为 NOT（bridge 改写），不受影响。
+                    let tran_type = message_sys_flag::get_transaction_value(msg.sys_flag);
+                    if tran_type == message_sys_flag::TRANSACTION_PREPARED_TYPE
+                        || tran_type == message_sys_flag::TRANSACTION_ROLLBACK_TYPE
+                    {
+                        in_file += len;
+                        continue;
+                    }
                     // （与 MessageExtBrokerInner#tagsCode 同源；无 TAGS 属性时为 0）。
                     // 索引单元第 3 个字段是 TAGSCODE_HASH，不是 queueOffset。
                     let mut tags_code = msg
