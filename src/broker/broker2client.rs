@@ -17,6 +17,7 @@
 //! 监听地址（`ClientRemotingProcessor` 所在），回查时现建 TCP 短连
 //! `invokeOneway`，用完即关（`RemotingClient::connect` + `invoke_oneway`）。
 
+use crate::broker::client_manager::NotifySender;
 use crate::common::message::{MessageDecoder, MessageExt, MessageExtBrokerInner};
 use crate::remoting::command::{RemotingCommand, RequestCode};
 use crate::remoting::net::RemotingClient;
@@ -125,6 +126,46 @@ impl<S: CheckSender> Broker2Client<S> {
                 e,
             );
         }
+    }
+
+    /// Java: `Broker2Client#notifyConsumerIdsChanged(Channel channel, String consumerGroup)`
+    /// （84-102 行）—— membership 变更后逐 channel 下推，消费端收到即刻 rebalance：
+    /// - 85-88 行：`consumerGroup == null` → `log.error("... consumerGroup is null")` 直接返回；
+    /// - 90-93 行：`NotifyConsumerIdsChangedRequestHeader{consumerGroup}` +
+    ///   `createRequestCommand(NOTIFY_CONSUMER_IDS_CHANGED = 40, header)`；
+    /// - 95-100 行：`invokeOneway(channel, request, 10)`，异常吞掉记 error。
+    ///
+    /// 线格式结论（逐行核对原文所得）：**该请求无 body**——方法全程未调用 `setBody`，
+    /// 头仅 `consumerGroup` 一个 ext 字段；本移植 `body=None`、ext `consumerGroup=group`。
+    ///
+    /// Rust 偏差注：`&str` 无 null，空串 group 视为 null 等价物（记 error 后返回，
+    /// 不发包；Java 对空串会照发——此处把空串判为调用方 bug，见上）。
+    pub fn notify_consumer_ids_changed(&self, group: &str, channel_addr: &str) {
+        if group.is_empty() {
+            eprintln!("notifyConsumerIdsChanged consumerGroup is null");
+            return;
+        }
+        // Java 90-93 行：header{consumerGroup} + code 40，无 body
+        let mut request = RemotingCommand::create_request(RequestCode::NotifyConsumerIdsChanged);
+        request.set_ext_field("consumerGroup", group);
+        // Java 95-100 行：try invokeOneway … catch (Exception e) log.error
+        if let Err(e) = self.sender.invoke_check_oneway(channel_addr, request) {
+            eprintln!(
+                "notifyConsumerIdsChanged exception. group={}, error={}",
+                group, e,
+            );
+        }
+    }
+}
+
+/// Java: `ConsumerIdsChangeListener#handle(CHANGE, …)` → `DefaultConsumerIdsChangeListener`
+/// 逐 channel `broker2Client.notifyConsumerIdsChanged(chl, group)`——`Broker2Client`
+/// 对该 `NotifySender`（client_manager.rs 定义）钩子的生产实现，
+/// 把 trait 调用转给上面的 inherent 方法（`Self::…` 路径优先解析 inherent，
+/// 此处写全路径以避免 trait/方法同名递归歧义）。
+impl<S: CheckSender> NotifySender for Broker2Client<S> {
+    fn notify_consumer_ids_changed(&self, group: &str, channel_addr: &str) {
+        Broker2Client::<S>::notify_consumer_ids_changed(self, group, channel_addr)
     }
 }
 
@@ -238,6 +279,41 @@ mod tests {
         let client = Broker2Client::with_sender(sender);
         let header = CheckTransactionStateRequestHeader::new(7, 12345, "m", "m", "o");
         client.check_producer_transaction_state("PID_TXN", "127.0.0.1:9", &header, &test_msg());
+    }
+
+    /// Java: `notifyConsumerIdsChanged`（84-102 行）线格式：code=40 +
+    /// ext `consumerGroup` + **无 body**（原文全程无 setBody）。
+    #[test]
+    fn notify_request_wire_format_no_body() {
+        let sender = std::sync::Arc::new(FakeCheckSender::new());
+        let client = Broker2Client::with_sender(sender.clone());
+        client.notify_consumer_ids_changed("group-a", "127.0.0.1:20111");
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let (addr, req) = &sent[0];
+        assert_eq!(addr, "127.0.0.1:20111");
+        assert_eq!(req.code, RequestCode::NotifyConsumerIdsChanged as i32);
+        assert_eq!(req.code, 40);
+        assert_eq!(req.get_ext_field("consumerGroup"), Some("group-a"));
+        assert!(req.body.is_none(), "notify 请求无 body（Java 原文无 setBody）");
+    }
+
+    /// Java 85-88 行 null-group 守卫：空串（Rust 的 null 等价物）记 error 后直接返回，不发包。
+    #[test]
+    fn notify_empty_group_guarded() {
+        let sender = std::sync::Arc::new(FakeCheckSender::new());
+        let client = Broker2Client::with_sender(sender.clone());
+        client.notify_consumer_ids_changed("", "127.0.0.1:20111");
+        assert!(sender.sent.lock().unwrap().is_empty());
+    }
+
+    /// notify 发送失败同样吞掉（Java 98-100 行 catch + log.error）。
+    #[test]
+    fn notify_send_failure_is_swallowed() {
+        let sender = FakeCheckSender::new();
+        *sender.fail_with.lock().unwrap() = Some("connection refused".to_string());
+        let client = Broker2Client::with_sender(sender);
+        client.notify_consumer_ids_changed("group-a", "127.0.0.1:9");
     }
 
     /// `create_message_id` 字节拼法：127.0.0.1:10911 + offset 12345。

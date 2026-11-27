@@ -252,12 +252,66 @@ impl MQClientAPIImpl {
         Ok(())
     }
 
-    /// Java: `MQClientAPIImpl#heartbeat`（客户端心跳，维持 broker 会话）
+    /// Java: `MQClientAPIImpl#queryConsumerOffset(addr, QueryConsumerOffsetRequestHeader, timeout)`
+    /// （957-979 行）
     ///
-    /// HeartbeatData: clientId / producerData / consumerData
-    pub fn heartbeat(&self, client_id: &str) -> Result<(), String> {
+    /// QueryConsumerOffsetRequestHeader: consumerGroup/topic/queueId（@CFNotNull，
+    /// 见 `common/protocol/header/QueryConsumerOffsetRequestHeader.java`）。
+    /// - SUCCESS → QueryConsumerOffsetResponseHeader{offset}（broker 经 extFields
+    ///   "offset" 回传，见 `ConsumerManageProcessor#queryConsumerOffset`）→ Some(offset)
+    /// - QUERY_NOT_FOUND → None（Java throw MQBrokerException，broker remark
+    ///   `"Not found, V3_0_6_SNAPSHOT maybe this group consumer boot first"`，
+    ///   见 `src/broker/client_manager.rs consumer_manage_processor` 首启语义）
+    /// - 其他码 → Err（Java throw MQBrokerException(code, remark)）
+    pub fn query_consumer_offset(
+        &self,
+        group: &str,
+        topic: &str,
+        queue_id: i32,
+    ) -> Result<Option<i64>, String> {
+        // Java: createRequestCommand(QUERY_CONSUMER_OFFSET, requestHeader)
+        let mut request = RemotingCommand::create_request(RequestCode::QueryConsumerOffset);
+        request.set_ext_field("consumerGroup", group);
+        request.set_ext_field("topic", topic);
+        request.set_ext_field("queueId", &queue_id.to_string());
+
+        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        // Java: switch (response.getCode()) { case SUCCESS → decode offset; default → throw }
+        match response.code {
+            c if c == ResponseCode::Success as i32 => {
+                match response
+                    .get_ext_field("offset")
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    Some(offset) => Ok(Some(offset)),
+                    None => Err(format!(
+                        "query consumer offset succeeded but offset missing/invalid, remark: {:?}",
+                        response.remark
+                    )),
+                }
+            }
+            c if c == ResponseCode::QueryNotFound as i32 => Ok(None),
+            c => Err(format!(
+                "query consumer offset failed, code={}, remark={:?}",
+                c, response.remark
+            )),
+        }
+    }
+
+    /// Java: `MQClientAPIImpl#sendHearbeat(addr, HeartbeatData, timeout)`（1015-1033 行）
+    ///
+    /// Java 以 null 自定义头建帧（HEART_BEAT 无 header 类），
+    /// `HeartbeatData.encode()` 的字节为 body（`request.setBody(heartbeatData.encode())`）。
+    /// std-only 版 broker 心跳处理器（`ClientManageProcessor#heartBeat`）读 extFields
+    /// clientId/consumerGroup/producerGroup（不解析 body JSON，Task C 偏差），故此处
+    /// 在发送 body 字节的同时保留 clientId + clientAddr ext（clientAddr 取值即 clientId：
+    /// std-only 无 Netty 常驻 channel，以 clientId 为会话键，见 broker::client_manager）。
+    pub fn heartbeat(&self, client_id: &str, heartbeat_body_json: &str) -> Result<(), String> {
+        // Java: createRequestCommand(HEART_BEAT, null) + setBody(heartbeatData.encode())
         let mut request = RemotingCommand::create_request(RequestCode::HeartBeat);
         request.set_ext_field("clientId", client_id);
+        request.set_ext_field("clientAddr", client_id);
+        request.body = Some(heartbeat_body_json.as_bytes().to_vec());
         let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!("heartbeat failed, code={}", response.code));
@@ -571,5 +625,96 @@ mod tests {    use super::*;
         assert_eq!(cmd.get_ext_field("transactionId"), Some("tx-1"));
         assert_eq!(cmd.get_ext_field("msgId"), Some("msg-1"));
         assert_eq!(cmd.remark.as_deref(), Some("r"));
+    }
+
+    /// Task D: query_consumer_offset 对 fake broker 的往返 ——
+    /// Java `MQClientAPIImpl#queryConsumerOffset`（957-979 行）+ broker
+    /// `ConsumerManageProcessor#queryConsumerOffset`（offset 经 extFields "offset"，
+    /// 无记录 QUERY_NOT_FOUND + "V3_0_6_SNAPSHOT" remark，见 client_manager.rs）。
+    #[test]
+    fn query_consumer_offset_round_trip() {
+        let captured: Arc<Mutex<Vec<RemotingCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let cloned = Arc::clone(&captured);
+        let server = Arc::new(RemotingServer::bind("127.0.0.1:0").unwrap());
+        let addr = server.local_addr().unwrap().to_string();
+        server.register_processor(
+            RequestCode::QueryConsumerOffset,
+            Arc::new(move |cmd: &RemotingCommand| {
+                cloned.lock().unwrap().push(cmd.clone());
+                // queueId=0 有进度 → SUCCESS + offset；其余 → QUERY_NOT_FOUND
+                if cmd.get_ext_field("queueId") == Some("0") {
+                    let mut resp =
+                        RemotingCommand::create_response(ResponseCode::Success, cmd.opaque);
+                    resp.set_ext_field("offset", "12345");
+                    resp
+                } else {
+                    let mut resp =
+                        RemotingCommand::create_response(ResponseCode::QueryNotFound, cmd.opaque);
+                    resp.remark = Some(
+                        "Not found, V3_0_6_SNAPSHOT maybe this group consumer boot first".into(),
+                    );
+                    resp
+                }
+            }),
+        );
+        std::thread::spawn(move || {
+            server.run();
+        });
+
+        let api = MQClientAPIImpl::new(&addr).expect("connect must succeed");
+        // Java: QueryConsumerOffsetRequestHeader{consumerGroup, topic, queueId}
+        assert_eq!(
+            api.query_consumer_offset("group-a", "TopicTest", 0)
+                .expect("query must succeed"),
+            Some(12345)
+        );
+        assert_eq!(
+            api.query_consumer_offset("group-a", "TopicTest", 7)
+                .expect("not-found must map to None"),
+            None
+        );
+        let got = captured.lock().unwrap();
+        assert_eq!(got.len(), 2, "two QUERY_CONSUMER_OFFSET frames expected");
+        for cmd in got.iter() {
+            assert_eq!(cmd.code, RequestCode::QueryConsumerOffset as i32);
+            assert_eq!(cmd.code, 14);
+            assert_eq!(cmd.get_ext_field("consumerGroup"), Some("group-a"));
+            assert_eq!(cmd.get_ext_field("topic"), Some("TopicTest"));
+        }
+    }
+
+    /// Task D: heartbeat 以 body 字节发送 HeartbeatData JSON
+    /// （Java `sendHearbeat` 1015-1033 行：null header + setBody(encode)），
+    /// 同时保留 clientId + clientAddr ext（broker Task C 偏差：heartBeat 读 extFields）。
+    #[test]
+    fn heartbeat_sends_body_bytes() {
+        let captured: Arc<Mutex<Vec<RemotingCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let cloned = Arc::clone(&captured);
+        let server = Arc::new(RemotingServer::bind("127.0.0.1:0").unwrap());
+        let addr = server.local_addr().unwrap().to_string();
+        server.register_processor(
+            RequestCode::HeartBeat,
+            Arc::new(move |cmd: &RemotingCommand| {
+                cloned.lock().unwrap().push(cmd.clone());
+                RemotingCommand::create_response(ResponseCode::Success, cmd.opaque)
+            }),
+        );
+        std::thread::spawn(move || {
+            server.run();
+        });
+
+        let api = MQClientAPIImpl::new(&addr).expect("connect must succeed");
+        let body = r#"{"clientId":"c1","producerData":[],"consumerData":[]}"#;
+        api.heartbeat("c1", body).expect("heartbeat must succeed");
+
+        let got = captured.lock().unwrap();
+        assert_eq!(got.len(), 1, "server must capture exactly one HEART_BEAT frame");
+        let cmd = &got[0];
+        // Java: RequestCode.HEART_BEAT = 34
+        assert_eq!(cmd.code, RequestCode::HeartBeat as i32);
+        assert_eq!(cmd.code, 34);
+        assert_eq!(cmd.get_ext_field("clientId"), Some("c1"));
+        assert_eq!(cmd.get_ext_field("clientAddr"), Some("c1"));
+        assert_eq!(cmd.body.as_deref(), Some(body.as_bytes()));
     }
 }

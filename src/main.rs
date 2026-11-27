@@ -138,6 +138,11 @@ fn main() {
         //       UNREGISTER_CLIENT) 与 ConsumerManageProcessor(
         //       GET_CONSUMER_LIST_BY_GROUP / UPDATE/QUERY_CONSUMER_OFFSET)
         let client_ctx = Arc::new(ClientManageContext::new());
+        // Java: DefaultConsumerIdsChangeListener（.changed-notify 出口；装配即按
+        // brokerConfig.isNotifyConsumerIdsChangedEnable=true 处理，未装配则静默跳过）
+        client_ctx.set_notify_sender(Arc::new(
+            arookieofcMQ::broker::broker2client::Broker2Client::new(),
+        ));
         let cc = client_ctx.clone();
         broker.register_processor(RequestCode::HeartBeat, Arc::new(move |req| {
             client_manage_processor(&cc, req)
@@ -477,6 +482,99 @@ fn main() {
     assert_eq!(tx_resp.code, ResponseCode::Success as i32);
     assert_eq!(tx_resp.get_ext_field("msgCount"), Some("1"));
     println!("✅ 回查提交 → TopicTxTest/queueId=0 可拉取 msgCount=1");
+
+    // ---- 消费者会话面端到端（Java: MQClientInstance.sendHeartbeatToAllBrokerWithLock
+    //      → ClientManageProcessor#heartBeat → changed → notifyConsumerIdsChanged(40)
+    //      → ClientRemotingProcessor#notifyConsumerIdsChanged → rebalance；
+    //      位点经 RemoteBrokerOffsetStore → UPDATE/QUERY_CONSUMER_OFFSET）----
+    println!("\n=== 消费者会话面：心跳注册 → 位点远端存取 → 订阅变更下发 ===");
+    // 心跳体装配（Java: HeartbeatData.encode()；B 产物 `heartbeat_data` 全族 codec）
+    fn demo_heartbeat_body(client_id: &str, group: &str, topics: &[&str]) -> Vec<u8> {
+        use arookieofcMQ::common::heartbeat_data::{
+            ConsumerData, HeartbeatData, ProducerData, SubscriptionData,
+        };
+        let mut hb = HeartbeatData::new();
+        hb.client_id = Some(client_id.to_string());
+        let mut consumer = ConsumerData::new();
+        consumer.group_name = Some(group.to_string());
+        for t in topics {
+            let mut sd = SubscriptionData::new();
+            sd.topic = Some(t.to_string());
+            sd.sub_string = Some("*".to_string());
+            consumer.subscription_data_set.push(sd);
+        }
+        hb.consumer_data_set.push(consumer);
+        let mut producer = ProducerData::new();
+        producer.group_name = Some("PID_DEMO".to_string());
+        hb.producer_data_set.push(producer);
+        hb.to_json_bytes()
+    }
+    let hb_client = "127.0.0.1@DEMO";
+    // client 回查服务同时承担 40 下发接收（Java: 同一 ClientRemotingProcessor 三码分发）
+    let rebalanced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let flag = rebalanced.clone();
+        check_proc.set_on_rebalance(Arc::new(move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let p = check_proc.clone();
+        client_39.register_processor(RequestCode::NotifyConsumerIdsChanged, p.as_processor());
+    }
+    // ① 心跳注册（body 路径；clientAddr 供应通道地址，对齐无 channel 的偏差注记）
+    let mut hb_req = RemotingCommand::create_request(RequestCode::HeartBeat);
+    hb_req.body = Some(demo_heartbeat_body(hb_client, "CID_DEMO", &["TopicTest"]));
+    hb_req.set_ext_field("clientId", hb_client);
+    hb_req.set_ext_field("clientAddr", &client_39_addr);
+    let hb_resp = client.invoke_sync(hb_req).expect("心跳发送失败");
+    assert_eq!(hb_resp.code, ResponseCode::Success as i32);
+    println!("💓 心跳 SUCCESS（CID_DEMO/TopicTest 已注册）");
+    // ② 注册可见（Java: ConsumerManager#getConsumerGroupInfo → getConsumerListByGroup）
+    let mut list_req = RemotingCommand::create_request(RequestCode::GetConsumerListByGroup);
+    list_req.set_ext_field("consumerGroup", "CID_DEMO");
+    let list_resp = client.invoke_sync(list_req).expect("查组失败");
+    assert_eq!(list_resp.code, ResponseCode::Success as i32);
+    let members =
+        String::from_utf8_lossy(list_resp.body.as_ref().expect("成员体必须存在")).into_owned();
+    assert!(members.contains(hb_client), "心跳成员必须可见: {}", members);
+    println!("👥 组内成员: {}", members.replace('\n', ","));
+    // ③ 位点远端存取（Java: RemoteBrokerOffsetStore → QUERY/UPDATE_CONSUMER_OFFSET）
+    let query_offset = |client: &arookieofcMQ::remoting::net::RemotingClient| {
+        let mut q = RemotingCommand::create_request(RequestCode::QueryConsumerOffset);
+        q.set_ext_field("consumerGroup", "CID_DEMO");
+        q.set_ext_field("topic", "TopicTest");
+        q.set_ext_field("queueId", "0");
+        let r = client.invoke_sync(q).expect("查位点失败");
+        assert_eq!(r.code, ResponseCode::Success as i32);
+        r.get_ext_field("offset").unwrap_or("").to_string()
+    };
+    assert_eq!(query_offset(&client), "0");
+    let mut up = RemotingCommand::create_request(RequestCode::UpdateConsumerOffset);
+    up.set_ext_field("consumerGroup", "CID_DEMO");
+    up.set_ext_field("topic", "TopicTest");
+    up.set_ext_field("queueId", "0");
+    up.set_ext_field("commitOffset", "2");
+    let up_resp = client.invoke_sync(up).expect("存位点失败");
+    assert_eq!(up_resp.code, ResponseCode::Success as i32);
+    assert_eq!(query_offset(&client), "2");
+    println!("📍 位点远端存取往返: 0 → persist(2) → read(2)");
+    // ④ 订阅变更（新增 topic；同 topic 仅 subVersion 递增会被 4.9.2 updateSubscription
+    //    静默替换而不置 changed，此处对齐该 quirk）→ broker 40 下发 → client 回调
+    let mut hb2 = RemotingCommand::create_request(RequestCode::HeartBeat);
+    hb2.body = Some(demo_heartbeat_body(
+        hb_client,
+        "CID_DEMO",
+        &["TopicTest", "TopicTxTest"],
+    ));
+    hb2.set_ext_field("clientId", hb_client);
+    hb2.set_ext_field("clientAddr", &client_39_addr);
+    let hb2_resp = client.invoke_sync(hb2).expect("变更心跳发送失败");
+    assert_eq!(hb2_resp.code, ResponseCode::Success as i32);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(
+        rebalanced.load(std::sync::atomic::Ordering::SeqCst),
+        "订阅变更必须触发 40 下发与 rebalance 回调"
+    );
+    println!("🔔 订阅变更 → NOTIFY_CONSUMER_IDS_CHANGED(40) → client rebalance 回调已触发");
 
     // ---- 清理（Java: shutdown 钩子; 服务器线程因 accept 循环不返回, 进程直接退出）----
     let _ = std::fs::remove_dir_all(store_dir);
