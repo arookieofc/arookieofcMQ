@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::common::message::MessageDecoder;
+use crate::common::message::{MessageDecoder, BLANK_MAGIC_CODE, MESSAGE_MAGIC_CODE, PHY_MSG_HEADER_SIZE};
 
 // ---------------------------------------------------------------------------
 // AppendMessageStatus —— 对齐 org.apache.rocketmq.store.AppendMessageStatus
@@ -233,19 +233,40 @@ impl MappedFile {
         Ok(buf)
     }
 
-    /// Java: selectMappedBuffer(pos, size) —— 读取并解码一条消息
+    /// Java: selectMappedBuffer(pos, size) —— 读取并解码一条消息。
+    ///
+    /// 对齐 `CommitLog#checkMessageAndReturnSize`（CommitLog.java:269-413）：
+    /// 整条读出后做 `(size, success)` 全量复算（魔数 + totalSize==calMsgLength），
+    /// 任一失败即 None（按损坏丢弃，由 recover 截断；调用方不得把坏条当消息）。
+    /// `BLANK_MAGIC_CODE` → None：文件正常写满的结束标记（Java 280-281 行
+    /// `(0, true)`），不是损坏——recover 凭此切下一文件，读路径凭此停住。
     pub fn read_message(&self, pos: usize) -> Option<crate::common::message::DecodedMessage> {
         let mut file = self.file.lock().unwrap();
         file.seek(SeekFrom::Start(pos as u64)).ok()?;
-        let mut len_buf = [0u8; 4];
-        file.read_exact(&mut len_buf).ok()?;
-        let len = i32::from_be_bytes(len_buf) as usize;
-        if len < crate::common::message::PHY_MSG_HEADER_SIZE || pos + len > self.file_size {
+        let mut head = [0u8; 8];
+        file.read_exact(&mut head).ok()?;
+        let total = i32::from_be_bytes(head[0..4].try_into().ok()?);
+        let magic = i32::from_be_bytes(head[4..8].try_into().ok()?);
+        // Java 277-285 行：BLANK → 文件正常结束；未知魔数 → 失败
+        if magic == BLANK_MAGIC_CODE {
             return None;
         }
-        let mut buf = vec![0u8; len];
+        if magic != MESSAGE_MAGIC_CODE {
+            return None;
+        }
+        if total < PHY_MSG_HEADER_SIZE as i32 || pos + total as usize > self.file_size {
+            return None;
+        }
+        let total = total as usize;
+        let mut buf = vec![0u8; total];
         file.seek(SeekFrom::Start(pos as u64)).ok()?;
         file.read_exact(&mut buf).ok()?;
+        drop(file);
+        // Java 382-393 行：totalSize 必须等于复算长度，否则 (totalSize, false) → 丢弃
+        let (size, ok) = super::commit_log::check_message_and_return_size(&buf);
+        if !ok || size != total as i64 {
+            return None;
+        }
         MessageDecoder::decode(&buf)
     }
 

@@ -13,7 +13,7 @@
 //! getMessage(topic, queueId, queueOffset) ──→ 按索引回 CommitLog 取消息
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use super::commit_log::{CommitLog, MessageStoreConfig, PutMessageStatus};
@@ -33,7 +33,7 @@ pub enum GetMessageStatus {
     Found,
     /// Java: NO_MATCHED_MESSAGE（有消息但过滤后为空）
     NoMatchedMessage,
-    /// Java: NO_MESSAGE_IN_QUEUE（offset == max，追平消费进度）
+    /// Java: NO_MESSAGE_IN_QUEUE（max == 0 空队列；Java 552-554 行）
     NoMessageInQueue,
     /// Java: OFFSET_OVERFLOW_BADLY
     OffsetOverflowBadly,
@@ -41,9 +41,17 @@ pub enum GetMessageStatus {
     OffsetOverflowOne,
     /// Java: OFFSET_TOO_SMALL
     OffsetTooSmall,
+    /// Java: OFFSET_FOUND_NULL（索引越界：getIndexBuffer 返回 null；667 行）
+    OffsetFoundNull,
+    /// Java: NO_MATCHED_LOGIC_QUEUE（consumeQueue 为空；674 行）
+    NoMatchedLogicQueue,
+    /// Java: MESSAGE_WAS_REMOVING（索引在、CommitLog 消息已删；628 行）
+    MessageWasRemoving,
 }
 
 /// 对齐 org.apache.rocketmq.store.GetMessageResult
+/// （Java: status/nextBeginOffset/minOffset/maxOffset/suggestPullingFromSlave
+/// + bufferTotalSize/messageCount 计数器）
 #[derive(Debug, Clone)]
 pub struct GetMessageResult {
     pub status: GetMessageStatus,
@@ -54,6 +62,99 @@ pub struct GetMessageResult {
     pub min_offset: i64,
     /// Java: maxOffset
     pub max_offset: i64,
+    /// Java: suggestPullingFromSlave —— 落后太多建议从 slave 拉
+    /// （Java 658-661 行：maxOffsetPy - maxPhyOffsetPulling > memory）
+    pub suggest_pulling_from_slave: bool,
+    /// Java: bufferTotalSize —— 已收消息字节总数（isTheBatchFull 限流用）
+    pub buffer_total_size: i32,
+}
+
+// ---------------------------------------------------------------------------
+// MessageFilter —— 对齐 org.apache.rocketmq.store.MessageFilter
+// （ExpressionMessageFilter 的 TAG 分支；SQL92 仅占位）
+// ---------------------------------------------------------------------------
+
+/// 拉取过滤器（对齐 Java `MessageFilter` / `ExpressionMessageFilter`）。
+///
+/// - TAG：`sub_string == "*"` 全过；否则按 `code_set`（Java:
+///   `SubscriptionData#getCodeSet`，tag 字符串 hashCode 集合）
+///   比对索引 tagsCode（`codeSet.contains(tagsCode.intValue())`）。
+/// - SQL92：Java 经 ConsumeQueueExt 位图（CalcBitMapList）+ commitlog
+///   属性二次过滤；std-only 版无扩展文件与表达式引擎，
+///   `calc_bitmap_list_match` 先占位返回全过（偏差见该函数注释）。
+#[derive(Debug, Clone, Default)]
+pub struct MessageFilter {
+    /// Java: SubscriptionData#getExpressionType（"TAG" / "SQL92"）
+    pub expression_type: String,
+    /// Java: SubscriptionData#getSubString（"*" 全订阅）
+    pub sub_string: Option<String>,
+    /// Java: SubscriptionData#getCodeSet（TAG 允许的 tagsCode 集合）
+    pub code_set: HashSet<i32>,
+}
+
+impl MessageFilter {
+    /// TAG 订阅构造（sub == "*" 全过；否则只过 tags 集合）
+    pub fn tag(sub: &str, tags: &[&str]) -> Self {
+        Self {
+            expression_type: "TAG".to_string(),
+            sub_string: Some(sub.to_string()),
+            code_set: tags
+                .iter()
+                .map(|t| crate::common::message::tags_string_to_tags_code(t) as i32)
+                .collect(),
+        }
+    }
+
+    /// SQL92 订阅构造（表达式引擎未移植，占位全过）
+    pub fn sql92(sub: &str) -> Self {
+        Self {
+            expression_type: "SQL92".to_string(),
+            sub_string: Some(sub.to_string()),
+            code_set: HashSet::new(),
+        }
+    }
+
+    /// Java: ExpressionMessageFilter#isMatchedByConsumeQueue
+    /// （consumequeue 层的 tagsCode / 位图初筛）。
+    pub fn is_matched_by_consume_queue(&self, tags_code: Option<i64>) -> bool {
+        if self.expression_type == "TAG" || self.expression_type.is_empty() {
+            // Java TAG 分支：sub == "*" → true；否则 codeSet.contains(tagsCode)
+            if self.sub_string.as_deref() == Some("*") {
+                return true;
+            }
+            if self.sub_string.as_deref().is_none_or(|s| s.is_empty()) {
+                return true;
+            }
+            match tags_code {
+                Some(code) => self.code_set.contains(&(code as i32)),
+                None => true, // Java: tagsCode 为 null（ext 缺失）时放行由上层判
+            }
+        } else {
+            // SQL92：位图初筛占位全过（偏差见 calc_bitmap_list_match）
+            Self::calc_bitmap_list_match()
+        }
+    }
+
+    /// Java: ExpressionMessageFilter#isMatchedByCommitLog
+    /// （commitlog 消息属性的 SQL92 二次过滤；TAG 类型恒 true）。
+    pub fn is_matched_by_commit_log(&self, _msg: &MessageExt) -> bool {
+        if self.expression_type == "TAG" || self.expression_type.is_empty() {
+            return true;
+        }
+        // SQL92：表达式引擎未移植，占位全过（偏差见 calc_bitmap_list_match）
+        Self::calc_bitmap_list_match()
+    }
+
+    /// Java: ConsumeQueueExt#CalcBitMapList 位图匹配的占位实现。
+    ///
+    /// 偏差（上报 deviations）：Java SQL92 在 consumequeue 层经扩展文件
+    /// 位图（`isMatchedByConsumeQueue(tagsCode, cqExtUnit)` 查 CalcBitMapList）
+    /// 初筛、commitlog 层再按消息属性求值表达式；std-only 版既无
+    /// ConsumeQueueExt 文件也无 SQL92 表达式引擎，故恒返回 true
+    /// （全过），SQL92 订阅退化为无过滤。
+    fn calc_bitmap_list_match() -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -71,22 +172,60 @@ pub struct DefaultMessageStore {
     /// Java: scheduleMessageService —— dispatch 的延迟消息 tagsCode
     /// 改写与投递线程共用同一延迟级别表；Mutex 对应 Java 的
     /// ConcurrentHashMap 内部并发（投递线程与请求线程共享）。
-    pub schedule_message_service: Mutex<ScheduleMessageService>,
+    /// A6a 单实例装配：DefaultMessageStore 持有唯一的
+    /// `ScheduleMessageService`，`CommitLog` 仅保留只读引用
+    /// （`set_schedule_service` 注入同一 `Arc`；Java: CommitLog 经
+    /// defaultMessageStore 间接持有同一服务，无自有实例）。
+    /// 内部 `.lock()` 调用形状不变（`Arc` 解引用到 `Mutex`）。
+    pub schedule_message_service: Arc<Mutex<ScheduleMessageService>>,
+    /// Java: DefaultMessageStore#recoverTopicQueueTable 1446-1458 行的
+    /// `table`（topic-queueId → maxOffsetInQueue），启动恢复时重建。
+    /// 偏差：Java 把它 `setTopicQueueTable` 进 CommitLog 供 reput 续写
+    /// queueOffset；本移植 dispatch 按 ConsumeQueue 长度推导 queueOffset，
+    /// 该表仅保留作恢复观测量（解决"重启 offset 从 0 重编"的断言依据）。
+    topic_queue_table: Mutex<HashMap<String, i64>>,
 }
+
+// ---------------------------------------------------------------------------
+// 批量限流 / 在盘判定常量
+// （MessageStoreConfig 在 commit_log.rs 内、按任务分工不可动，
+// 故 Java MessageStoreConfig 默认值在此以关联常量固化，偏差已注）
+// ---------------------------------------------------------------------------
+
+/// Java: MessageStoreConfig#getMaxTransferBytesOnMessageInMemory 默认 1024*256
+const MAX_TRANSFER_BYTES_ON_MESSAGE_IN_MEMORY: i32 = 1024 * 256;
+/// Java: MessageStoreConfig#getMaxTransferCountOnMessageInMemory 默认 32
+const MAX_TRANSFER_COUNT_ON_MESSAGE_IN_MEMORY: usize = 32;
+/// Java: MessageStoreConfig#getMaxTransferBytesOnMessageInDisk 默认 1024*64
+const MAX_TRANSFER_BYTES_ON_MESSAGE_IN_DISK: i32 = 1024 * 64;
+/// Java: MessageStoreConfig#getMaxTransferCountOnMessageInDisk 默认 8
+const MAX_TRANSFER_COUNT_ON_MESSAGE_IN_DISK: usize = 8;
+/// Java: MessageStoreConfig#getAccessMessageInMemoryMaxRatio 默认 40（%）
+const ACCESS_MESSAGE_IN_MEMORY_MAX_RATIO: f64 = 40.0;
+/// Java: StoreUtil#TOTAL_PHYSICAL_MEMORY_SIZE（本机物理内存）。
+/// 偏差：std-only 无可移植物理内存查询，按 8 GiB 固定估算；
+/// 仅影响"在盘/在内存"限流阈值二选一，不影响线格式。
+const TOTAL_PHYSICAL_MEMORY_SIZE: i64 = 8 * 1024 * 1024 * 1024;
 
 impl DefaultMessageStore {
     /// Java: new DefaultMessageStore(config, ...)
     pub fn new(config: MessageStoreConfig) -> Self {
-        let commit_log = CommitLog::new(config.clone());
-        let schedule_message_service = Mutex::new(ScheduleMessageService::new(
+        let mut commit_log = CommitLog::new(config.clone());
+        // A6a 单实例装配：唯一的 ScheduleMessageService 归 DMS 持有，
+        // CommitLog 只读引用注入同一 Arc（消除双实例分裂）。
+        let mut schedule_message_service = ScheduleMessageService::new(
             crate::store::schedule::DEFAULT_MESSAGE_DELAY_LEVEL,
-        ));
+        );
+        schedule_message_service.set_store_root_dir(config.store_path_root_dir.clone());
+        let schedule_message_service = Arc::new(Mutex::new(schedule_message_service));
+        commit_log.set_schedule_service(schedule_message_service.clone());
         Self {
             config,
             commit_log,
             consume_queue_table: Mutex::new(HashMap::new()),
             reput_from_offset: Mutex::new(0),
             schedule_message_service,
+            topic_queue_table: Mutex::new(HashMap::new()),
         }
     }
 
@@ -133,7 +272,57 @@ impl DefaultMessageStore {
                 }
             }
         }
+        // Java: DefaultMessageStore#recover 1410 行 → recoverTopicQueueTable()：
+        // 从各 ConsumeQueue 的 max 恢复 topic_queue_table，并按 commitlog
+        // 最小物理偏移 correctMinOffset（解决重启 offset 从 0 重编）。
+        self.recover_topic_queue_table();
+        // A6a: Java `ScheduleMessageService#load` 尾段 `correctDelayOffset()`
+        // （ScheduleMessageService.java:177-207）——落盘 offsetTable 按各 level
+        // SCHEDULE CQ 的 [minOffset, maxOffset] 钳位。CQ 就绪点在此（load 尾），
+        // 故在此补调（`CommitLog::load` 调的 `schedule.load()` 只做文件+解析，
+        // 见该处注释；CQ 边界需 consume_queue_table，此处才具备）。
+        {
+            let svc = self.schedule_message_service.clone();
+            let mut svc = svc.lock().unwrap();
+            svc.correct_delay_offset(|queue_id| {
+                use crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC;
+                let cq = self.find_consume_queue(RMQ_SYS_SCHEDULE_TOPIC, queue_id);
+                let g = cq.lock().unwrap();
+                Some((g.min_offset_in_queue(), g.max_offset_in_queue()))
+            });
+        }
         Ok(())
+    }
+
+    /// Java: DefaultMessageStore#recoverTopicQueueTable()（1446-1458 行）
+    ///
+    /// 遍历 consumeQueueTable：`table.put(topic-queueId, maxOffsetInQueue)`，
+    /// `logic.correctMinOffset(commitLog.getMinOffset())`。
+    /// 偏差：commitLog.setTopicQueueTable 无 Rust 对应入口
+    /// （CommitLog 归属其它任务文件），表存在本 store 内。
+    pub fn recover_topic_queue_table(&self) {
+        let min_phy_offset = self
+            .commit_log
+            .get_mapped_files()
+            .first()
+            .map(|f| f.file_from_offset)
+            .unwrap_or(0);
+        let table = self.consume_queue_table.lock().unwrap();
+        let mut rebuilt = HashMap::new();
+        for queues in table.values() {
+            for cq in queues.values() {
+                let g = cq.lock().unwrap();
+                rebuilt.insert(format!("{}-{}", g.topic(), g.queue_id()), g.max_offset_in_queue());
+                g.correct_min_offset(min_phy_offset);
+            }
+        }
+        *self.topic_queue_table.lock().unwrap() = rebuilt;
+    }
+
+    /// recoverTopicQueueTable 重建的 topic-queueId → maxOffset 快照
+    /// （重启恢复观测；Java 版存在 CommitLog#topicQueueTable 内）。
+    pub fn topic_queue_table(&self) -> HashMap<String, i64> {
+        self.topic_queue_table.lock().unwrap().clone()
     }
 
     /// Java: findConsumeQueue(topic, queueId) —— get-or-create
@@ -319,7 +508,62 @@ impl DefaultMessageStore {
         outcome
     }
 
+    /// Java: DefaultMessageStore#checkInDiskByCommitOffset（1236-1239 行）
+    ///
+    /// `(maxOffsetPy - offsetPy) > TOTAL_PHYSICAL_MEMORY_SIZE * ratio/100`。
+    fn check_in_disk_by_commit_offset(&self, offset_py: i64) -> bool {
+        let max_offset_py = self.commit_log.get_max_offset();
+        let memory =
+            (TOTAL_PHYSICAL_MEMORY_SIZE as f64 * (ACCESS_MESSAGE_IN_MEMORY_MAX_RATIO / 100.0)) as i64;
+        max_offset_py - offset_py > memory
+    }
+
+    /// Java: DefaultMessageStore#isTheBatchFull（1241-1270 行）
+    ///
+    /// 首条恒 false；之后按条数（maxMsgNums）与字节数（在盘/在内存两套阈值）截断。
+    /// 阈值取 Java MessageStoreConfig 默认值（本文件顶部常量；偏差已注）。
+    fn is_the_batch_full(
+        &self,
+        size_py: i32,
+        max_msg_nums: u32,
+        buffer_total: i32,
+        message_total: usize,
+        is_in_disk: bool,
+    ) -> bool {
+        if buffer_total == 0 || message_total == 0 {
+            return false;
+        }
+        if max_msg_nums as usize <= message_total {
+            return true;
+        }
+        if is_in_disk {
+            if buffer_total.saturating_add(size_py) > MAX_TRANSFER_BYTES_ON_MESSAGE_IN_DISK {
+                return true;
+            }
+            if message_total > MAX_TRANSFER_COUNT_ON_MESSAGE_IN_DISK - 1 {
+                return true;
+            }
+        } else {
+            if buffer_total.saturating_add(size_py) > MAX_TRANSFER_BYTES_ON_MESSAGE_IN_MEMORY {
+                return true;
+            }
+            if message_total > MAX_TRANSFER_COUNT_ON_MESSAGE_IN_MEMORY - 1 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Java: DefaultMessageStore#nextOffsetCorrection（1228-1234 行）
+    ///
+    /// 偏差：Java 在 SLAVE + offsetCheckInSlave 时返回 oldOffset；
+    /// 本移植无 brokerRole/slave 读（MessageStoreConfig 无该字段），恒返回 newOffset。
+    fn next_offset_correction(&self, _old_offset: i64, new_offset: i64) -> i64 {
+        new_offset
+    }
+
     /// Java: getMessage(group, topic, queueId, offset, maxMsgNums) → GetMessageResult
+    /// （无过滤器旧入口；保留供已有调用方，语义 = 无过滤的全量拉取）。
     pub fn get_message(
         &self,
         topic: &str,
@@ -327,57 +571,167 @@ impl DefaultMessageStore {
         offset: i64,
         max_msg_nums: u32,
     ) -> GetMessageResult {
+        self.get_message_with_filter("", topic, queue_id, offset, max_msg_nums, None)
+    }
+
+    /// Java: getMessage(group, topic, queueId, offset, maxMsgNums, messageFilter)
+    /// （522-696 行）—— group 用于统计（本移植无 stats 服务，仅透传占位），
+    /// messageFilter 为空表示不过滤。
+    pub fn get_message_with_filter(
+        &self,
+        _group: &str,
+        topic: &str,
+        queue_id: i32,
+        offset: i64,
+        max_msg_nums: u32,
+        message_filter: Option<&MessageFilter>,
+    ) -> GetMessageResult {
         let cq = self.find_consume_queue(topic, queue_id);
-        let (max, cq_guard) = {
-            let g = cq.lock().unwrap();
-            (g.max_offset_in_queue(), ())
-        };
-        let _ = cq_guard;
-        let min = 0i64; // 简化：未实现已删除区间（Java: minOffsetByTime）
+        let min = cq.lock().unwrap().min_offset_in_queue();
+        let max = cq.lock().unwrap().max_offset_in_queue();
 
-        // Java getMessage 的 offset 判定序
-        let status = if offset == max {
-            GetMessageStatus::NoMessageInQueue
-        } else if offset == max + 1 {
-            GetMessageStatus::OffsetOverflowOne
-        } else if offset > max {
-            GetMessageStatus::OffsetOverflowBadly
+        // Java 552-567 行的 offset 判定序（注意：仅 max == 0 为
+        // NO_MESSAGE_IN_QUEUE；offset == max（max > 0）是 OVERFLOW_ONE；
+        // offset == max + 1 已落入 `offset > max` → OVERFLOW_BADLY）。
+        let (status, next_begin_offset) = if max == 0 {
+            (
+                GetMessageStatus::NoMessageInQueue,
+                self.next_offset_correction(offset, 0),
+            )
         } else if offset < min {
-            GetMessageStatus::OffsetTooSmall
+            (
+                GetMessageStatus::OffsetTooSmall,
+                self.next_offset_correction(offset, min),
+            )
+        } else if offset == max {
+            (
+                GetMessageStatus::OffsetOverflowOne,
+                self.next_offset_correction(offset, offset),
+            )
+        } else if offset > max {
+            let corrected = if min == 0 { min } else { max };
+            (
+                GetMessageStatus::OffsetOverflowBadly,
+                self.next_offset_correction(offset, corrected),
+            )
         } else {
-            GetMessageStatus::Found
-        };
-        if status != GetMessageStatus::Found {
-            return GetMessageResult {
-                status,
-                msg_found_list: vec![],
-                next_begin_offset: offset,
-                min_offset: min,
-                max_offset: max,
-            };
-        }
-
-        let mut list = Vec::new();
-        let mut next = offset;
-        while next < max && list.len() < max_msg_nums as usize {
-            let unit = { cq.lock().unwrap().get_index_buffer(next) };
-            match unit {
-                Some((phys_offset, _size, _tags)) => {
-                    if let Some(ext) = self.commit_log.get_message(phys_offset) {
-                        list.push(ext);
+            // Java 568-672 行：索引命中 → 逐单元过滤回查。
+            // find_consume_queue 永不返回空（get-or-create），故
+            // NO_MATCHED_LOGIC_QUEUE（Java 673-676 行）在本移植不可达，
+            // 变体保留以对齐 Java 状态集。
+            if cq.lock().unwrap().get_index_buffer(offset).is_none() {
+                // Java 666-671 行：getIndexBuffer == null → OFFSET_FOUND_NULL，
+                // next 跳到下个索引文件头（rollNextFile）。
+                (
+                    GetMessageStatus::OffsetFoundNull,
+                    self.next_offset_correction(
+                        offset,
+                        cq.lock().unwrap().roll_next_file(offset),
+                    ),
+                )
+            } else {
+                // Java 578 行：maxFilterMessageCount = max(16000, maxMsgNums * 20)
+                let max_filter_count =
+                    (16000usize).max(max_msg_nums as usize * super::consume_queue::UNIT_SIZE);
+                let mut result = GetMessageResult {
+                    status: GetMessageStatus::NoMatchedMessage,
+                    msg_found_list: Vec::new(),
+                    next_begin_offset: offset,
+                    min_offset: min,
+                    max_offset: max,
+                    suggest_pulling_from_slave: false,
+                    buffer_total_size: 0,
+                };
+                let mut scanned: i64 = 0;
+                let mut max_phy_offset_pulling: i64 = 0;
+                // 偏差（rollNextFile 跳过省略）：Java 在 commitlog 缺失时
+                // `rollNextFile(offsetPy)` 跳过整文件剩余单元；CommitLog 未暴露
+                // 文件边界查询（归属其它任务文件），此处缺失单元仅跳过自身、
+                // 继续下一单元，不影响线格式。
+                while (scanned as usize) < max_filter_count {
+                    let queue_offset = offset + scanned;
+                    if queue_offset >= max {
+                        break;
                     }
-                    next += 1;
+                    let Some((offset_py, size_py, tags_code)) =
+                        cq.lock().unwrap().get_index_buffer(queue_offset)
+                    else {
+                        break; // 写边界内出现空洞（本移植不会产生）→ 止于此
+                    };
+                    max_phy_offset_pulling = offset_py;
+                    let is_in_disk = self.check_in_disk_by_commit_offset(offset_py);
+                    if self.is_the_batch_full(
+                        size_py,
+                        max_msg_nums,
+                        result.buffer_total_size,
+                        result.msg_found_list.len(),
+                        is_in_disk,
+                    ) {
+                        break;
+                    }
+                    // Java 616-623 行：consumequeue 层初筛（TAG 比对 / SQL92 位图）
+                    if let Some(f) = message_filter {
+                        if !f.is_matched_by_consume_queue(Some(tags_code)) {
+                            scanned += 1;
+                            continue;
+                        }
+                    }
+                    match self.commit_log.get_message(offset_py) {
+                        None => {
+                            // Java 625-632 行：索引在、消息没了 → 首条即缺才置
+                            // MESSAGE_WAS_REMOVING，否则保持之前状态。
+                            if result.buffer_total_size == 0 {
+                                result.status = GetMessageStatus::MessageWasRemoving;
+                            }
+                            scanned += 1;
+                            continue;
+                        }
+                        Some(ext) => {
+                            // Java 635-643 行：commitlog 层二次过滤（SQL92）。
+                            if let Some(f) = message_filter {
+                                if !f.is_matched_by_commit_log(&ext) {
+                                    scanned += 1;
+                                    continue;
+                                }
+                            }
+                            result.buffer_total_size =
+                                result.buffer_total_size.saturating_add(size_py);
+                            result.msg_found_list.push(ext);
+                            result.status = GetMessageStatus::Found;
+                            scanned += 1;
+                        }
+                    }
                 }
-                None => break,
+                // Java 651-661 行：落后量 + suggestPullingFromSlave。
+                let diff = self.commit_log.get_max_offset() - max_phy_offset_pulling;
+                let memory = (TOTAL_PHYSICAL_MEMORY_SIZE as f64
+                    * (ACCESS_MESSAGE_IN_MEMORY_MAX_RATIO / 100.0))
+                    as i64;
+                result.suggest_pulling_from_slave = diff > memory;
+                // Java 656 行：nextBeginOffset = offset + i / UNIT_SIZE
+                // （i 为已扫描单元数；batch-full 截断的单元不计入）。
+                result.next_begin_offset = offset + scanned;
+                return result;
             }
-        }
+        };
+        // 空结果通路（Java 686-689 行 lazy init：new GetMessageResult(0)）。
         GetMessageResult {
-            status: GetMessageStatus::Found,
-            msg_found_list: list,
-            next_begin_offset: next,
+            status,
+            msg_found_list: Vec::new(),
+            next_begin_offset,
             min_offset: min,
             max_offset: max,
+            suggest_pulling_from_slave: false,
+            buffer_total_size: 0,
         }
+    }
+
+    /// Java: DefaultMessageStore#getOffsetInQueueByTime（735-739 行）
+    pub fn get_offset_in_queue_by_time(&self, topic: &str, queue_id: i32, timestamp: i64) -> i64 {
+        let cq = self.find_consume_queue(topic, queue_id);
+        cq.lock().unwrap().get_offset_in_queue_by_time(timestamp, |phy, _size| {
+            self.commit_log.get_message(phy).map(|m| m.store_timestamp)
+        })
     }
 
     /// Java: getMaxOffsetInQueue(topic, queueId)
@@ -605,21 +959,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// (c) offset == max → NO_MESSAGE_IN_QUEUE；offset > max → 溢出状态
+    /// Java 552-567 行 offset 判定序：
+    /// 空队列（max == 0）任何 offset → NO_MESSAGE_IN_QUEUE；
+    /// offset == max（max > 0）→ OFFSET_OVERFLOW_ONE；
+    /// offset == max + 1（即 offset > max）→ OFFSET_OVERFLOW_BADLY。
     #[test]
     fn offset_boundaries() {
-        let (store, dir) = store("bounds");
+        let (s, dir) = store("bounds");
         let mut m = inner_msg("TopicC", 0, b"x");
-        store.put_message(&mut m);
-        store.dispatch_commit_log();
+        s.put_message(&mut m);
+        s.dispatch_commit_log();
 
-        let hit_max = store.get_message("TopicC", 0, 1, 10);
-        assert_eq!(hit_max.status, GetMessageStatus::NoMessageInQueue);
-        let over_one = store.get_message("TopicC", 0, 2, 10);
-        assert_eq!(over_one.status, GetMessageStatus::OffsetOverflowOne);
-        let over_badly = store.get_message("TopicC", 0, 100, 10);
+        let hit_max = s.get_message("TopicC", 0, 1, 10);
+        assert_eq!(hit_max.status, GetMessageStatus::OffsetOverflowOne);
+        assert_eq!(hit_max.next_begin_offset, 1);
+        let over_one = s.get_message("TopicC", 0, 2, 10);
+        assert_eq!(over_one.status, GetMessageStatus::OffsetOverflowBadly);
+        let over_badly = s.get_message("TopicC", 0, 100, 10);
         assert_eq!(over_badly.status, GetMessageStatus::OffsetOverflowBadly);
         let _ = std::fs::remove_dir_all(dir);
+
+        // 空队列：offset 0 与越界 offset 一律 NO_MESSAGE_IN_QUEUE（Java 552-554 行）
+        let (empty, dir2) = store("bounds_empty");
+        for off in [0, 1, 99] {
+            let r = empty.get_message("NoSuchTopic", 0, off, 10);
+            assert_eq!(r.status, GetMessageStatus::NoMessageInQueue, "offset {}", off);
+            assert_eq!(r.next_begin_offset, 0);
+        }
+        let _ = std::fs::remove_dir_all(dir2);
     }
 
     /// (d) 重复 dispatch 不产生重复索引（reput 游标推进）
@@ -737,6 +1104,169 @@ mod tests {
         store.destroy();
         assert!(!unit_file.exists(), "索引文件应被删除");
         assert!(!dir.join("commitlog").exists(), "commitlog 目录应被删除");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java 555-557 行：offset < min → OFFSET_TOO_SMALL，next = min
+    #[test]
+    fn offset_too_small_after_correct_min() {
+        let (store, dir) = store("toosmall");
+        for i in 0..3 {
+            let mut m = inner_msg("TopicS", 0, format!("s{}", i).as_bytes());
+            store.put_message(&mut m);
+        }
+        store.dispatch_commit_log();
+        // 推进 min 到 1（模拟过期删除；Java: deleteExpiredFile → correctMinOffset）：
+        // 取第二条的物理偏移为下界，首个 >= 下界的单元即新 min。
+        let phys1 = {
+            let table = store.consume_queue_table.lock().unwrap();
+            let cq = table.get("TopicS").unwrap().get(&0).unwrap().clone();
+            drop(table);
+            cq.lock().unwrap().get_index_buffer(1).unwrap().0
+        };
+        {
+            let table = store.consume_queue_table.lock().unwrap();
+            let cq = table.get("TopicS").unwrap().get(&0).unwrap().clone();
+            drop(table);
+            cq.lock().unwrap().correct_min_offset(phys1);
+        }
+        assert_eq!(store.get_min_offset_in_queue("TopicS", 0), 1);
+        let r = store.get_message("TopicS", 0, 0, 10);
+        assert_eq!(r.status, GetMessageStatus::OffsetTooSmall);
+        assert_eq!(r.next_begin_offset, 1);
+        assert_eq!(r.min_offset, 1);
+        // min 之后仍可拉
+        let ok = store.get_message("TopicS", 0, 1, 10);
+        assert_eq!(ok.status, GetMessageStatus::Found);
+        assert_eq!(ok.msg_found_list.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// TAG 过滤：sub "*" 全过；指定 tag 只过命中；全不命中 → NO_MATCHED_MESSAGE
+    #[test]
+    fn tag_filter_entry() {
+        let (store, dir) = store("tagfilter");
+        for tag in ["TagA", "TagB", "TagA"] {
+            let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+            let mut ext = MessageExt::new("TopicT", format!("body-{}", tag).as_bytes().to_vec(), host);
+            ext.message.set_property("TAGS", tag);
+            let mut inner = MessageExtBrokerInner::from_ext(ext);
+            store.put_message(&mut inner);
+        }
+        store.dispatch_commit_log();
+
+        let all = MessageFilter::tag("*", &[]);
+        let r = store.get_message_with_filter("g", "TopicT", 0, 0, 10, Some(&all));
+        assert_eq!(r.status, GetMessageStatus::Found);
+        assert_eq!(r.msg_found_list.len(), 3);
+        assert!(r.buffer_total_size > 0, "bufferTotalSize 须累计");
+        assert_eq!(r.next_begin_offset, 3);
+
+        let only_b = MessageFilter::tag("TagB", &["TagB"]);
+        let rb = store.get_message_with_filter("g", "TopicT", 0, 0, 10, Some(&only_b));
+        assert_eq!(rb.status, GetMessageStatus::Found);
+        assert_eq!(rb.msg_found_list.len(), 1);
+        assert_eq!(rb.msg_found_list[0].message.body, b"body-TagB");
+        // nextBeginOffset 计入被过滤跳过的单元（Java: offset + i / 20）
+        assert_eq!(rb.next_begin_offset, 3);
+
+        let none = MessageFilter::tag("Nope", &["Nope"]);
+        let rn = store.get_message_with_filter("g", "TopicT", 0, 0, 10, Some(&none));
+        assert_eq!(rn.status, GetMessageStatus::NoMatchedMessage);
+        assert!(rn.msg_found_list.is_empty());
+        assert_eq!(rn.next_begin_offset, 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// SQL92 占位：表达式引擎未移植，CalcBitMapList 恒全过
+    #[test]
+    fn sql92_filter_placeholder_passes_all() {
+        let (store, dir) = store("sql92");
+        let mut m = inner_msg("TopicQ", 0, b"q");
+        store.put_message(&mut m);
+        store.dispatch_commit_log();
+        let f = MessageFilter::sql92("a > 1");
+        let r = store.get_message_with_filter("g", "TopicQ", 0, 0, 10, Some(&f));
+        assert_eq!(r.status, GetMessageStatus::Found);
+        assert_eq!(r.msg_found_list.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java isTheBatchFull：首条恒收；maxMsgNums 截断后续
+    #[test]
+    fn batch_full_by_count() {
+        let (store, dir) = store("batchcount");
+        for i in 0..5 {
+            let mut m = inner_msg("TopicN", 0, format!("n{}", i).as_bytes());
+            store.put_message(&mut m);
+        }
+        store.dispatch_commit_log();
+        let r = store.get_message("TopicN", 0, 0, 2);
+        assert_eq!(r.status, GetMessageStatus::Found);
+        assert_eq!(r.msg_found_list.len(), 2);
+        assert_eq!(r.next_begin_offset, 2, "截断单元不计入 next");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java isTheBatchFull：在盘阈值分支（isInDisk 恒 true 时小包即截断）
+    /// —— 直接单测私有判定经由 get 路径不可控，此处断言阈值常量即 Java 默认
+    #[test]
+    fn batch_thresholds_match_java_defaults() {
+        assert_eq!(MAX_TRANSFER_BYTES_ON_MESSAGE_IN_MEMORY, 1024 * 256);
+        assert_eq!(MAX_TRANSFER_COUNT_ON_MESSAGE_IN_MEMORY, 32);
+        assert_eq!(MAX_TRANSFER_BYTES_ON_MESSAGE_IN_DISK, 1024 * 64);
+        assert_eq!(MAX_TRANSFER_COUNT_ON_MESSAGE_IN_DISK, 8);
+    }
+
+    /// recoverTopicQueueTable：load 后表内即 max；重启不从 0 重编
+    #[test]
+    fn recover_topic_queue_table_after_reload() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_dms_tqtable");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        {
+            let mut store = DefaultMessageStore::new(config.clone());
+            store.load().unwrap();
+            for i in 0..3 {
+                let mut m = inner_msg("TopicZ", 0, format!("z{}", i).as_bytes());
+                store.put_message(&mut m);
+            }
+            store.dispatch_commit_log();
+            store.recover_topic_queue_table();
+            assert_eq!(store.topic_queue_table().get("TopicZ-0"), Some(&3));
+        }
+        let mut store2 = DefaultMessageStore::new(config);
+        store2.load().unwrap(); // load 内已调 recover_topic_queue_table
+        assert_eq!(store2.topic_queue_table().get("TopicZ-0"), Some(&3));
+        assert_eq!(store2.get_max_offset_in_queue("TopicZ", 0), 3);
+        let r = store2.get_message("TopicZ", 0, 0, 10);
+        assert_eq!(r.status, GetMessageStatus::Found);
+        assert_eq!(r.msg_found_list.len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// getOffsetInQueueByTime：空队列 0；早于首条回 0；晚于末条回末偏移
+    #[test]
+    fn offset_in_queue_by_time_edges() {
+        let (store, dir) = store("bytime_store");
+        assert_eq!(store.get_offset_in_queue_by_time("TopicY", 0, 12345), 0);
+        for i in 0..3 {
+            let mut m = inner_msg("TopicY", 0, format!("y{}", i).as_bytes());
+            store.put_message(&mut m);
+        }
+        store.dispatch_commit_log();
+        // store_timestamp 均为写入时刻（now 附近）：远古时间戳 → 0
+        assert_eq!(store.get_offset_in_queue_by_time("TopicY", 0, 1), 0);
+        // 远未来时间戳 → 末偏移 max - 1
+        assert_eq!(
+            store.get_offset_in_queue_by_time("TopicY", 0, i64::MAX / 2),
+            2
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
