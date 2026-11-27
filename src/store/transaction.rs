@@ -1695,6 +1695,70 @@ impl TransactionalCheckListener for CountingCheckListener {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 旧事务日志类型 —— 对齐 org.apache.rocketmq.broker.transaction（tag 42df791）
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.broker.transaction.TransactionRecord`
+/// （`TransactionRecord.java` 全文：`offset/commitLogOffset + producerGroup`；
+/// 类注 `@Deprecated`，4.4.0 起由 `OperationResult` 替代，见
+/// [`OperationResult`](OperationResult)）。
+#[deprecated(note = "Java @Deprecated: 4.4.0 起由 OperationResult 替代")]
+#[derive(Debug, Clone, Default)]
+pub struct TransactionRecord {
+    /// Java: `offset`（Commit Log Offset）。
+    pub offset: i64,
+    /// Java: `producerGroup`。
+    pub producer_group: String,
+}
+
+#[allow(deprecated)]
+impl TransactionRecord {
+    /// Java: `getOffset/setOffset` 对。
+    pub fn offset(&self) -> i64 {
+        self.offset
+    }
+
+    /// Java: `setOffset(offset)`。
+    pub fn set_offset(&mut self, offset: i64) {
+        self.offset = offset;
+    }
+
+    /// Java: `getProducerGroup`。
+    pub fn producer_group(&self) -> &str {
+        &self.producer_group
+    }
+
+    /// Java: `setProducerGroup(producerGroup)`。
+    pub fn set_producer_group(&mut self, producer_group: &str) {
+        self.producer_group = producer_group.to_string();
+    }
+}
+
+/// Java: `org.apache.rocketmq.broker.transaction.TransactionStore`
+/// （`TransactionStore.java` 全文接口：`open/close/put/remove/traverse/totalRecords/minPK/maxPK`；
+/// 类注 `@Deprecated`，由 `TransactionalMessageService` 替代）。
+/// 唯一生产实现 `JDBCTransactionStore` 依赖 JDBC（std-only 不可移植，deferred）。
+#[deprecated(note = "Java @Deprecated: 由 TransactionalMessageService 替代")]
+pub trait TransactionStore: Send + Sync {
+    /// Java: `boolean open()`.
+    fn open(&mut self) -> bool;
+    /// Java: `void close()`.
+    fn close(&mut self);
+    /// Java: `boolean put(List<TransactionRecord>)`.
+    fn put(&mut self, trs: Vec<TransactionRecord>) -> bool;
+    /// Java: `void remove(List<Long>)`.
+    fn remove(&mut self, pks: Vec<i64>);
+    /// Java: `List<TransactionRecord> traverse(long pk, int nums)`.
+    fn traverse(&self, pk: i64, nums: usize) -> Vec<TransactionRecord>;
+    /// Java: `long totalRecords()`.
+    fn total_records(&self) -> u64;
+    /// Java: `long minPK()`.
+    fn min_pk(&self) -> i64;
+    /// Java: `long maxPK()`.
+    fn max_pk(&self) -> i64;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2518,5 +2582,80 @@ mod tests {
             CheckTransactionStateRequestHeader::from_ext_fields(&empty).is_err(),
             "空表须因 @CFNotNull 缺字段失败"
         );
+    }
+}
+
+#[cfg(test)]
+mod transaction_journal_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// 内存 `TransactionStore`（测试桩；生产实现 `JDBCTransactionStore` 依赖 JDBC，
+    /// std-only deferred，见模块注记）。
+    #[allow(deprecated)]
+    struct MemoryTransactionStore {
+        open: bool,
+        table: BTreeMap<i64, TransactionRecord>,
+    }
+
+    #[allow(deprecated)]
+    impl TransactionStore for MemoryTransactionStore {
+        fn open(&mut self) -> bool {
+            self.open = true;
+            true
+        }
+        fn close(&mut self) {
+            self.open = false;
+        }
+        fn put(&mut self, trs: Vec<TransactionRecord>) -> bool {
+            for tr in trs {
+                self.table.insert(tr.offset, tr);
+            }
+            true
+        }
+        fn remove(&mut self, pks: Vec<i64>) {
+            for pk in pks {
+                self.table.remove(&pk);
+            }
+        }
+        fn traverse(&self, pk: i64, nums: usize) -> Vec<TransactionRecord> {
+            self.table.range(pk..).take(nums).map(|(_, v)| v.clone()).collect()
+        }
+        fn total_records(&self) -> u64 {
+            self.table.len() as u64
+        }
+        fn min_pk(&self) -> i64 {
+            self.table.keys().next().copied().unwrap_or(0)
+        }
+        fn max_pk(&self) -> i64 {
+            self.table.keys().next_back().copied().unwrap_or(0)
+        }
+    }
+
+    // Java TransactionRecord/TransactionStore：put/traverse/remove/total/min/max。
+    #[allow(deprecated)]
+    #[test]
+    fn journal_types_round_trip() {
+        let mut store = MemoryTransactionStore { open: false, table: BTreeMap::new() };
+        assert!(store.open());
+        let mut tr = TransactionRecord::default();
+        tr.set_offset(100);
+        tr.set_producer_group("PG_TX");
+        assert_eq!(tr.offset(), 100);
+        assert_eq!(tr.producer_group(), "PG_TX");
+        assert!(store.put(vec![tr]));
+        let mut tr2 = TransactionRecord::default();
+        tr2.set_offset(200);
+        tr2.set_producer_group("PG_TX");
+        assert!(store.put(vec![tr2]));
+        assert_eq!(store.total_records(), 2);
+        assert_eq!(store.min_pk(), 100);
+        assert_eq!(store.max_pk(), 200);
+        let page = store.traverse(100, 1);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].offset(), 100);
+        store.remove(vec![100]);
+        assert_eq!(store.total_records(), 1);
+        store.close();
     }
 }

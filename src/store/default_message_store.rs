@@ -384,8 +384,9 @@ impl StoreCheckpoint {
 // ---------------------------------------------------------------------------
 
 /// Java `DispatchRequest`（store/DispatchRequest.java 全字段）：reput 扫描
-/// 解码出的单条可分发视图。`bitMap`（SQL92 过滤位图）本移植恒空
-///（CQExt 未移植，见 `ConsumeQueue::put_message_position_info_wrapper` 注记）。
+/// 解码出的单条可分发视图。`bitMap`（SQL92 过滤位图）由
+/// `CommitLogDispatcherCalcBitMap` 写入（`request.setBitMap(bytes)`）；
+/// CQExt 写回未移植前无下游消费（见 `ConsumeQueue::put_message_position_info_wrapper` 注记）。
 #[derive(Debug, Clone)]
 pub struct DispatchRequest {
     pub topic: String,
@@ -399,6 +400,8 @@ pub struct DispatchRequest {
     pub uniq_key: Option<String>,
     pub sys_flag: i32,
     pub prepared_transaction_offset: i64,
+    /// Java: `DispatchRequest#bitMap`（`setBitMap(bytes)`；SQL92 过滤位图）。
+    pub bit_map: Vec<u8>,
     /// Java: `propertiesMap`（KEYS/UNIQ_KEY/TAGS 在此取；SQL92 求值用）。
     /// SQL92 引擎未移植，仅透传保留（`buildIndex` 的 keys/uniq 由专用字段取，
     /// 与 Java `getKeys()/getUniqKey()` 同源）。
@@ -407,8 +410,9 @@ pub struct DispatchRequest {
 
 /// Java `CommitLogDispatcher`（DefaultMessageStore.java:1544-1550，
 /// `dispatch(DispatchRequest)`）—— dispatcherList 双分发器。
+/// `request` 取 `&mut`（Java `dispatch` 内可 `setBitMap`，见 `CalcBitMap`）。
 pub trait CommitLogDispatcher: Send + Sync {
-    fn dispatch(&self, store: &DefaultMessageStore, request: &DispatchRequest);
+    fn dispatch(&self, store: &DefaultMessageStore, request: &mut DispatchRequest);
 }
 
 /// Java `CommitLogDispatcherBuildConsumeQueue`（1552-1567 行）：
@@ -416,7 +420,7 @@ pub trait CommitLogDispatcher: Send + Sync {
 pub struct CommitLogDispatcherBuildConsumeQueue;
 
 impl CommitLogDispatcher for CommitLogDispatcherBuildConsumeQueue {
-    fn dispatch(&self, store: &DefaultMessageStore, request: &DispatchRequest) {
+    fn dispatch(&self, store: &DefaultMessageStore, request: &mut DispatchRequest) {
         let tran_type = message_sys_flag::get_transaction_value(request.sys_flag);
         match tran_type {
             message_sys_flag::TRANSACTION_NOT_TYPE
@@ -433,7 +437,7 @@ impl CommitLogDispatcher for CommitLogDispatcherBuildConsumeQueue {
 pub struct CommitLogDispatcherBuildIndex;
 
 impl CommitLogDispatcher for CommitLogDispatcherBuildIndex {
-    fn dispatch(&self, store: &DefaultMessageStore, request: &DispatchRequest) {
+    fn dispatch(&self, store: &DefaultMessageStore, request: &mut DispatchRequest) {
         if store.config.message_index_enable {
             store.index_service.lock().unwrap().build_index(
                 &request.topic,
@@ -452,6 +456,110 @@ impl CommitLogDispatcher for CommitLogDispatcherBuildIndex {
                 .unwrap()
                 .set_index_msg_timestamp(request.store_timestamp);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CommitLogDispatcherCalcBitMap —— 对齐 broker/filter/CommitLogDispatcherCalcBitMap.java
+// ---------------------------------------------------------------------------
+
+/// Java `ConsumerFilterData` 在位图计算侧的最小视图（`getTopic` 命中后的单条：
+/// 编译表达式 + bloom 数据）。
+/// 调用方（`ConsumerFilterManager` 对等物）按 topic 提供本表。
+#[derive(Debug, Clone)]
+pub struct BitmapFilterEntry {
+    /// `SubscriptionData#getExpressionType`（`"TAG"` / `"SQL92"`）。
+    pub expression_type: String,
+    /// 表达式原文（SQL92；TAG 下 `"*"` 全过）。
+    pub expression: String,
+    /// Java: `filterData.getBloomFilterData()`（`bloomFilter.hashTo` 的位源；
+    /// 调用方预哈希为全宽字节，见 [`CommitLogDispatcherCalcBitMap`] 偏差注记）。
+    pub bloom_bytes: Vec<u8>,
+}
+
+/// Java `ConsumerFilterManager#get(topic)` 的调用方驱动对等物
+/// （`ConsumerFilterManager` 本体未移植；SQL92 求值复用 `common::filter` 真引擎）。
+pub trait BitmapFilterSource: Send + Sync {
+    /// Java: `consumerFilterManager.get(request.getTopic())`（空/缺 → 空表）。
+    fn bitmap_filters_for(&self, topic: &str) -> Vec<BitmapFilterEntry>;
+}
+
+/// Java `org.apache.rocketmq.broker.filter.CommitLogDispatcherCalcBitMap`
+/// （`dispatch(DispatchRequest)`：`enableCalcFilterBitMap` 关即返；
+/// 无过滤数据即返；逐条 `compiledExpression.evaluate(MessageEvaluationContext(props))`，
+/// 命中则 `bloomFilter.hashTo(bloomData, filterBitMap)`；`request.setBitMap(bytes)`；
+/// 单条耗时 ≥1ms 记 warn，全程异常记 error 继续）。
+///
+/// DEVIATIONS:
+/// - 位图宽 `m`（Java `bloomFilter.getM()`）取各条目 `bloom_bytes` 最大长（调用方
+///   预哈希为等宽字节时与 Java 等价；`hashTo` 只置位，逐条 OR ≡ 顺序 hashTo）。
+/// - 求值异常（编译/求值失败）记 `eprintln!` 后继续（Java `log.error` + continue）。
+/// - TAG 非 `"*"` 表达式：TAG 编译语义未移植，按 SQL 编译尝试，失败即跳过
+///   （`"*"`/空恒 true，与 `SUB_ALL` 语义一致）。
+/// - 未挂载到 `do_dispatch` 的默认链（`dispatcherList` 在 Java 由 broker 组装时追加；
+///   `do_dispatch` 保留双分发器，调用方显式挂载本分发器，见测试）。
+pub struct CommitLogDispatcherCalcBitMap<S: BitmapFilterSource> {
+    /// Java: `brokerConfig.isEnableCalcFilterBitMap()`。
+    pub enable_calc_filter_bitmap: bool,
+    /// Java: `consumerFilterManager`（`get` + bloom `hashTo` 的调用方实现）。
+    pub filter_source: std::sync::Arc<S>,
+}
+
+impl<S: BitmapFilterSource> CommitLogDispatcherCalcBitMap<S> {
+    /// 构造（Java: `CommitLogDispatcherCalcBitMap(brokerConfig, consumerFilterManager)`）。
+    pub fn new(enable_calc_filter_bitmap: bool, filter_source: std::sync::Arc<S>) -> Self {
+        Self {
+            enable_calc_filter_bitmap,
+            filter_source,
+        }
+    }
+
+    /// 单条目求值（Java: `filterData.getCompiledExpression().evaluate(context)`）。
+    fn entry_matched(entry: &BitmapFilterEntry, properties: &HashMap<String, String>) -> bool {
+        if entry.expression_type == "TAG" || entry.expression_type.is_empty() {
+            if entry.expression == "*" || entry.expression.is_empty() {
+                return true;
+            }
+        }
+        match crate::common::filter::compile(&entry.expression) {
+            Ok(filter) => match crate::common::filter::evaluate(&filter, properties) {
+                Ok(matched) => matched,
+                Err(e) => {
+                    eprintln!("Calc filter bit map error! {}", e);
+                    false
+                }
+            },
+            Err(e) => {
+                eprintln!("Calc filter bit map error! {}", e);
+                false
+            }
+        }
+    }
+}
+
+impl<S: BitmapFilterSource> CommitLogDispatcher for CommitLogDispatcherCalcBitMap<S> {
+    fn dispatch(&self, _store: &DefaultMessageStore, request: &mut DispatchRequest) {
+        if !self.enable_calc_filter_bitmap {
+            return;
+        }
+        let entries = self.filter_source.bitmap_filters_for(&request.topic);
+        if entries.is_empty() {
+            return;
+        }
+        let width = entries.iter().map(|e| e.bloom_bytes.len()).max().unwrap_or(0);
+        let mut bitmap = vec![0u8; width];
+        for entry in &entries {
+            if entry.bloom_bytes.is_empty() {
+                eprintln!("[BUG] Consumer in filter manager has no bloom data!");
+                continue;
+            }
+            if Self::entry_matched(entry, &request.properties_map) {
+                for (i, byte) in entry.bloom_bytes.iter().enumerate() {
+                    bitmap[i] |= byte;
+                }
+            }
+        }
+        request.bit_map = bitmap;
     }
 }
 
@@ -910,8 +1018,8 @@ impl DefaultMessageStore {
     }
 
     /// Java: DefaultMessageStore#doDispatch(DispatchRequest)（1493-1497 行）——
-    /// 顺序跑 `dispatcherList`（BuildConsumeQueue + BuildIndex）。
-    pub fn do_dispatch(&self, req: &DispatchRequest) {
+    /// 顺序跑 `dispatcherList`（BuildConsumeQueue + BuildIndex + CalcBitMap 挂载位）。
+    pub fn do_dispatch(&self, req: &mut DispatchRequest) {
         CommitLogDispatcherBuildConsumeQueue.dispatch(self, req);
         CommitLogDispatcherBuildIndex.dispatch(self, req);
     }
@@ -1028,7 +1136,7 @@ impl DefaultMessageStore {
                             }
                         }
                     }
-                    let req = DispatchRequest {
+                    let mut req = DispatchRequest {
                         topic: msg.topic.clone(),
                         queue_id: msg.queue_id,
                         commit_log_offset: msg.physical_offset,
@@ -1048,8 +1156,9 @@ impl DefaultMessageStore {
                         sys_flag: msg.sys_flag,
                         prepared_transaction_offset: msg.prepared_transaction_offset,
                         properties_map: msg.properties.clone(),
+                        bit_map: Vec::new(),
                     };
-                    self.do_dispatch(&req);
+                    self.do_dispatch(&mut req);
                 }
                 in_file += len;
             }
@@ -2558,14 +2667,15 @@ mod tests {
             sys_flag,
             prepared_transaction_offset: 0,
             properties_map: std::collections::HashMap::new(),
+            bit_map: Vec::new(),
         };
-        store.do_dispatch(&mk(message_sys_flag::TRANSACTION_PREPARED_TYPE, 0));
+        store.do_dispatch(&mut mk(message_sys_flag::TRANSACTION_PREPARED_TYPE, 0));
         assert_eq!(store.get_max_offset_in_queue("TopicX", 0), 0);
-        store.do_dispatch(&mk(message_sys_flag::TRANSACTION_ROLLBACK_TYPE, 0));
+        store.do_dispatch(&mut mk(message_sys_flag::TRANSACTION_ROLLBACK_TYPE, 0));
         assert_eq!(store.get_max_offset_in_queue("TopicX", 0), 0);
-        store.do_dispatch(&mk(message_sys_flag::TRANSACTION_NOT_TYPE, 0));
+        store.do_dispatch(&mut mk(message_sys_flag::TRANSACTION_NOT_TYPE, 0));
         assert_eq!(store.get_max_offset_in_queue("TopicX", 0), 1);
-        store.do_dispatch(&mk(message_sys_flag::TRANSACTION_COMMIT_TYPE, 1));
+        store.do_dispatch(&mut mk(message_sys_flag::TRANSACTION_COMMIT_TYPE, 1));
         assert_eq!(store.get_max_offset_in_queue("TopicX", 0), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2577,7 +2687,7 @@ mod tests {
         use crate::common::message::message_sys_flag;
         let (store, dir) = store("indexfeed");
         let ts = crate::common::message::now_millis();
-        let req = DispatchRequest {
+        let mut req = DispatchRequest {
             topic: "TopicI".to_string(),
             queue_id: 0,
             commit_log_offset: 0,
@@ -2590,8 +2700,9 @@ mod tests {
             sys_flag: message_sys_flag::TRANSACTION_NOT_TYPE,
             prepared_transaction_offset: 0,
             properties_map: std::collections::HashMap::new(),
+            bit_map: Vec::new(),
         };
-        store.do_dispatch(&req);
+        store.do_dispatch(&mut req);
         assert_eq!(store.get_max_offset_in_queue("TopicI", 0), 1);
         assert!(
             store.index_service().lock().unwrap().file_count() > 0,
@@ -2637,6 +2748,109 @@ mod tests {
         let r = store.get_message("TopicW", 0, 0, 10).expect("store readable in test");
         assert_eq!(r.status, GetMessageStatus::Found);
         assert_eq!(r.msg_found_list.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod calc_bitmap_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct StaticSource {
+        entries: Vec<BitmapFilterEntry>,
+    }
+
+    impl BitmapFilterSource for StaticSource {
+        fn bitmap_filters_for(&self, _topic: &str) -> Vec<BitmapFilterEntry> {
+            self.entries.clone()
+        }
+    }
+
+    fn source(entries: Vec<BitmapFilterEntry>) -> Arc<StaticSource> {
+        Arc::new(StaticSource { entries })
+    }
+
+    fn calc_store(name: &str) -> (DefaultMessageStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_dms_{}", name));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = DefaultMessageStore::new(config);
+        store.load().unwrap();
+        (store, dir)
+    }
+
+    fn req(topic: &str, props: HashMap<String, String>) -> DispatchRequest {
+        DispatchRequest {
+            topic: topic.to_string(),
+            queue_id: 0,
+            commit_log_offset: 0,
+            msg_size: 100,
+            tags_code: 0,
+            store_timestamp: 1,
+            consume_queue_offset: 0,
+            keys: String::new(),
+            uniq_key: None,
+            sys_flag: 0,
+            prepared_transaction_offset: 0,
+            properties_map: props,
+            bit_map: Vec::new(),
+        }
+    }
+
+    // Java CommitLogDispatcherCalcBitMap#dispatch：开关关闭/无过滤数据即返（bitMap 不动）。
+    #[test]
+    fn calc_bitmap_disabled_or_empty_leaves_bitmap() {
+        let (store, dir) = calc_store("calc_gate");
+        let d = CommitLogDispatcherCalcBitMap::new(false, source(vec![BitmapFilterEntry {
+            expression_type: "TAG".to_string(),
+            expression: "*".to_string(),
+            bloom_bytes: vec![0xFF],
+        }]));
+        let mut r = req("T", HashMap::new());
+        d.dispatch(&store, &mut r);
+        assert!(r.bit_map.is_empty());
+        let d = CommitLogDispatcherCalcBitMap::new(true, source(vec![]));
+        d.dispatch(&store, &mut r);
+        assert!(r.bit_map.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Java dispatch：命中条目 OR 进位图（TAG "*" 全过 + SQL92 求值命中）；
+    // 未命中条目不置位；setBitMap 落 request.bit_map。
+    #[test]
+    fn calc_bitmap_or_matched_entries() {
+        let (store, dir) = calc_store("calc_or");
+        let d = CommitLogDispatcherCalcBitMap::new(
+            true,
+            source(vec![
+                BitmapFilterEntry {
+                    expression_type: "TAG".to_string(),
+                    expression: "*".to_string(),
+                    bloom_bytes: vec![0x0F, 0x00],
+                },
+                BitmapFilterEntry {
+                    expression_type: "SQL92".to_string(),
+                    expression: "a > 1".to_string(),
+                    bloom_bytes: vec![0xF0, 0x00],
+                },
+                BitmapFilterEntry {
+                    expression_type: "SQL92".to_string(),
+                    expression: "a < 1".to_string(),
+                    bloom_bytes: vec![0x00, 0xFF],
+                },
+            ]),
+        );
+        let mut props = HashMap::new();
+        props.insert("a".to_string(), "5".to_string());
+        let mut r = req("T", props);
+        d.dispatch(&store, &mut r);
+        assert_eq!(r.bit_map, vec![0xFF, 0x00]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
