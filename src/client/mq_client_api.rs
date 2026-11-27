@@ -17,6 +17,7 @@ use crate::client::producer::SendResult;
 use crate::namesrv::route::TopicRouteData;
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 use crate::remoting::net::RemotingClient;
+use crate::store::transaction::EndTransactionRequestHeader;
 
 /// Java: MQClientAPIImpl —— 顶层唯一的 remoting 封装器。
 ///
@@ -206,27 +207,9 @@ impl MQClientAPIImpl {
                         crate::common::message::MessageDecoder::decode(&body[pos..pos + len])
                     {
                         // DecodedMessage → MessageExt（Java: PullResult 的
-                        // List<MessageExt> 携带的正是这些解码字段）
-                        let mut message =
-                            crate::common::message::Message::new(&dm.topic, None, None, dm.body.clone());
-                        // Java: decode 还原的 properties 直接可用（含 UNIQ_KEY 等）
-                        message.properties = dm.properties.clone();
-                        message.flag = dm.flag;
-                        msgs.push(crate::common::message::MessageExt {
-                            message,
-                            queue_id: dm.queue_id,
-                            queue_offset: dm.queue_offset,
-                            commit_log_offset: dm.physical_offset,
-                            sys_flag: dm.sys_flag,
-                            born_timestamp: dm.born_timestamp,
-                            born_host: dm.born_host,
-                            store_timestamp: dm.store_timestamp,
-                            store_host: dm.store_host,
-                            reconsume_times: dm.reconsume_times,
-                            prepared_transaction_offset: dm.prepared_transaction_offset,
-                            // Java: decode 不还原 transactionId（内存字段，不序列化）
-                            transaction_id: None,
-                        });
+                        // List<MessageExt> 携带的正是这些解码字段；收敛至
+                        // MessageExt::from_decoded，见 common::message）
+                        msgs.push(crate::common::message::MessageExt::from_decoded(&dm));
                     }
                     pos += len;
                 }
@@ -357,13 +340,65 @@ impl MQClientAPIImpl {
     }
 }
 
+// ---------------------------------------------------------------------------
+// EndTransactionSender —— 对齐 MQClientAPIImpl#endTransactionOneway
+// ---------------------------------------------------------------------------
+
+/// 37 发射口（Java: MQClientAPIImpl#endTransactionOneway 经 remotingClient.invokeOneway(addr, request, 3000) 发出）。
+/// 生产走 TCP 短连；单测注入 Fake（见 client::transaction 测试）。
+pub trait EndTransactionSender: Send + Sync {
+    fn end_transaction_oneway(
+        &self,
+        broker_addr: &str,
+        header: &EndTransactionRequestHeader,
+        remark: Option<&str>,
+    ) -> Result<(), String>;
+}
+
+/// 生产发送口：RemotingClient::connect(broker_addr) 再 invoke_oneway(request)。
+/// Java 的 timeoutMillis=3000 在 std-only 无对应（invoke_oneway 阻塞建连 + 写出，无超时参数），此处为阻塞语义——偏差已注。
+pub struct TcpEndTransactionSender;
+
+impl EndTransactionSender for TcpEndTransactionSender {
+    fn end_transaction_oneway(
+        &self,
+        broker_addr: &str,
+        header: &EndTransactionRequestHeader,
+        remark: Option<&str>,
+    ) -> Result<(), String> {
+        // Java: createRequestCommand(END_TRANSACTION, header) + setRemark(remark)
+        let mut request = RemotingCommand::create_request(RequestCode::EndTransaction);
+        for (k, v) in header.to_ext_fields() {
+            request.set_ext_field(&k, &v);
+        }
+        request.remark = remark.map(|s| s.to_string());
+        // Java: remotingClient.invokeOneway(addr, request, 3000)
+        // （invoke_oneway 内部 mark_oneway，见 net.rs）
+        let client = RemotingClient::connect(broker_addr).map_err(|e| e.to_string())?;
+        client.invoke_oneway(request).map_err(|e| e.to_string())
+    }
+}
+
+/// Arc 转发（TransactionMQProducer 以 Arc<dyn EndTransactionSender> 持有；与 broker2client.rs 的 CheckSender 转发同构）。
+impl<T: EndTransactionSender + ?Sized> EndTransactionSender for std::sync::Arc<T> {
+    fn end_transaction_oneway(
+        &self,
+        broker_addr: &str,
+        header: &EndTransactionRequestHeader,
+        remark: Option<&str>,
+    ) -> Result<(), String> {
+        (**self).end_transaction_oneway(broker_addr, header, remark)
+    }
+}
+
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests {    use super::*;
     use crate::namesrv::kvconfig::KVConfigManager;
     use crate::namesrv::processor::{namesrv_request_processor, NamesrvRequestContext};
     use crate::namesrv::route::RouteInfoManager;
-    use std::sync::Arc;
+    use crate::remoting::net::RemotingServer;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// 测试 ctx（kv 落盘走独占 temp 文件，互不干扰）。
     fn test_ctx() -> NamesrvRequestContext {
@@ -477,5 +512,64 @@ mod tests {
             .filter(|l| !l.is_empty())
             .map(|l| l.to_string())
             .collect()
+    }
+
+    /// 37 回环：TcpEndTransactionSender 发出的 oneway 帧 code/extFields/remark
+    /// 与 Java endTransactionOneway（END_TRANSACTION + header 反射装配 +
+    /// setRemark + invokeOneway）一致。
+    #[test]
+    fn end_transaction_oneway_wire_properties() {
+        let captured: Arc<Mutex<Vec<RemotingCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let cloned = Arc::clone(&captured);
+        let server = Arc::new(RemotingServer::bind("127.0.0.1:0").unwrap());
+        let addr = server.local_addr().unwrap().to_string();
+        server.register_processor(
+            RequestCode::EndTransaction,
+            Arc::new(move |cmd: &RemotingCommand| {
+                cloned.lock().unwrap().push(cmd.clone());
+                RemotingCommand::create_response(ResponseCode::Success, cmd.opaque)
+            }),
+        );
+        std::thread::spawn(move || {
+            server.run();
+        });
+
+        // Java: endTransaction(producerGroup, tranStateTableOffset, commitLogOffset,
+        // commitOrRollback, fromTransactionCheck=false, transactionId, msgId)
+        let header = EndTransactionRequestHeader::new(
+            "PG_TX",
+            5,
+            100,
+            crate::common::message::message_sys_flag::TRANSACTION_COMMIT_TYPE,
+            false,
+            "tx-1",
+            "msg-1",
+        );
+        TcpEndTransactionSender
+            .end_transaction_oneway(&addr, &header, Some("r"))
+            .expect("oneway send must succeed");
+
+        // oneway 无回包：轮询捕获（10s 超时）。
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if !captured.lock().unwrap().is_empty() || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let got = captured.lock().unwrap();
+        assert_eq!(got.len(), 1, "server must capture exactly one END_TRANSACTION frame");
+        let cmd = &got[0];
+        // Java: RequestCode.END_TRANSACTION = 37
+        assert_eq!(cmd.code, RequestCode::EndTransaction as i32);
+        assert_eq!(cmd.code, 37);
+        assert_eq!(cmd.get_ext_field("producerGroup"), Some("PG_TX"));
+        assert_eq!(cmd.get_ext_field("tranStateTableOffset"), Some("5"));
+        assert_eq!(cmd.get_ext_field("commitLogOffset"), Some("100"));
+        assert_eq!(cmd.get_ext_field("commitOrRollback"), Some("8"));
+        assert_eq!(cmd.get_ext_field("fromTransactionCheck"), Some("false"));
+        assert_eq!(cmd.get_ext_field("transactionId"), Some("tx-1"));
+        assert_eq!(cmd.get_ext_field("msgId"), Some("msg-1"));
+        assert_eq!(cmd.remark.as_deref(), Some("r"));
     }
 }
