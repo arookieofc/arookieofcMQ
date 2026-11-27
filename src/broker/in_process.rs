@@ -11,7 +11,9 @@
 use crate::broker::slave_sync::SlaveSynchronize;
 use crate::client::consumer::{PullResult, PullStatus};
 use crate::client::producer::{SendResult, SendStatus};
-use crate::common::message::{Message, MessageExt, MessageExtBrokerInner};
+use crate::common::message::{
+    Message, MessageExt, MessageExtBrokerInner, message_const, message_sys_flag,
+};
 use crate::store::commit_log::{BrokerRole, MessageStoreConfig};
 use crate::store::default_message_store::{
     DefaultMessageStore, GetMessageStatus,
@@ -112,6 +114,19 @@ impl InProcessBroker {
         ext.queue_id = queue_id;
         ext.message.properties = msg.properties.clone();
         ext.message.flag = msg.flag;
+        // Java: DefaultMQProducerImpl#sendKernelImpl :759-762（tag 42df791）——
+        // TRAN_MSG=true 时挂 TRANSACTION_PREPARED_TYPE 位（sysFlag 随请求头进
+        // broker；processor 侧按属性路由 prepare，CommitLog 侧按位识别半消息）。
+        // 进程内直调无请求头，此处按 Java 原样挂位，保证事务半消息经
+        // CommitLog prologue（PREPARED 位 + 属性双触发）落 half topic。
+        if msg
+            .properties
+            .get(message_const::PROPERTY_TRANSACTION_PREPARED)
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            ext.sys_flag |= message_sys_flag::TRANSACTION_PREPARED_TYPE;
+        }
         let mut inner = MessageExtBrokerInner::from_ext(ext);
 
         let result = self.message_store.put_message(&mut inner);

@@ -27,6 +27,9 @@ pub const CID_RMQ_SYS_PREFIX: &str = "CID_RMQ_SYS_";
 pub const DEFAULT_CONSUMER_TIMEOUT_MILLIS: i64 = 15 * 60 * 1000;
 /// Java: MixAll.NAMESRV_ADDR_ENV（MixAll.java:50）
 pub const NAMESRV_ADDR_ENV: &str = "NAMESRV_ADDR";
+/// Java: MixAll.ROCKETMQ_HOME_ENV（MixAll.java:52）—— `BrokerStartup:145-148`
+/// rocketmqHome 检查的环境变量源
+pub const ROCKETMQ_HOME_ENV: &str = "ROCKETMQ_HOME";
 /// Java: MixAll.NAMESRV_ADDR_PROPERTY（MixAll.java:51）
 pub const NAMESRV_ADDR_PROPERTY: &str = "rocketmq.namesrv.addr";
 /// Java: MixAll.DEFAULT_NAMESRV_ADDR_LOOKUP（MixAll.java:53）
