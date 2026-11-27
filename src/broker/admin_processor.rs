@@ -14,7 +14,7 @@
 //!   `GetConsumerStatusRequestHeader` 解码 → `Broker2Client#getConsumeStatus` 直转聚合
 //!   （`Broker2Client.java:230-298`）。
 //!
-//! 4.9.2 基线注：该 tag 无服务端重置分支（无开关、无 `resetOffsetInner`、无 slave 门；
+//! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
 //! 本移植按 tag 直转形态落地，行号注均为 4.9.2 tag 行号。
 //!
