@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use crate::common::message::{decode_properties, encode_properties};
+use crate::remoting::command::CommandCustomHeader;
 
 /// 默认生产者组
 pub const DEFAULT_PRODUCER_GROUP: &str = "DEFAULT_PRODUCER";
@@ -149,6 +150,14 @@ impl ReplyMessageRequestHeader {
     /// 宽容度（沿 `receive_reply_message` 既有行为，非 Java `@CFNotNull` 严格口径）：
     /// 数值缺失取 0、topic 缺失取空串、properties 缺失取空表、地址缺失取 `None`；
     /// 出现但非法（数值/地址解析失败）→ `Err`（对齐 Java catch 全异常分支）。
+    ///
+    /// 偏差注记（C1 普查）：4.9.2 tag 的 `ReplyMessageRequestHeader.java` 另有
+    /// `producerGroup/defaultTopic/defaultTopicQueueNums/unitMode` 四字段
+    /// （`@CFNotNull`，broker `SEND_REPLY_MESSAGE[V2]` 发送侧装配用），326 推送
+    /// （broker→client）只带本结构十字段；client `receiveReplyMessage` 只读这
+    /// 十字段。缺失四字段在 Java 解码侧同样留初值（try 内 throw 被 catch 吞），
+    /// `checkFields()` 为空 —— 本结构即按"推送子集"建模，既有测试
+    /// （空表解码 `Ok`）已 pin 住该宽容口径，不收紧。
     pub fn from_ext_fields(fields: &HashMap<String, String>) -> Result<Self, String> {
         let parse_i32 = |key: &str| -> Result<i32, String> {
             match fields.get(key) {
@@ -175,7 +184,7 @@ impl ReplyMessageRequestHeader {
                     .map_err(|_| format!("{} format wrong", key)),
             }
         };
-        Ok(Self {
+        let header = Self {
             topic: fields.get("topic").cloned().unwrap_or_default(),
             queue_id: parse_i32("queueId")?,
             store_timestamp: parse_i64("storeTimestamp")?,
@@ -189,7 +198,11 @@ impl ReplyMessageRequestHeader {
             },
             born_timestamp: parse_i64("bornTimestamp")?,
             reconsume_times: parse_i32("reconsumeTimes")?,
-        })
+        };
+        // Java: decodeCommandCustomHeader 末尾 objectHeader.checkFields()
+        // （ReplyMessageRequestHeader.java 空实现）。
+        header.check_fields()?;
+        Ok(header)
     }
 
     /// 装配 326 请求 extFields（Java: `createRequestCommand(PUSH_REPLY_MESSAGE_TO_CLIENT,
@@ -224,6 +237,14 @@ impl ReplyMessageRequestHeader {
             self.reconsume_times.to_string(),
         );
         fields
+    }
+}
+
+impl CommandCustomHeader for ReplyMessageRequestHeader {
+    /// Java: `checkFields()` 为空实现（`ReplyMessageRequestHeader.java` 原文）
+    /// —— 推送子集宽容口径见 `from_ext_fields` 偏差注记。
+    fn check_fields(&self) -> Result<(), String> {
+        Ok(())
     }
 }
 

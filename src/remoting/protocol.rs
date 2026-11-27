@@ -1347,4 +1347,68 @@ mod tests {
         let decoded = decode_frame(&frame).unwrap();
         assert!(decoded.remark.is_none(), "空串 remark 须与 null 同编码");
     }
+
+    /// C1 双协议补边（Java `RocketMQSerializable` / `RemotingSerializable` +
+    /// `NettyDecoder`）：
+    /// 1. 空 body（`Some(vec![])`）编码 bodyLen=0，解码回 `None`
+    ///    （Java `bodyLength > 0` 才读体、否则留 null 同义）；
+    /// 2. 长 body（64KB，多字节长度字段）roundtrip + int32 总长字段自洽；
+    /// 3. serializeType 标志位：JSON=0 / ROCKETMQ=1，且解码回填对应分支；
+    /// 4. 超长帧在分配 body 缓冲前拒绝（Java `TooLongFrameException` 同义）。
+    #[test]
+    fn c1_frame_edges_empty_long_body_mark_bits() {
+        // 1. 空 body → None
+        let mut empty = RemotingCommand::create_request(RequestCode::HeartBeat);
+        empty.serialize_type_current_rpc = SerializeType::RocketMq;
+        empty.body = Some(vec![]);
+        let frame = encode_frame(&empty);
+        let decoded = decode_frame(&frame).unwrap();
+        assert!(
+            decoded.body.is_none(),
+            "空 body 须与 null 同编码（Java bodyLength=0→null）"
+        );
+
+        // 2. 长 body roundtrip
+        let mut big = RemotingCommand::create_request(RequestCode::SendMessage);
+        big.serialize_type_current_rpc = SerializeType::RocketMq;
+        big.body = Some(vec![0xABu8; 65536]);
+        let big_frame = encode_frame(&big);
+        assert_eq!(
+            i32::from_be_bytes(big_frame[0..4].try_into().unwrap()) as usize + 4,
+            big_frame.len(),
+            "长帧 int32 总长须自洽"
+        );
+        let big_decoded = decode_frame(&big_frame).unwrap();
+        assert_eq!(
+            big_decoded.body.as_deref(),
+            Some(&vec![0xABu8; 65536][..]),
+            "64KB body 须完整 roundtrip"
+        );
+
+        // 3. JSON 分支标志位 0 + 解码回填 Json
+        let json_cmd = RemotingCommand::create_request(RequestCode::HeartBeat);
+        assert_eq!(
+            json_cmd.serialize_type_current_rpc,
+            SerializeType::Json,
+            "默认分支须为 JSON"
+        );
+        let json_frame = encode_frame(&json_cmd);
+        assert_eq!(json_frame[4], 0, "JSON 分支 serializeType 标志须为 0");
+        let json_decoded = decode_frame(&json_frame).unwrap();
+        assert_eq!(
+            json_decoded.serialize_type_current_rpc,
+            SerializeType::Json,
+            "JSON 帧须回填 serializeTypeCurrentRPC=Json"
+        );
+
+        // 4. 超长帧：length+4 > 16MB → 分配前拒绝
+        let too_long = (FRAME_MAX_LENGTH as i32 - 4 + 1).to_be_bytes();
+        let mut cur = Cursor::new(too_long.to_vec());
+        let err = read_frame(&mut cur).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "超长帧须 InvalidData 拒绝"
+        );
+    }
 }
