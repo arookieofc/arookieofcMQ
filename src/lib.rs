@@ -6,3 +6,4 @@ pub mod messages_queue;
 pub mod namesrv;
 pub mod remoting;
 pub mod store;
+pub mod tools;
