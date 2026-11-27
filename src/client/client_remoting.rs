@@ -1364,6 +1364,20 @@ pub struct ConsumeMessageDirectlyResult {
     pub remark: String,
 }
 
+impl std::fmt::Display for ConsumeMessageDirectlyResult {
+    /// Java: `ConsumeMessageDirectlyResult#toString`（`toString.java` 行内拼接）：
+    /// `"ConsumeMessageDirectlyResult [order=" + … + ", spentTimeMills=" + … + "]"`。
+    /// 偏差：本子集无 `spentTimeMills` 字段（编解码同为四键子集，见结构体注），
+    /// 展示面止于 `remark`（`queryMsgById/queryMsgByUniqueKey` 的 `printf("%s", result)` 面）。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ConsumeMessageDirectlyResult [order={}, autoCommit={}, consumeResult={}, remark={}]",
+            self.order, self.auto_commit, self.consume_result, self.remark
+        )
+    }
+}
+
 /// Java: `ConsumeMessageDirectlyResult.encode()`（`RemotingSerializable.encode` → fastjson）。
 pub fn encode_consume_message_directly_result(r: &ConsumeMessageDirectlyResult) -> Vec<u8> {
     let mut s = String::from("{\"autoCommit\":");
