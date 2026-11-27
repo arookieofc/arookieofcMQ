@@ -259,6 +259,9 @@ pub enum RequestCode {
     /// Java: RequestCode.java:110 RESET_CONSUMER_OFFSET_IN_CONSUMER = 211（client 侧重置位点）
     ResetConsumerOffsetInConsumer = 211,
     /// Java: RequestCode.java:111 RESET_CONSUMER_OFFSET_IN_BROKER = 212（broker 侧重置位点）
+    /// —— reserved/unhandled：上游 `AdminBrokerProcessor`（4.9.2 tag 与 master）
+    /// 均无该码 `case`，参考快照内其它处理器亦无消费（仅 `RequestCode` 定义，
+    /// 212 出处唯一）；故此处保留数值、不建分发臂（Wave B6 核实）。
     ResetConsumerOffsetInBroker = 212,
     /// Java: RequestCode.java:113 ADJUST_CONSUMER_THREAD_POOL = 213（调 consumer 线程池）
     AdjustConsumerThreadPool = 213,

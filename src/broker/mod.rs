@@ -6,6 +6,7 @@
 //!   remoting 网络层落地之前，`InProcessBroker` 承担 Processor 的转接职责，
 //!   保持 client → broker → store 的调用链形状与 Java 一致。
 
+pub mod admin_processor;
 pub mod broker2client;
 pub mod check_service;
 pub mod client_manager;
