@@ -21,7 +21,7 @@
 //!               sysFlag / commitOffset / suspendTimeoutMillis / subVersion /
 //!               subscription / expressionType
 //! QUERY_MESSAGE: topic / key / maxNum / beginTimestamp / endTimestamp
-//!               （+ ext `UNIQUE_MSG_QUERY_FLAG=true` 时 maxNum 改写为默认 32）
+//!               （+ ext `_UNIQUE_KEY_QUERY=true` 时 maxNum 改写为默认 32）
 //! VIEW_MESSAGE_BY_ID: offset（CommitLog 物理偏移）
 
 use std::collections::HashMap;
@@ -2317,12 +2317,10 @@ fn ensure_pull_hold_timer() {
 // org.apache.rocketmq.broker.processor.QueryMessageProcessor
 // ---------------------------------------------------------------------------
 
-/// 对齐 `MixAll#UNIQUE_MSG_QUERY_FLAG`（按 uniqKey 查询时改写 maxNum 的开关 ext 键；
-/// QueryMessageProcessor.java:83 行）。
-const UNIQUE_MSG_QUERY_FLAG: &str = "UNIQUE_MSG_QUERY_FLAG";
-/// 对齐 `MessageStoreConfig#getDefaultQueryMaxNum`（默认 32；uniq 查询改写目标，
-/// QueryMessageProcessor.java:85 行）。
-const DEFAULT_QUERY_MAX_NUM: i32 = 32;
+// 中文注释：线键与默认值正源均在 `crate::broker::query_processor`
+//（`UNIQUE_MSG_QUERY_FLAG = "_UNIQUE_KEY_QUERY"`，`org.apache.rocketmq.common.MixAll`
+// MixAll.java:80；`DEFAULT_QUERY_MAX_NUM = 32`，`MessageStoreConfig#getDefaultQueryMaxNum`；
+// 本桩不再自立本地常量，调用处直引正源，避免把常量名 `"UNIQUE_MSG_QUERY_FLAG"` 误作线键值）。
 
 /// 对齐 `QueryMessageProcessor#processRequest`（52-64 行）：
 /// 12 → queryMessage；33 → viewMessageById；其它 → REQUEST_CODE_NOT_SUPPORTED
@@ -2356,16 +2354,27 @@ fn query_message(ctx: &BrokerRequestContext, request: &RemotingCommand) -> Remot
     let mut max_num: i32 = request
         .get_ext_field("maxNum")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_QUERY_MAX_NUM);
-    let is_unique = request
-        .get_ext_field(UNIQUE_MSG_QUERY_FLAG)
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+        .unwrap_or(crate::broker::query_processor::DEFAULT_QUERY_MAX_NUM);
+    // 中文注释：uniq 判定复用正源单源 `crate::broker::query_processor::is_unique_key_query`
+    //（`org.apache.rocketmq.broker.processor.QueryMessageProcessor#queryMessage` Java 83-86 行
+    // `"true".equals(ext.get("_UNIQUE_KEY_QUERY"))` 大小写敏感；线键为 `MixAll#UNIQUE_MSG_QUERY_FLAG`
+    // `org.apache.rocketmq.common.MixAll` MixAll.java:80 值 `"_UNIQUE_KEY_QUERY"`；
+    // 值语义 `store::index_file::is_unique_key_query_flag`；本桩不再用 `eq_ignore_ascii_case`，
+    // `True`/`TRUE` 须被拒，见 `query_message_no_index_not_found`）。
+    let is_unique = crate::broker::query_processor::is_unique_key_query(request);
     if is_unique {
-        // Java 83-86 行：uniq 查询改写为默认最大条数。
-        max_num = DEFAULT_QUERY_MAX_NUM;
+        // 中文注释：Java 83-86 行 uniq 分支 `if (isUniqueKey) maxNum = defaultQueryMaxNum;` 落实改写
+        //（本仓正源 `broker::query_processor` `decode_query_request` + `handle_query_message` 同语义；
+        // Round2 本桩无 IndexFile 恒落空回 QUERY_NOT_FOUND，有效值经下述 cfg(test) 钩观测，
+        // 待索引接入后直传 `queryMessage`）。
+        max_num = crate::broker::query_processor::DEFAULT_QUERY_MAX_NUM;
     }
+    // 中文注释：生产 wire 与 Java 一致（`QueryMessageResponseHeader` 仅回填两个 0 字段，不新增线上 ext）；
+    // `effectiveMaxNum` 仅 cfg(test) 下设置，供单测断言改写是否落实。
+    #[cfg(not(test))]
     let _ = max_num;
+    #[cfg(test)]
+    response.set_ext_field("effectiveMaxNum", &max_num.to_string());
     // Java 94-95 行：响应头回填（无索引恒 0，见 deviations）。
     response.set_ext_field("indexLastUpdatePhyoffset", "0");
     response.set_ext_field("indexLastUpdateTimestamp", "0");
@@ -2593,8 +2602,27 @@ mod tests {
     use crate::store::commit_log::MessageStoreConfig;
     use std::path::PathBuf;
 
+    // 中文注释：进程级全局态串行锁 —— hold 表/outbox（`OnceLock` 静态，经
+    // `pull_hold_table`/`pull_hold_outbox`）、`ENABLE_PROPERTY_FILTER` 等开关与
+    // `reset_send_state_for_test` 复位均为进程共享；`pull_long_polling_suspend_and_wakeup`
+    //（`PullMessageProcessor` 长轮询挂起/唤醒）等对 hold 表/outbox 做精确计数，
+    // 与兄弟测试及开关翻转测试并行时互扰；此前仅靠注释要求 `--test-threads=1`，无强制。
+    // 受影响测试（`pull_sql92_gate_disabled` / `pull_sql92_evaluates_hit_and_miss` /
+    // `pull_long_polling_suspend_and_wakeup` / `pull_hold_timeout_wakeup` /
+    // `pull_short_polling_timeout_branch`）首行以 `let _serial = test_serial_guard();`
+    // 持有串行化（`MutexGuard` 存活期即临界区）。
+    static TEST_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
+
+    // 中文注释：取测试串行锁（容忍毒化：持锁测试 panic 后后续测试仍可继续，由各自断言判定成败）。
+    fn test_serial_guard() -> std::sync::MutexGuard<'static, ()> {
+        TEST_SERIAL
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     fn ctx(name: &str) -> (Arc<BrokerRequestContext>, PathBuf) {
-        // 文件内全局发送态按测试隔离（单线程跑单测）。
+        // 文件内全局发送态按测试隔离（串行锁保护的单测内串行调用，见 TEST_SERIAL）。
         reset_send_state_for_test();
         let dir = std::env::temp_dir().join(format!("arookieofc_mq_proc_{}", name));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3845,8 +3873,19 @@ mod tests {
     /// SYSTEM_ERROR + 原文 remark。
     #[test]
     fn pull_sql92_gate_disabled() {
+        let _serial = test_serial_guard();
         let (ctx, dir) = ctx("sql92gate");
         register_rw_topic_for_test("PT", 1);
+        // 中文注释：defer 语义恢复开关（`Drop` 即恢复旧值，断言失败 panic/早返亦恢复；
+        // `PullMessageProcessor` 223-228 行门控读 `enablePropertyFilter`，并行/乱序时不污染兄弟测试；
+        // 入口 `ctx()` 已复位为 true，此处为出口 hygiene）。
+        struct RestorePropertyFilter(bool);
+        impl Drop for RestorePropertyFilter {
+            fn drop(&mut self) {
+                set_enable_property_filter_for_test(self.0);
+            }
+        }
+        let _restore = RestorePropertyFilter(ENABLE_PROPERTY_FILTER.load(Ordering::Relaxed));
         set_enable_property_filter_for_test(false);
         let resp = pull_message_processor(&ctx, &pull_with_sub("G", "PT", 0, 0, 4, "a > 1", "SQL92"));
         assert_eq!(resp.code, ResponseCode::SystemError as i32);
@@ -3862,6 +3901,7 @@ mod tests {
     /// 命中 `a > 5`（a=10）→ SUCCESS 且仅一条；不命中（a=1）→ NO_MATCHED_MESSAGE。
     #[test]
     fn pull_sql92_evaluates_hit_and_miss() {
+        let _serial = test_serial_guard();
         let (ctx, dir) = ctx("sql92eval");
         // 中文注释：属性串格式 `k\u{1}v`（见 parse_property_string）。
         let mut r1 = send_request("QT", 0, b"hit");
@@ -3974,6 +4014,7 @@ mod tests {
     /// notify → outbox 收到 SUCCESS 唤醒响应。
     #[test]
     fn pull_long_polling_suspend_and_wakeup() {
+        let _serial = test_serial_guard();
         let (ctx, dir) = ctx("hold_wakeup");
         register_rw_topic_for_test("HT", 1);
         let mut req = pull_with_sub("G", "HT", 0, 0, 6, "*", "TAG");
@@ -3997,6 +4038,7 @@ mod tests {
     /// 超时条目重查（仍空 → PULL_NOT_FOUND 进 outbox）。
     #[test]
     fn pull_hold_timeout_wakeup() {
+        let _serial = test_serial_guard();
         let (ctx, dir) = ctx("hold_timeout");
         // 定时线程关断以保证确定性（显式单步覆盖超时逻辑）。
         set_hold_timer_enabled_for_test(false);
@@ -4019,6 +4061,7 @@ mod tests {
     /// `shortPollingTimeMills`，与 `suspendTimeoutMillis` 无关。
     #[test]
     fn pull_short_polling_timeout_branch() {
+        let _serial = test_serial_guard();
         let (ctx, dir) = ctx("shortpoll");
         set_hold_timer_enabled_for_test(false);
         set_long_polling_enable_for_test(false);
@@ -4053,18 +4096,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// QUERY_MESSAGE 无索引回 QUERY_NOT_FOUND（122-124 行）+ 响应头回填 0；
-    /// `UNIQUE_MSG_QUERY_FLAG=true` 改写 maxNum（83-86 行，无可观测差，覆盖分支）。
+    /// QUERY_MESSAGE 无索引回 QUERY_NOT_FOUND（`QueryMessageProcessor#queryMessage` 122-124 行）+ 响应头回填 0；
+    /// uniq 改写 maxNum（`QueryMessageProcessor#queryMessage` 83-86 行 `if (isUniqueKey) maxNum = defaultQueryMaxNum;`，
+    /// 线键 `MixAll#UNIQUE_MSG_QUERY_FLAG` MixAll.java:80 值 `"_UNIQUE_KEY_QUERY"`，
+    /// `"true".equals(...)` 大小写敏感；改写经 `effectiveMaxNum`（cfg(test) 观测钩）断言）。
     #[test]
     fn query_message_no_index_not_found() {
         let (ctx, dir) = ctx("query_noidx");
-        let mut req = RemotingCommand::create_request(RequestCode::QueryMessage);
-        req.set_ext_field("topic", "QT");
-        req.set_ext_field("key", "some-key");
-        req.set_ext_field("maxNum", "64");
-        req.set_ext_field("beginTimestamp", "0");
-        req.set_ext_field("endTimestamp", &crate::common::message::now_millis().to_string());
-        let resp = query_message_processor(&ctx, &req);
+        let end = crate::common::message::now_millis().to_string();
+        let make_req = |key: &str, flag: Option<&str>| {
+            let mut r = RemotingCommand::create_request(RequestCode::QueryMessage);
+            r.set_ext_field("topic", "QT");
+            r.set_ext_field("key", key);
+            r.set_ext_field("maxNum", "64");
+            r.set_ext_field("beginTimestamp", "0");
+            r.set_ext_field("endTimestamp", &end);
+            if let Some(v) = flag {
+                r.set_ext_field("_UNIQUE_KEY_QUERY", v);
+            }
+            r
+        };
+        // 中文注释：基线无 uniq 标志 → 有效值保持请求值 64，落空回 QUERY_NOT_FOUND + 响应头 0。
+        let resp = query_message_processor(&ctx, &make_req("some-key", None));
         assert_eq!(resp.code, ResponseCode::QueryNotFound as i32);
         assert_eq!(
             resp.remark.as_deref(),
@@ -4072,16 +4125,24 @@ mod tests {
         );
         assert_eq!(resp.get_ext_field("indexLastUpdatePhyoffset"), Some("0"));
         assert_eq!(resp.get_ext_field("indexLastUpdateTimestamp"), Some("0"));
+        assert_eq!(resp.get_ext_field("effectiveMaxNum"), Some("64"));
 
-        let mut uniq = RemotingCommand::create_request(RequestCode::QueryMessage);
-        uniq.set_ext_field("topic", "QT");
-        uniq.set_ext_field("key", "uniq-1");
-        uniq.set_ext_field("maxNum", "64");
-        uniq.set_ext_field("beginTimestamp", "0");
-        uniq.set_ext_field("endTimestamp", &crate::common::message::now_millis().to_string());
-        uniq.set_ext_field("UNIQUE_MSG_QUERY_FLAG", "true");
-        let uresp = query_message_processor(&ctx, &uniq);
+        // 中文注释：真键 + 小写 "true"（大小写敏感命中）→ 改写为默认 32（Java 83-86 行）。
+        let uresp = query_message_processor(&ctx, &make_req("uniq-1", Some("true")));
         assert_eq!(uresp.code, ResponseCode::QueryNotFound as i32);
+        assert_eq!(uresp.get_ext_field("effectiveMaxNum"), Some("32"));
+
+        // 中文注释：大小写敏感：`True`/`TRUE` 被拒（Java `"true".equals` 语义）→ 保持 64。
+        for rejected in ["True", "TRUE"] {
+            let r = query_message_processor(&ctx, &make_req("uniq-1", Some(rejected)));
+            assert_eq!(r.code, ResponseCode::QueryNotFound as i32, "flag={}", rejected);
+            assert_eq!(r.get_ext_field("effectiveMaxNum"), Some("64"), "flag={}", rejected);
+        }
+        // 中文注释：错键（历史桩误用的常量名）不触发改写 → 保持 64（防回归）。
+        let mut wrong = make_req("uniq-1", None);
+        wrong.set_ext_field("UNIQUE_MSG_QUERY_FLAG", "true");
+        let wresp = query_message_processor(&ctx, &wrong);
+        assert_eq!(wresp.get_ext_field("effectiveMaxNum"), Some("64"));
         assert!(!query_reject_request(), "rejectRequest 恒 false");
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -47,9 +47,7 @@ pub const UNIQUE_MSG_QUERY_FLAG: &str = "_UNIQUE_KEY_QUERY";
 /// `"true".equals(ext.get("_UNIQUE_KEY_QUERY"))` 大小写敏感；值语义委托
 /// `store::index_file::is_unique_key_query_flag`（全仓唯一值判定点），
 /// `decode_query_request` 与 `handle_query_message` 均引用此处，
-/// 避免两处各自推导分叉（注：同仓 `broker::processor` 存根另有一份本地
-/// 常量与 `eq_ignore_ascii_case` 推导，键名/大小写语义均与 Java 原文不符，
-/// 待后续收敛到此处；本文件内已单源）。
+/// 全仓唯一值判定点（`broker::processor` 桩亦直引本函数，已收敛）。
 pub fn is_unique_key_query(request: &RemotingCommand) -> bool {
     is_unique_key_query_flag(request.get_ext_field(UNIQUE_MSG_QUERY_FLAG))
 }
@@ -226,7 +224,22 @@ pub fn read_raw_message_bytes(store: &DefaultMessageStore, offset: i64) -> Optio
     for f in store.commit_log.get_mapped_files() {
         let from = f.file_from_offset;
         let size = f.file_size() as i64;
-        if offset < from || offset + 4 > from + size {
+        // Java 原文：CommitLog#getData(offset)（DefaultMessageStore#queryMessage 内 getData+limit(size) 段）
+        // 越界抛异常被 catch 记录并跳过，线程不死；QueryMessageProcessor#queryMessage
+        //（FETCHED2-QueryMessageProcessor.java:122-124）落空分支回 QUERY_NOT_FOUND。
+        // 此处 offset=i64::MAX 时 offset+4 在 debug 下 panic，故用 checked_add：任一加法溢出
+        // 按越界 continue，最终落空 None，与 Java 落空语义一致。
+        // 注意：第 236 行 pos+len 的 usize 加法保持现状不改（len 系 i32 as usize，负数符号扩展
+        // 成巨大值但不溢出，pos+len<2^64 恒成立）。
+        let end = match offset.checked_add(4) {
+            Some(v) => v,
+            None => continue,
+        };
+        let file_end = match from.checked_add(size) {
+            Some(v) => v,
+            None => continue,
+        };
+        if offset < from || end > file_end {
             continue;
         }
         let pos = (offset - from) as usize;
@@ -379,8 +392,9 @@ mod tests {
     ) -> i64 {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Java: producer `sendKernelImpl` 首行 `setUniqID` ——真实落盘消息恒带
-        // 互异 UNIQ_KEY；索引 `T#uniq` 条目交错使同槽首条遮蔽（Java 一致行为，
-        // 见 `slot_chain_wiring_matches_java`）落在 uniq 条目而非 KEYS 条目上。
+        // 互异 UNIQ_KEY；Java 正本 1 基下首条可达（`IndexHeader#indexCount` 初值 1，
+        // release-4.9.2 store/index/IndexHeader.java 构造器），无需以 uniq 躲遮蔽，
+        // 此处保留互异 uniq 仅为复刻真实落盘形状。
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let host = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
         let mut ext = MessageExt::new(topic, body.to_vec(), host);
@@ -678,5 +692,19 @@ mod tests {
         assert_eq!(ResponseCode::QueryNotFound as i32, 22);
         assert_eq!(ResponseCode::MessageIllegal as i32, 13);
         assert_eq!(DEFAULT_QUERY_MAX_NUM, 32);
+    }
+
+    /// 整数溢出回归：ext[offset]=i64::MAX 时不得 panic，落空 None。
+    /// Java 原文：CommitLog#getData(offset) 越界抛异常被 DefaultMessageStore#queryMessage catch 跳过
+    ///（FETCHED2-QueryMessageProcessor.java:122-124 落空分支），线程不死；Rust debug 下裸 i64 加法
+    /// offset+4 会 panic，故此处断言 checked_add 路径不断言 panic 且返回 None。
+    #[test]
+    fn read_raw_message_bytes_max_offset_no_panic_returns_none() {
+        let (store, dir) = test_store("overflow_max");
+        let mut index = IndexService::new("mem", 64, 256);
+        put_with_keys(&store, &mut index, "T", "k1", b"m1");
+        let got = read_raw_message_bytes(&store, i64::MAX);
+        assert_eq!(got, None, "i64::MAX 偏移须落空 None 且不得 panic");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
