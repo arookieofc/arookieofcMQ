@@ -233,6 +233,19 @@ impl ProcessQueue {
         inner.consuming.clear();
     }
 
+    /// Java: `clear()`（`ProcessQueue.java:345-360`）。
+    ///
+    /// 清空消息树 + 顺序暂存区，计数/字节/最大位点归零（`msgAccCnt` 不动，
+    /// Java 原文亦不重置）。LitePull `seek` 前清缓存用（`clearMessageQueueInCache`）。
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.tree.clear();
+        inner.consuming.clear();
+        inner.count = 0;
+        inner.size_bytes = 0;
+        inner.queue_offset_max = 0;
+    }
+
     /// Java: `makeMessageToConsumeAgain(List<MessageExt>)`（`ProcessQueue.java:246-300`）。
     ///
     /// 并发消费失败的消息插回树头部（按原 queueOffset 回填）。
@@ -441,8 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn lock_expiry_and_drop_flags() {
-        // Java isLockExpired：now - lastLock > 30000；dropped 标记读写。
+    fn lock_expiry_and_drop_flags() {        // Java isLockExpired：now - lastLock > 30000；dropped 标记读写。
         let pq = ProcessQueue::new();
         assert!(!pq.is_dropped());
         pq.set_dropped(true);
@@ -455,5 +467,20 @@ mod tests {
         assert!(!pq.is_pull_expired());
         pq.update_last_pull_timestamp();
         assert!(!pq.is_pull_expired());
+    }
+
+    #[test]
+    fn clear_resets_tree_and_counters() {
+        // Java ProcessQueue.java:345-360：树/暂存区/计数/字节/最大位点归零。
+        let pq = ProcessQueue::new();
+        pq.put_message(vec![msg_at(7, now_millis()), msg_at(8, now_millis())]);
+        let _ = pq.take_messages(1);
+        assert!(pq.has_temp_message());
+        pq.clear();
+        assert_eq!(pq.msg_count(), 0);
+        assert_eq!(pq.msg_size_bytes(), 0);
+        assert_eq!(pq.queue_offset_max(), 0);
+        assert!(!pq.has_temp_message());
+        assert!(pq.snapshot_offsets().is_empty());
     }
 }

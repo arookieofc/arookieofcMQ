@@ -831,11 +831,15 @@ pub enum MessageModel {
 
 /// Java: `org.apache.rocketmq.common.consumer.ConsumeFromWhere`
 /// （`RebalancePushImpl#consumeFromWhere`，见 canonical
-/// `RebalancePushImpl.java:35-37`）。
+/// `RebalancePushImpl.java:35-37`；`CONSUME_FROM_FIRST_OFFSET` 见
+/// `consumer/ConsumeFromWhere.java:19`，LitePull `setConsumeFromWhere`
+/// 限定三态 `LAST/FIRST/TIMESTAMP` 用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsumeFromWhere {
     /// Java: `CONSUME_FROM_LAST_OFFSET`（默认）
     ConsumeFromLastOffset,
+    /// Java: `CONSUME_FROM_FIRST_OFFSET`（有记录用记录，无记录从 0 起拉）
+    ConsumeFromFirstOffset,
     /// Java: `CONSUME_FROM_MIN_OFFSET`
     ConsumeFromMinOffset,
     /// Java: `CONSUME_FROM_MAX_OFFSET`
@@ -1445,6 +1449,8 @@ impl<S: AllocateMessageQueueStrategy> RebalancePushImpl<S> {
                     Ok(max_offset)
                 }
             }
+            // Java RebalancePushImpl.java: FIRST 分支（-1 → 0）。
+            ConsumeFromWhere::ConsumeFromFirstOffset => Ok(0),
             ConsumeFromWhere::ConsumeFromMinOffset => Ok(min_offset),
             ConsumeFromWhere::ConsumeFromMaxOffset => Ok(max_offset),
             ConsumeFromWhere::ConsumeFromTimestamp => Ok(min_offset),
@@ -1461,6 +1467,785 @@ impl<S: AllocateMessageQueueStrategy> RebalancePushImpl<S> {
         } else {
             None
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave D2 —— consistent hash + pull-side rebalance
+// ---------------------------------------------------------------------------
+//
+// - `HashFunction` / `Node` / `VirtualNode` / `ConsistentHashRouter` ↔
+//   `common/src/main/java/org/apache/rocketmq/common/consistenthash/` 下四文件
+//   （tag `rocketmq-all-4.9.2`；`MD5Hash` 为 `ConsistentHashRouter` 私有静态类）。
+// - `AllocateMessageQueueConsistentHash` ↔
+//   `client/.../consumer/rebalance/AllocateMessageQueueConsistentHash.java:101`。
+// - `RebalancePullImpl` ↔ `client/.../impl/consumer/RebalancePullImpl.java:75`；
+//   `RebalanceLitePullImpl` ↔ `client/.../impl/consumer/RebalanceLitePullImpl.java:147`。
+//   两者 `do_rebalance` 走基类 `RebalanceImpl.java:217-237` 流程（订阅迭代 +
+//   `rebalanceByTopic` + 变化即 `messageQueueChanged`），`dispatchPullRequest`
+//   空实现故表更新不派发（`update_table_no_dispatch`），pull 任务由
+//   schedule/lite 面自持（`consumer.rs` 对应驱动）。
+
+// ----- common/consistenthash/* -----
+
+/// Java: `common/consistenthash/HashFunction.java:23`（`long hash(String key)`）。
+pub trait HashFunction: Send + Sync {
+    /// Java: `hash(key)`。
+    fn hash(&self, key: &str) -> i64;
+}
+
+/// Java: `common/consistenthash/Node.java:26`（`String getKey()`）。
+pub trait Node {
+    /// Java: `getKey()`。
+    fn key(&self) -> String;
+}
+
+/// Java: `common/consistenthash/VirtualNode.java:35`
+/// （`VirtualNode(physicalNode, replicaIndex)`；`getKey()` 为
+/// `physicalKey + "-" + replicaIndex`，见 Java:27-29）。
+#[derive(Debug, Clone)]
+pub struct VirtualNode<T> {
+    physical_node: T,
+    replica_index: usize,
+}
+
+impl<T: Node> VirtualNode<T> {
+    /// Java: `VirtualNode(T physicalNode, int replicaIndex)`。
+    pub fn new(physical_node: T, replica_index: usize) -> Self {
+        Self {
+            physical_node,
+            replica_index,
+        }
+    }
+
+    /// Java: `getPhysicalNode()`。
+    pub fn physical_node(&self) -> &T {
+        &self.physical_node
+    }
+
+    /// Java: `isVirtualNodeOf(pNode)`（物理键相等）。
+    pub fn is_virtual_node_of(&self, node: &T) -> bool {
+        self.physical_node.key() == node.key()
+    }
+}
+
+impl<T: Node> Node for VirtualNode<T> {
+    /// Java: `getKey()`（Java:27-29）。
+    fn key(&self) -> String {
+        format!("{}-{}", self.physical_node.key(), self.replica_index)
+    }
+}
+
+/// Java: `ConsistentHashRouter.ClientNode` 实为
+/// `AllocateMessageQueueConsistentHash.ClientNode`
+/// （`AllocateMessageQueueConsistentHash.java:88-98` 私有静态类，裹 `clientID`）。
+#[derive(Debug, Clone)]
+struct ClientNode {
+    client_id: String,
+}
+
+impl Node for ClientNode {
+    fn key(&self) -> String {
+        self.client_id.clone()
+    }
+}
+
+/// Java: `common/consistenthash/ConsistentHashRouter.java:124`
+/// （哈希环 `TreeMap<Long, VirtualNode<T>>`；默认 `MD5Hash`）。
+pub struct ConsistentHashRouter<T> {
+    ring: BTreeMap<i64, VirtualNode<T>>,
+    hash: Box<dyn HashFunction>,
+}
+
+impl<T: Node + Clone> ConsistentHashRouter<T> {
+    /// Java: `ConsistentHashRouter(pNodes, vNodeCount)`（默认 MD5）。
+    pub fn new(nodes: Vec<T>, virtual_node_count: usize) -> Self {
+        Self::with_hash(nodes, virtual_node_count, Box::new(Md5Hash))
+    }
+
+    /// Java: `ConsistentHashRouter(pNodes, vNodeCount, hashFunction)`
+    /// （Java:36-51；`hashFunction == null` 抛 NPE，Rust 以非空类型保证）。
+    pub fn with_hash(
+        nodes: Vec<T>,
+        virtual_node_count: usize,
+        hash: Box<dyn HashFunction>,
+    ) -> Self {
+        let mut router = Self {
+            ring: BTreeMap::new(),
+            hash,
+        };
+        for node in &nodes {
+            router.add_node(node, virtual_node_count);
+        }
+        router
+    }
+
+    /// Java: `addNode(pNode, vNodeCount)`（Java:59-69；`< 0` 抛 IAE，
+    /// Rust `usize` 无负值；序号接已有副本数续排）。
+    pub fn add_node(&mut self, node: &T, virtual_node_count: usize) {
+        let existing = self.get_existing_replicas(node);
+        for i in 0..virtual_node_count {
+            let vnode = VirtualNode::new(node.clone(), existing + i);
+            self.ring.insert(self.hash.hash(&vnode.key()), vnode);
+        }
+    }
+}
+
+impl<T: Node> ConsistentHashRouter<T> {
+    /// Java: `removeNode(pNode)`（Java:74-86）。
+    pub fn remove_node(&mut self, node: &T) {
+        let stale: Vec<i64> = self
+            .ring
+            .iter()
+            .filter(|(_, v)| v.is_virtual_node_of(node))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in stale {
+            self.ring.remove(&k);
+        }
+    }
+
+    /// Java: `routeNode(objectKey)`（Java:92-102）：空环返 `None`
+    /// （Java `null`）；否则首个 `>= hash` 的虚节点，环绕取首节点。
+    pub fn route_node(&self, object_key: &str) -> Option<&T> {
+        if self.ring.is_empty() {
+            return None;
+        }
+        let h = self.hash.hash(object_key);
+        self.ring
+            .range(h..)
+            .next()
+            .or_else(|| self.ring.iter().next())
+            .map(|(_, v)| v.physical_node())
+    }
+
+    /// Java: `getExistingReplicas(pNode)`（Java:104-112）。
+    pub fn get_existing_replicas(&self, node: &T) -> usize {
+        self.ring
+            .values()
+            .filter(|v| v.is_virtual_node_of(node))
+            .count()
+    }
+
+    /// 环规模（观测口；Java 无，测试用）。
+    pub fn ring_len(&self) -> usize {
+        self.ring.len()
+    }
+}
+
+/// Java: `ConsistentHashRouter.MD5Hash`（私有静态类；`MD5(key.getBytes())`，
+/// 取摘要前 4 字节大端拼为 `long`，见 `ConsistentHashRouter.java:115-123`）。
+///
+/// std-only：MD5 按 RFC 1321 手工实现（零依赖）；key 按 UTF-8 取字节
+/// （路由键均为 ASCII，`topic/broker/queueId/clientId` 与 Java 平台默认编码一致）。
+#[derive(Debug, Clone, Copy)]
+pub struct Md5Hash;
+
+impl HashFunction for Md5Hash {
+    /// Java: `MD5Hash#hash`（Java:115-123）。
+    fn hash(&self, key: &str) -> i64 {
+        let digest = md5_digest(key.as_bytes());
+        let mut h: i64 = 0;
+        for i in 0..4 {
+            h = (h << 8) | (digest[i] as i64);
+        }
+        h
+    }
+}
+
+/// MD5 单次摘要（RFC 1321；仅 `Md5Hash` 使用）。
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    let mut h: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14,
+        20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11,
+        16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    // K[i] = floor(2^32 * abs(sin(i + 1)))。
+    let k_tab: [u32; 64] = std::array::from_fn(|i| {
+        (((1u64 << 32) as f64) * ((i + 1) as f64).sin().abs()).floor() as u32
+    });
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in m.iter_mut().enumerate() {
+            *w = u32::from_le_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (h[0], h[1], h[2], h[3]);
+        for i in 0..64 {
+            let (f, g) = if i < 16 {
+                ((b & c) | (!b & d), i)
+            } else if i < 32 {
+                ((d & b) | (!d & c), (5 * i + 1) % 16)
+            } else if i < 48 {
+                (b ^ c ^ d, (3 * i + 5) % 16)
+            } else {
+                (c ^ (b | !d), (7 * i) % 16)
+            };
+            let sum = a
+                .wrapping_add(f)
+                .wrapping_add(k_tab[i])
+                .wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    for (i, v) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// `Arc` 共享哈希函数的装配器（`with_hash` 需 `Box` 独占；转存一次）。
+#[derive(Clone)]
+struct SharedHashFunction(Arc<dyn HashFunction>);
+
+impl HashFunction for SharedHashFunction {
+    fn hash(&self, key: &str) -> i64 {
+        self.0.hash(key)
+    }
+}
+
+/// Java: `client/consumer/rebalance/AllocateMessageQueueConsistentHash.java:101`
+/// （一致性哈希队列分配；`getName()` → `"CONSISTENT_HASH"` 见 Java:93-95，
+/// 本 trait 无 `getName`，见文件头约定）。
+pub struct AllocateMessageQueueConsistentHash {
+    virtual_node_count: usize,
+    custom_hash: Option<Arc<dyn HashFunction>>,
+}
+
+impl AllocateMessageQueueConsistentHash {
+    /// Java: `AllocateMessageQueueConsistentHash()`（Java:48-50；默认 10 虚节点）。
+    pub fn new() -> Self {
+        Self::with_virtual_nodes(10)
+    }
+
+    /// Java: `AllocateMessageQueueConsistentHash(virtualNodeCnt)`（Java:52-54；
+    /// `< 0` 抛 IAE，Rust `usize` 无负值）。
+    pub fn with_virtual_nodes(virtual_node_count: usize) -> Self {
+        Self {
+            virtual_node_count,
+            custom_hash: None,
+        }
+    }
+
+    /// Java: `AllocateMessageQueueConsistentHash(virtualNodeCnt, customHashFunction)`
+    /// （Java:56-63）。
+    pub fn with_custom_hash(
+        virtual_node_count: usize,
+        hash: Arc<dyn HashFunction>,
+    ) -> Self {
+        Self {
+            virtual_node_count,
+            custom_hash: Some(hash),
+        }
+    }
+
+    /// Java: `getName()`（Java:93-95）。
+    pub fn name(&self) -> &'static str {
+        "CONSISTENT_HASH"
+    }
+
+    /// 虚节点数观测口。
+    pub fn virtual_node_count(&self) -> usize {
+        self.virtual_node_count
+    }
+}
+
+impl Default for AllocateMessageQueueConsistentHash {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AllocateMessageQueueStrategy for AllocateMessageQueueConsistentHash {
+    /// Java: `allocate(...)`（Java:63-90）。
+    ///
+    /// - 空 `currentCID` / 空 `mqAll` / 空 `cidAll` → 空集（Java 抛
+    ///   `IllegalArgumentException`，本文件约定收敛为空集，见文件头）；
+    /// - `currentCID ∉ cidAll` → 空集 + 日志（Java `log.info [BUG]`）；
+    /// - 每次调用现建哈希环（`cid → ClientNode`，虚节点数按构造值）；
+    ///   逐队列按 `mq.toString()` 路由归属本机即收。
+    fn allocate(
+        &self,
+        current_cid: &str,
+        mq_all: &[MessageQueue],
+        cid_all: &[String],
+    ) -> Vec<MessageQueue> {
+        if current_cid.is_empty() || mq_all.is_empty() || cid_all.is_empty() {
+            return Vec::new();
+        }
+        if !cid_all.iter().any(|c| c == current_cid) {
+            eprintln!(
+                "[BUG] The consumerId: {} not in cidAll: {:?}",
+                current_cid, cid_all
+            );
+            return Vec::new();
+        }
+        let nodes: Vec<ClientNode> = cid_all
+            .iter()
+            .map(|c| ClientNode {
+                client_id: c.clone(),
+            })
+            .collect();
+        let router = match &self.custom_hash {
+            Some(h) => ConsistentHashRouter::with_hash(
+                nodes,
+                self.virtual_node_count,
+                Box::new(SharedHashFunction(Arc::clone(h))),
+            ),
+            None => ConsistentHashRouter::new(nodes, self.virtual_node_count),
+        };
+        let mut out = Vec::new();
+        for mq in mq_all {
+            if let Some(node) = router.route_node(&message_queue_hash_key(mq)) {
+                if node.client_id == current_cid {
+                    out.push(mq.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Java `MessageQueue#toString`（`common/.../message/MessageQueue.java:96-98`），
+/// 一致性哈希的路由键。
+pub fn message_queue_hash_key(mq: &MessageQueue) -> String {
+    format!(
+        "MessageQueue [topic={}, brokerName={}, queueId={}]",
+        mq.topic, mq.broker_name, mq.queue_id
+    )
+}
+
+// ----- impl/consumer pull-side -----
+
+/// pull 面表更新（`RebalanceImpl#updateProcessQueueTableInRebalance`
+/// Java:329-367 的 pull 投影 + Java:375 `removeDirtyOffset(mq)` 在
+/// Java:380 `computePullFromWhereWithException(mq)` 之前）：新增先清脏位点
+/// 再 `compute` 定起拉位点（`Err`/负值本轮跳过，等下轮 rebalance，
+/// 脏位点已清——与 Java 先清后算同序）；失配摘除（先标 `dropped`，
+/// 再经 `on_remove` 做 pull 语义的 `persist + removeOffset` 后摘表）。
+/// `dispatchPullRequest` 空实现故无派发；返回表是否变化
+/// （`changed` → `messageQueueChanged`，见 `RebalanceImpl.java:239-307`）。
+fn update_table_no_dispatch<S: AllocateMessageQueueStrategy>(
+    inner: &RebalanceImpl<S>,
+    topic: &str,
+    allocated: &[MessageQueue],
+    compute: &dyn Fn(&MessageQueue) -> Result<i64, String>,
+    on_remove: &dyn Fn(&MessageQueue),
+    remove_dirty: &dyn Fn(&MessageQueue),
+) -> bool {
+    let mut changed = false;
+    let member: BTreeSet<MessageQueue> = allocated.iter().cloned().collect();
+    for mq in &member {
+        if inner
+            .process_queue_table
+            .lock()
+            .unwrap()
+            .contains_key(mq)
+        {
+            continue;
+        }
+        // Java:375 先清脏位点，再 Java:380 compute 起拉位点。
+        remove_dirty(mq);
+        // pull 起拉位点由 schedule/lite 任务自持（表内仅成员占位）；
+        // -2（broker 异常）/-1（无记录待定）本轮跳过。
+        if !compute(mq).map(|next| next >= 0).unwrap_or(false) {
+            continue;
+        }
+        inner
+            .process_queue_table
+            .lock()
+            .unwrap()
+            .insert(mq.clone(), Arc::new(ProcessQueue::new()));
+        changed = true;
+    }
+    let stale: Vec<MessageQueue> = {
+        inner
+            .process_queue_table
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|mq| mq.topic == topic && !member.contains(*mq))
+            .cloned()
+            .collect()
+    };
+    for mq in &stale {
+        if let Some(pq) = inner.process_queue_table.lock().unwrap().get(mq) {
+            pq.set_dropped(true);
+        }
+        on_remove(mq);
+        inner.process_queue_table.lock().unwrap().remove(mq);
+        changed = true;
+    }
+    changed
+}
+
+/// Java: `client/impl/consumer/RebalancePullImpl.java:75`
+/// （`DefaultMQPullConsumer` 的 rebalance 钩子层）。
+///
+/// `dispatchPullRequest` 空实现（Java:89-92；pull 任务由 schedule 面自持），
+/// `computePullFromWhere(WithException)` 恒 0（Java:78-86），摘除经
+/// `persist + removeOffset` 恒 true（Java:61-65）。
+pub struct RebalancePullImpl<S> {
+    /// Java: 基类 `RebalanceImpl` 部分。
+    pub inner: RebalanceImpl<S>,
+}
+
+/// pull 面监听器签名（对齐 `consumer::MessageQueueListener`：
+/// `messageQueueChanged(topic, mqAll, mqDivided)`，`Set` 收敛为 `BTreeSet`）。
+pub type PullRebalanceListener<'a> =
+    &'a dyn Fn(&str, &BTreeSet<MessageQueue>, &BTreeSet<MessageQueue>);
+
+impl<S: AllocateMessageQueueStrategy> RebalancePullImpl<S> {
+    /// Java: `RebalancePullImpl(consumerGroup, messageModel, allocateStrategy,
+    /// mQClientFactory, defaultMQPullConsumerImpl)`（std-only 收敛为三元组，
+    /// 见 `RebalancePushImpl::new` 同例）。
+    pub fn new(consumer_group: &str, message_model: MessageModel, strategy: S) -> Self {
+        Self {
+            inner: RebalanceImpl::new(consumer_group, message_model, strategy),
+        }
+    }
+
+    /// Java: `messageQueueChanged(topic, mqAll, mqDivided)`（Java:50-59）：
+    /// 监听器存在即回调（Java `try/catch(Throwable)`；Rust 无 checked 异常，
+    /// panic 上抛调用方，见偏差）。
+    pub fn message_queue_changed(
+        &self,
+        topic: &str,
+        mq_all: &BTreeSet<MessageQueue>,
+        divided: &BTreeSet<MessageQueue>,
+        listener: Option<PullRebalanceListener<'_>>,
+    ) {
+        if let Some(notify) = listener {
+            notify(topic, mq_all, divided);
+        }
+    }
+
+    /// Java: `removeUnnecessaryMessageQueue(mq, pq)`（Java:61-65）：
+    /// `persist + removeOffset`（经回调注入）后恒 true。
+    pub fn remove_unnecessary_message_queue(
+        &self,
+        mq: &MessageQueue,
+        persist: &dyn Fn(&MessageQueue),
+        remove_offset: &dyn Fn(&MessageQueue),
+    ) -> bool {
+        persist(mq);
+        remove_offset(mq);
+        true
+    }
+
+    /// Java: `consumeType()` → `CONSUME_ACTIVELY`（Java:68-71；
+    /// 树无 `ConsumeType` 枚举，字符串形态）。
+    pub fn consume_type(&self) -> &'static str {
+        "CONSUME_ACTIVELY"
+    }
+
+    /// Java: `removeDirtyOffset(mq)`（Java:74-76）。
+    pub fn remove_dirty_offset(
+        &self,
+        mq: &MessageQueue,
+        remove_offset: &dyn Fn(&MessageQueue),
+    ) {
+        remove_offset(mq);
+    }
+
+    /// Java: `computePullFromWhere(mq)` deprecated（Java:78-81）→ 恒 0。
+    pub fn compute_pull_from_where(&self, _mq: &MessageQueue) -> i64 {
+        0
+    }
+
+    /// Java: `computePullFromWhereWithException(mq)`（Java:83-86）→ `Ok(0)`。
+    pub fn compute_pull_from_where_with_exception(
+        &self,
+        _mq: &MessageQueue,
+    ) -> Result<i64, String> {
+        Ok(0)
+    }
+
+    /// Java: `dispatchPullRequest(pullRequestList)`（Java:89-92）：空实现。
+    pub fn dispatch_pull_request(&self, _req: PullRequest) {}
+
+    /// pull 版 `doRebalance`（基类 `RebalanceImpl.java:217-237` 流程 + pull 覆盖）：
+    /// 逐订阅 topic 取路由快照分摊（广播全量；集群按策略；空路由/空 cids 跳过），
+    /// 建表（起拉位点恒 0）摘失配（`persist + removeOffset`），表变化即回调监听器。
+    /// 返回各 topic 的归属分配（`dispatch` 为空故无 `PullRequest` 派发）。
+    pub fn do_rebalance(
+        &self,
+        current_cid: &str,
+        all_cids: &HashMap<String, Vec<String>>,
+        listener: Option<PullRebalanceListener<'_>>,
+        persist: &dyn Fn(&MessageQueue),
+        remove_offset: &dyn Fn(&MessageQueue),
+    ) -> BTreeMap<String, Vec<MessageQueue>> {
+        let mut out = BTreeMap::new();
+        for topic in self.inner.subscription_topics() {
+            let mq_set = self.inner.get_topic_queues(&topic);
+            if mq_set.is_empty() {
+                continue;
+            }
+            let allocated: Vec<MessageQueue> =
+                if self.inner.message_model() == MessageModel::Broadcasting {
+                    let mut all = mq_set.clone();
+                    all.sort();
+                    all
+                } else {
+                    let cids = all_cids.get(&topic).cloned().unwrap_or_default();
+                    if cids.is_empty() {
+                        continue;
+                    }
+                    self.inner.rebalance_by_topic(&topic, &mq_set, &cids, current_cid)
+                };
+            let changed = update_table_no_dispatch(
+                &self.inner,
+                &topic,
+                &allocated,
+                &|mq| self.compute_pull_from_where_with_exception(mq),
+                &|mq| {
+                    persist(mq);
+                    remove_offset(mq);
+                },
+                &|mq| {
+                    self.remove_dirty_offset(mq, remove_offset);
+                },
+            );
+            if changed {
+                let all_set: BTreeSet<MessageQueue> = mq_set.into_iter().collect();
+                let div_set: BTreeSet<MessageQueue> = allocated.iter().cloned().collect();
+                self.message_queue_changed(&topic, &all_set, &div_set, listener);
+            }
+            out.insert(topic, allocated);
+        }
+        out
+    }
+}
+
+/// Java: `client/impl/consumer/RebalanceLitePullImpl.java:147`
+/// （`DefaultLitePullConsumer` 的 rebalance 钩子层；摘除/`consumeType`/
+/// `removeDirtyOffset`/`dispatchPullRequest` 与 pull 面同形，
+/// 见 Java:61-76、Java:143-146）。
+pub struct RebalanceLitePullImpl<S> {
+    /// Java: 基类 `RebalanceImpl` 部分。
+    pub inner: RebalanceImpl<S>,
+}
+
+impl<S: AllocateMessageQueueStrategy> RebalanceLitePullImpl<S> {
+    /// Java: `RebalanceLitePullImpl(consumerGroup, messageModel, allocateStrategy,
+    /// mQClientFactory, litePullConsumerImpl)`（std-only 收敛为三元组）。
+    pub fn new(consumer_group: &str, message_model: MessageModel, strategy: S) -> Self {
+        Self {
+            inner: RebalanceImpl::new(consumer_group, message_model, strategy),
+        }
+    }
+
+    /// Java: `messageQueueChanged(topic, mqAll, mqDivided)`（Java:50-59，
+    /// 与 pull 面同形）。
+    pub fn message_queue_changed(
+        &self,
+        topic: &str,
+        mq_all: &BTreeSet<MessageQueue>,
+        divided: &BTreeSet<MessageQueue>,
+        listener: Option<PullRebalanceListener<'_>>,
+    ) {
+        if let Some(notify) = listener {
+            notify(topic, mq_all, divided);
+        }
+    }
+
+    /// Java: `removeUnnecessaryMessageQueue(mq, pq)`（Java:61-65）：
+    /// `persist + removeOffset` 后恒 true。
+    pub fn remove_unnecessary_message_queue(
+        &self,
+        mq: &MessageQueue,
+        persist: &dyn Fn(&MessageQueue),
+        remove_offset: &dyn Fn(&MessageQueue),
+    ) -> bool {
+        persist(mq);
+        remove_offset(mq);
+        true
+    }
+
+    /// Java: `consumeType()` → `CONSUME_ACTIVELY`（Java:68-71）。
+    pub fn consume_type(&self) -> &'static str {
+        "CONSUME_ACTIVELY"
+    }
+
+    /// Java: `removeDirtyOffset(mq)`（Java:74-76）。
+    pub fn remove_dirty_offset(
+        &self,
+        mq: &MessageQueue,
+        remove_offset: &dyn Fn(&MessageQueue),
+    ) {
+        remove_offset(mq);
+    }
+
+    /// Java deprecated `computePullFromWhere(mq)`（Java:79-91）：
+    /// `computePullFromWhereWithException` 包异常，失败返 -1（Java `catch` 后初值）。
+    pub fn compute_pull_from_where(
+        &self,
+        mq: &MessageQueue,
+        stored: i64,
+        consume_from_where: ConsumeFromWhere,
+        consume_timestamp_millis: i64,
+        max_offset: &dyn Fn(&MessageQueue) -> Result<i64, String>,
+        search_offset: &dyn Fn(&MessageQueue, i64) -> Result<i64, String>,
+    ) -> i64 {
+        self.compute_pull_from_where_with_exception(
+            mq,
+            stored,
+            consume_from_where,
+            consume_timestamp_millis,
+            max_offset,
+            search_offset,
+        )
+        .unwrap_or(-1)
+    }
+
+    /// Java: `computePullFromWhereWithException(mq)`（Java:94-145）。
+    ///
+    /// `stored` 为 `readOffset(MEMORY_FIRST_THEN_STORE)` 结果；`LAST/FIRST/
+    /// TIMESTAMP` 三态（lite `setConsumeFromWhere` 限定三态，`MIN/MAX`
+    /// 无分支落初值 -1，见偏差）；`%RETRY%` 前缀即 `MixAll.RETRY_GROUP_TOPIC_PREFIX`。
+    pub fn compute_pull_from_where_with_exception(
+        &self,
+        mq: &MessageQueue,
+        stored: i64,
+        consume_from_where: ConsumeFromWhere,
+        consume_timestamp_millis: i64,
+        max_offset: &dyn Fn(&MessageQueue) -> Result<i64, String>,
+        search_offset: &dyn Fn(&MessageQueue, i64) -> Result<i64, String>,
+    ) -> Result<i64, String> {
+        match consume_from_where {
+            // Java:98-124（LAST：有记录用记录；无记录重试取 0 否则 max；余 -1）。
+            ConsumeFromWhere::ConsumeFromLastOffset => {
+                if stored >= 0 {
+                    Ok(stored)
+                } else if stored == -1 {
+                    if mq.topic.starts_with("%RETRY%") {
+                        Ok(0)
+                    } else {
+                        max_offset(mq)
+                    }
+                } else {
+                    Ok(-1)
+                }
+            }
+            // Java:125-137（FIRST：有记录用记录；无记录取 0；余 -1）。
+            ConsumeFromWhere::ConsumeFromFirstOffset => {
+                if stored >= 0 {
+                    Ok(stored)
+                } else if stored == -1 {
+                    Ok(0)
+                } else {
+                    Ok(-1)
+                }
+            }
+            // Java:138-168（TIMESTAMP：有记录用记录；无记录重试取 max
+            // 否则按时间戳检索；余 -1；检索异常上抛）。
+            ConsumeFromWhere::ConsumeFromTimestamp => {
+                if stored >= 0 {
+                    Ok(stored)
+                } else if stored == -1 {
+                    if mq.topic.starts_with("%RETRY%") {
+                        max_offset(mq)
+                    } else {
+                        search_offset(mq, consume_timestamp_millis)
+                    }
+                } else {
+                    Ok(-1)
+                }
+            }
+            // Java switch 无 MIN/MAX 分支：初值 -1 保持。
+            ConsumeFromWhere::ConsumeFromMinOffset
+            | ConsumeFromWhere::ConsumeFromMaxOffset => Ok(-1),
+        }
+    }
+
+    /// Java: `dispatchPullRequest(pullRequestList)`（Java:143-146）：空实现。
+    pub fn dispatch_pull_request(&self, _req: PullRequest) {}
+
+    /// lite 版 `doRebalance`（流程同 pull 面；起拉位点走 lite 三态 compute，
+    /// 位点源/上限/时间戳检索经闭包注入，对齐 `offsetStore.readOffset` +
+    /// `MQAdminImpl.maxOffset/searchOffset`）。
+    pub fn do_rebalance(
+        &self,
+        current_cid: &str,
+        all_cids: &HashMap<String, Vec<String>>,
+        consume_from_where: ConsumeFromWhere,
+        consume_timestamp_millis: i64,
+        stored: &dyn Fn(&MessageQueue) -> i64,
+        max_offset: &dyn Fn(&MessageQueue) -> Result<i64, String>,
+        search_offset: &dyn Fn(&MessageQueue, i64) -> Result<i64, String>,
+        listener: Option<PullRebalanceListener<'_>>,
+        persist: &dyn Fn(&MessageQueue),
+        remove_offset: &dyn Fn(&MessageQueue),
+    ) -> BTreeMap<String, Vec<MessageQueue>> {
+        let mut out = BTreeMap::new();
+        for topic in self.inner.subscription_topics() {
+            let mq_set = self.inner.get_topic_queues(&topic);
+            if mq_set.is_empty() {
+                continue;
+            }
+            let allocated: Vec<MessageQueue> =
+                if self.inner.message_model() == MessageModel::Broadcasting {
+                    let mut all = mq_set.clone();
+                    all.sort();
+                    all
+                } else {
+                    let cids = all_cids.get(&topic).cloned().unwrap_or_default();
+                    if cids.is_empty() {
+                        continue;
+                    }
+                    self.inner.rebalance_by_topic(&topic, &mq_set, &cids, current_cid)
+                };
+            let changed = update_table_no_dispatch(
+                &self.inner,
+                &topic,
+                &allocated,
+                &|mq| {
+                    self.compute_pull_from_where_with_exception(
+                        mq,
+                        stored(mq),
+                        consume_from_where,
+                        consume_timestamp_millis,
+                        max_offset,
+                        search_offset,
+                    )
+                },
+                &|mq| {
+                    persist(mq);
+                    remove_offset(mq);
+                },
+                &|mq| {
+                    self.remove_dirty_offset(mq, remove_offset);
+                },
+            );
+            if changed {
+                let all_set: BTreeSet<MessageQueue> = mq_set.into_iter().collect();
+                let div_set: BTreeSet<MessageQueue> = allocated.iter().cloned().collect();
+                self.message_queue_changed(&topic, &all_set, &div_set, listener);
+            }
+            out.insert(topic, allocated);
+        }
+        out
     }
 }
 
@@ -1727,5 +2512,470 @@ mod rebalance_runtime_tests {
         let removed = p.remove_unnecessary_message_queue(&mq, &|_| {}, &|_| {}, false);
         assert!(removed);
         assert_eq!(p.inner.process_queue_count(), 0);
+    }
+
+    // ---------------- Wave D2 ----------------
+
+    fn d2_mqs(topic: &str, n: i32) -> Vec<MessageQueue> {
+        topic_queues(topic, "broker-a", n)
+    }
+
+    #[test]
+    fn d2_md5_vectors_match_rfc1321() {
+        // MD5("") / MD5("abc") 标准向量；hash 取前 4 字节大端（Java:115-123）。
+        assert_eq!(
+            md5_digest(b""),
+            [
+                0xd4, 0x1d, 0x8c, 0xd9, 0x8f, 0x00, 0xb2, 0x04, 0xe9, 0x80, 0x09, 0x98,
+                0xec, 0xf8, 0x42, 0x7e
+            ]
+        );
+        assert_eq!(
+            md5_digest(b"abc"),
+            [
+                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d,
+                0x28, 0xe1, 0x7f, 0x72
+            ]
+        );
+        assert_eq!(Md5Hash.hash(""), 0xd41d8cd9);
+        assert_eq!(Md5Hash.hash("abc"), 0x90015098);
+    }
+
+    #[test]
+    fn d2_consistent_hash_router_ring_semantics() {
+        // Java ConsistentHashRouter.java:59-112：add/remove/route/getExistingReplicas。
+        #[derive(Clone)]
+        struct T(&'static str);
+        impl Node for T {
+            fn key(&self) -> String {
+                self.0.to_string()
+            }
+        }
+        let nodes = vec![T("c0"), T("c1")];
+        let mut r = ConsistentHashRouter::new(nodes, 10);
+        assert_eq!(r.ring_len(), 20);
+        assert_eq!(r.get_existing_replicas(&T("c0")), 10);
+        // 路由稳定：同一键恒定命中同一节点；全键覆盖两节点。
+        let k0 = r.route_node("k0").unwrap().0;
+        assert_eq!(r.route_node("k0").unwrap().0, k0);
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..50 {
+            seen.insert(r.route_node(&format!("key-{}", i)).unwrap().0);
+        }
+        assert_eq!(seen.len(), 2);
+        // 移除后副本清零、路由仅剩存活节点。
+        r.remove_node(&T("c1"));
+        assert_eq!(r.ring_len(), 10);
+        assert_eq!(r.get_existing_replicas(&T("c1")), 0);
+        for i in 0..20 {
+            assert_eq!(r.route_node(&format!("gone-{}", i)).unwrap().0, "c0");
+        }
+        // 增量副本续排：再加 5 个副本 → 15。
+        r.add_node(&T("c0"), 5);
+        assert_eq!(r.get_existing_replicas(&T("c0")), 15);
+        // 空环返 None（Java null）。
+        let empty: ConsistentHashRouter<T> = ConsistentHashRouter::new(vec![], 10);
+        assert!(empty.route_node("x").is_none());
+    }
+
+    #[test]
+    fn d2_virtual_node_key_shape() {
+        // Java VirtualNode.java:27-29：getKey = physical + "-" + index。
+        #[derive(Clone)]
+        struct C(&'static str);
+        impl Node for C {
+            fn key(&self) -> String {
+                self.0.to_string()
+            }
+        }
+        let v = VirtualNode::new(C("c0"), 3);
+        assert_eq!(v.key(), "c0-3");
+        assert!(v.is_virtual_node_of(&C("c0")));
+        assert!(!v.is_virtual_node_of(&C("c1")));
+    }
+
+    #[test]
+    fn d2_allocate_consistent_hash_covers_and_names() {
+        // Java AllocateMessageQueueConsistentHash.java:63-95。
+        let s = AllocateMessageQueueConsistentHash::new();
+        assert_eq!(s.name(), "CONSISTENT_HASH");
+        assert_eq!(s.virtual_node_count(), 10);
+        let mqs = d2_mqs("T", 8);
+        let cids = vec!["c0".to_string(), "c1".to_string(), "c2".to_string()];
+        // 全覆盖 + 互斥（每队列恰归属一个消费者）。
+        let mut total = 0;
+        for c in &cids {
+            total += s.allocate(c, &mqs, &cids).len();
+        }
+        assert_eq!(total, mqs.len());
+        let a0 = s.allocate("c0", &mqs, &cids);
+        let a1 = s.allocate("c1", &mqs, &cids);
+        assert!(a0.iter().all(|m| !a1.contains(m)));
+        // 空输入 → 空集（Java IAE 收敛）；未知消费者 → 空集。
+        assert!(s.allocate("", &mqs, &cids).is_empty());
+        assert!(s.allocate("c0", &[], &cids).is_empty());
+        assert!(s.allocate("c0", &mqs, &[]).is_empty());
+        assert!(s.allocate("ghost", &mqs, &cids).is_empty());
+        // 自定义哈希可装配且仍全覆盖。
+        #[derive(Clone)]
+        struct ConstHash;
+        impl HashFunction for ConstHash {
+            fn hash(&self, _key: &str) -> i64 {
+                7
+            }
+        }
+        let sc = AllocateMessageQueueConsistentHash::with_custom_hash(
+            4,
+            std::sync::Arc::new(ConstHash),
+        );
+        assert_eq!(sc.virtual_node_count(), 4);
+        let mut total_c = 0;
+        for c in &cids {
+            total_c += sc.allocate(c, &mqs, &cids).len();
+        }
+        assert_eq!(total_c, mqs.len());
+        // 路由键形态 = MessageQueue#toString（Java:96-98）。
+        assert_eq!(
+            message_queue_hash_key(&mqs[0]),
+            "MessageQueue [topic=T, brokerName=broker-a, queueId=0]"
+        );
+    }
+
+    #[test]
+    fn d2_rebalance_pull_impl_overrides() {
+        // Java RebalancePullImpl.java:50-92。
+        let r = RebalancePullImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        assert_eq!(r.consume_type(), "CONSUME_ACTIVELY");
+        let mq = d2_mqs("T", 1)[0].clone();
+        assert_eq!(r.compute_pull_from_where(&mq), 0);
+        assert_eq!(r.compute_pull_from_where_with_exception(&mq), Ok(0));
+        // dispatch 空实现：无 pending 堆积。
+        r.dispatch_pull_request(PullRequest {
+            consumer_group: "G".to_string(),
+            mq: mq.clone(),
+            process_queue: std::sync::Arc::new(ProcessQueue::new()),
+            next_offset: 0,
+        });
+        assert_eq!(r.inner.pending_len(), 0);
+        // 摘除：persist + removeOffset 后恒 true。
+        let persisted = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let removed_ids = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let p2 = std::sync::Arc::clone(&persisted);
+        let r2 = std::sync::Arc::clone(&removed_ids);
+        assert!(r.remove_unnecessary_message_queue(
+            &mq,
+            &|m| p2.lock().unwrap().push(m.clone()),
+            &|m| r2.lock().unwrap().push(m.clone()),
+        ));
+        assert_eq!(persisted.lock().unwrap().len(), 1);
+        assert_eq!(removed_ids.lock().unwrap().len(), 1);
+        // dirty 摘除透传。
+        r.remove_dirty_offset(&mq, &|m| r2.lock().unwrap().push(m.clone()));
+        assert_eq!(removed_ids.lock().unwrap().len(), 2);
+        // listener 回调三元组。
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let s2 = std::sync::Arc::clone(&seen);
+        let mut all = BTreeSet::new();
+        all.insert(mq.clone());
+        r.message_queue_changed(
+            "T",
+            &all,
+            &all,
+            Some(&|t, a, d| {
+                s2.lock()
+                    .unwrap()
+                    .push((t.to_string(), a.len(), d.len()));
+            }),
+        );
+        assert_eq!(seen.lock().unwrap().as_slice(), &[("T".to_string(), 1, 1)]);
+        // 无监听器不 panic。
+        r.message_queue_changed("T", &all, &all, None);
+    }
+
+    #[test]
+    fn d2_rebalance_pull_do_rebalance_flow() {
+        // 基类 doRebalance Java:217-307 + pull 覆盖：建表/ listener 触发/失配摘除。
+        let r = RebalancePullImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        r.inner.subscribe("T", "*", "TAG");
+        r.inner.update_topic_subscribe_info("T", d2_mqs("T", 4));
+        let cids = vec!["c0".to_string(), "c1".to_string()];
+        let fired = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let f2 = std::sync::Arc::clone(&fired);
+        let alloc = r.do_rebalance(
+            "c0",
+            &cid_map("T", &cids),
+            Some(&|_, _, _| {
+                *f2.lock().unwrap() += 1;
+            }),
+            &|_| {},
+            &|_| {},
+        );
+        assert_eq!(alloc["T"].len(), 2);
+        assert_eq!(*fired.lock().unwrap(), 1, "建表变化应回调一次");
+        assert_eq!(r.inner.process_queue_count(), 2);
+        // 二次同输入：无变化 → 不回调。
+        let alloc2 = r.do_rebalance("c0", &cid_map("T", &cids), Some(&|_, _, _| {
+            *fired.lock().unwrap() += 1;
+        }), &|_| {}, &|_| {});
+        assert_eq!(alloc2["T"].len(), 2);
+        assert_eq!(*fired.lock().unwrap(), 1);
+        // 路由收缩：失配摘除 + dropped + persist/remove。
+        r.inner.update_topic_subscribe_info("T", d2_mqs("T", 2));
+        let gone = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let g2 = std::sync::Arc::clone(&gone);
+        let alloc3 = r.do_rebalance(
+            "c0",
+            &cid_map("T", &cids),
+            None,
+            &|_| {},
+            &|m| g2.lock().unwrap().push(m.clone()),
+        );
+        assert_eq!(alloc3["T"].len(), 1);
+        assert_eq!(gone.lock().unwrap().len(), 1);
+        assert_eq!(*fired.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn d2_rebalance_lite_compute_branches() {
+        // Java RebalanceLitePullImpl.java:79-145 三态 compute。
+        let r = RebalanceLitePullImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        assert_eq!(r.consume_type(), "CONSUME_ACTIVELY");
+        let mq = d2_mqs("T", 1)[0].clone();
+        let retry = MessageQueue {
+            topic: "%RETRY%G".to_string(),
+            broker_name: "broker-a".to_string(),
+            queue_id: 0,
+        };
+        let max_ok = |_: &MessageQueue| Ok(99);
+        let search_ok = |_: &MessageQueue, ts: i64| Ok(1000 + ts);
+        let max_err = |_: &MessageQueue| Err::<i64, String>("boom".to_string());
+        // LAST：有记录直返；无记录非重试取 max；重试取 0；-2 → -1；max 异常上抛。
+        assert_eq!(
+            r.compute_pull_from_where_with_exception(
+                &mq, 42, ConsumeFromWhere::ConsumeFromLastOffset, 0, &max_ok, &search_ok
+            ),
+            Ok(42)
+        );
+        assert_eq!(
+            r.compute_pull_from_where_with_exception(
+                &mq, -1, ConsumeFromWhere::ConsumeFromLastOffset, 0, &max_ok, &search_ok
+            ),
+            Ok(99)
+        );
+        assert_eq!(
+            r.compute_pull_from_where_with_exception(
+                &retry, -1, ConsumeFromWhere::ConsumeFromLastOffset, 0, &max_ok, &search_ok
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            r.compute_pull_from_where_with_exception(
+                &mq, -2, ConsumeFromWhere::ConsumeFromLastOffset, 0, &max_ok, &search_ok
+            ),
+            Ok(-1)
+        );
+        assert!(r
+            .compute_pull_from_where_with_exception(
+                &mq, -1, ConsumeFromWhere::ConsumeFromLastOffset, 0, &max_err, &search_ok
+            )
+            .is_err());
+        // FIRST：有记录直返；无记录 0；-2 → -1。
+        assert_eq!(
+            r.compute_pull_from_where_with_exception(
+                &mq, 7, ConsumeFromWhere::ConsumeFromFirstOffset, 0, &max_err, &search_ok
+            ),
+            Ok(7)
+        );
+        assert_eq!(
+            r.compute_pull_from_where_with_exception(
+                &mq, -1, ConsumeFromWhere::ConsumeFromFirstOffset, 0, &max_err, &search_ok
+            ),
+            Ok(0)
+        );
+        // TIMESTAMP：有记录直返；无记录检索；重试取 max；-2 → -1。
+        assert_eq!(
+            r.compute_pull_from_where_with_exception(
+                &mq, -1, ConsumeFromWhere::ConsumeFromTimestamp, 5, &max_ok, &search_ok
+            ),
+            Ok(1005)
+        );
+        assert_eq!(
+            r.compute_pull_from_where_with_exception(
+                &retry, -1, ConsumeFromWhere::ConsumeFromTimestamp, 5, &max_ok, &search_ok
+            ),
+            Ok(99)
+        );
+        assert_eq!(
+            r.compute_pull_from_where_with_exception(
+                &mq, -2, ConsumeFromWhere::ConsumeFromTimestamp, 5, &max_ok, &search_ok
+            ),
+            Ok(-1)
+        );
+        // MIN/MAX 无分支 → -1（Java switch 初值保持）。
+        assert_eq!(
+            r.compute_pull_from_where_with_exception(
+                &mq, -1, ConsumeFromWhere::ConsumeFromMinOffset, 0, &max_ok, &search_ok
+            ),
+            Ok(-1)
+        );
+        // deprecated 形态异常收敛 -1。
+        assert_eq!(
+            r.compute_pull_from_where(
+                &mq, -1, ConsumeFromWhere::ConsumeFromLastOffset, 0, &max_err, &search_ok
+            ),
+            -1
+        );
+        // removeDirtyOffset 透传 + dispatch 空实现。
+        let hit = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let h2 = std::sync::Arc::clone(&hit);
+        r.remove_dirty_offset(&mq, &|_| *h2.lock().unwrap() = true);
+        assert!(*hit.lock().unwrap());
+        r.dispatch_pull_request(PullRequest {
+            consumer_group: "G".to_string(),
+            mq,
+            process_queue: std::sync::Arc::new(ProcessQueue::new()),
+            next_offset: 0,
+        });
+        assert_eq!(r.inner.pending_len(), 0);
+    }
+
+    #[test]
+    fn d2_rebalance_lite_do_rebalance_uses_lite_compute() {
+        // lite doRebalance：起拉位点走三态（stored 注入），表成员与分配一致。
+        let r = RebalanceLitePullImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        r.inner.subscribe("T", "*", "TAG");
+        r.inner.update_topic_subscribe_info("T", d2_mqs("T", 4));
+        let cids = vec!["c0".to_string(), "c1".to_string()];
+        let alloc = r.do_rebalance(
+            "c0",
+            &cid_map("T", &cids),
+            ConsumeFromWhere::ConsumeFromFirstOffset,
+            0,
+            &|_| -1,
+            &|_| Ok(50),
+            &|_, _| Ok(60),
+            None,
+            &|_| {},
+            &|_| {},
+        );
+        assert_eq!(alloc["T"].len(), 2);
+        assert_eq!(r.inner.process_queue_count(), 2);
+        // stored = -2（脏）→ 跳过建表（Ok(-1) 不满足 >= 0）。
+        let r2 = RebalanceLitePullImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        r2.inner.subscribe("T", "*", "TAG");
+        r2.inner.update_topic_subscribe_info("T", d2_mqs("T", 4));
+        let alloc2 = r2.do_rebalance(
+            "c0",
+            &cid_map("T", &cids),
+            ConsumeFromWhere::ConsumeFromLastOffset,
+            0,
+            &|_| -2,
+            &|_| Ok(50),
+            &|_, _| Ok(60),
+            None,
+            &|_| {},
+            &|_| {},
+        );
+        assert_eq!(alloc2["T"].len(), 2, "分配照算");
+        assert_eq!(r2.inner.process_queue_count(), 0, "位点待定不建表");
+    }
+
+    #[test]
+    fn d2_rebalance_broadcasting_pull_gets_all() {
+        // 广播模式不看 cids（基类 rebalanceByTopic Java:239-257）。
+        let r = RebalancePullImpl::new("G", MessageModel::Broadcasting, AllocateAveragely);
+        r.inner.subscribe("T", "*", "TAG");
+        r.inner.update_topic_subscribe_info("T", d2_mqs("T", 3));
+        let alloc = r.do_rebalance("c0", &HashMap::new(), None, &|_| {}, &|_| {});
+        assert_eq!(alloc["T"].len(), 3);
+    }
+
+    #[test]
+    fn d2_rebalance_pull_clears_dirty_before_compute() {
+        // Java RebalanceImpl.java:375 `removeDirtyOffset(mq)` 在 :380 `compute`
+        // 之前；RebalancePullImpl.java:67-69 经 `removeOffset` 清内存。
+        // 内存 (T,0)=100、表缺失，rebalance 分配后内存须清为 -1（缺失）。
+        let r = RebalancePullImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        r.inner.subscribe("T", "*", "TAG");
+        let mq0 = d2_mqs("T", 1)[0].clone();
+        r.inner.update_topic_subscribe_info("T", vec![mq0.clone()]);
+        assert_eq!(r.inner.process_queue_count(), 0);
+        let mem: std::sync::Arc<std::sync::Mutex<BTreeMap<MessageQueue, i64>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        mem.lock().unwrap().insert(mq0.clone(), 100);
+        let mem_rm = std::sync::Arc::clone(&mem);
+        let mem_probe = std::sync::Arc::clone(&mem);
+        let cids = vec!["c0".to_string()];
+        let alloc = r.do_rebalance(
+            "c0",
+            &cid_map("T", &cids),
+            None,
+            &|_| {},
+            &|mq| {
+                mem_rm.lock().unwrap().remove(mq);
+            },
+        );
+        assert_eq!(alloc["T"].len(), 1);
+        assert_eq!(r.inner.process_queue_count(), 1);
+        assert!(
+            mem_probe.lock().unwrap().get(&mq0).is_none(),
+            "dirty offset must be cleared (read -> -1), not keep 100"
+        );
+    }
+
+    #[test]
+    fn d2_rebalance_lite_clears_dirty_falls_back_to_max() {
+        // Java RebalanceImpl.java:375 + RebalanceLitePullImpl.java:73-75
+        // `removeDirtyOffset`（清内存）后 :95/:115/:126 `compute`
+        // 读到 -1 回退 `maxOffset`（LAST 非重试分支）。
+        let r = RebalanceLitePullImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        r.inner.subscribe("T", "*", "TAG");
+        let mq0 = d2_mqs("T", 1)[0].clone();
+        r.inner.update_topic_subscribe_info("T", vec![mq0.clone()]);
+        let mem: std::sync::Arc<std::sync::Mutex<BTreeMap<MessageQueue, i64>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        mem.lock().unwrap().insert(mq0.clone(), 100);
+        let mem_rd = std::sync::Arc::clone(&mem);
+        let mem_rm = std::sync::Arc::clone(&mem);
+        let mem_probe = std::sync::Arc::clone(&mem);
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<i64>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_w = std::sync::Arc::clone(&seen);
+        let max_used = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let max_used_w = std::sync::Arc::clone(&max_used);
+        let cids = vec!["c0".to_string()];
+        let alloc = r.do_rebalance(
+            "c0",
+            &cid_map("T", &cids),
+            ConsumeFromWhere::ConsumeFromLastOffset,
+            0,
+            &|mq| {
+                let v = mem_rd.lock().unwrap().get(mq).copied().unwrap_or(-1);
+                seen_w.lock().unwrap().push(v);
+                v
+            },
+            &|_| {
+                *max_used_w.lock().unwrap() = true;
+                Ok(88)
+            },
+            &|_, _| Ok(60),
+            None,
+            &|_| {},
+            &|mq| {
+                mem_rm.lock().unwrap().remove(mq);
+            },
+        );
+        assert_eq!(alloc["T"].len(), 1);
+        assert_eq!(r.inner.process_queue_count(), 1, "max 88 >= 0 应建表");
+        assert!(
+            mem_probe.lock().unwrap().get(&mq0).is_none(),
+            "dirty offset must be cleared (read -> -1), not keep 100"
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[-1],
+            "compute 必须在清脏后读到 -1 才能回退 maxOffset"
+        );
+        assert!(*max_used.lock().unwrap(), "LAST 无记录应回退 broker maxOffset");
     }
 }

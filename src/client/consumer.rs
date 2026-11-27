@@ -3,7 +3,7 @@
 //! - `DefaultMQPushConsumer` ↔ Java 同名类（API: start / shutdown + MessageListener）
 //! - `PullResult` / `PullStatus` ↔ `org.apache.rocketmq.client.consumer.PullResult`
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -213,11 +213,16 @@ impl RemoteBrokerOffsetStore {
 
     /// Java: `persistAll(Set<MessageQueue> mqs)`
     ///
+    /// 空集直接返回（Java `RemoteBrokerOffsetStore.java:115-117`
+    /// `if (null == mqs || mqs.isEmpty()) return;`；Rust 无 null 故仅判空）；
     /// 内存表中有、且在 `mqs` 内的逐个落 broker（异常仅日志，继续下一个）；
     /// 不在 `mqs` 内的从内存表摘除（Java: `remove unused mq`）。
     /// 快照后释放锁再做网络 I/O（Java 持 ConcurrentMap 直接遍历；std-only 版
     /// 持锁发 TCP 会阻塞同 store 的读写，故先快照）。
     pub fn persist_all(&self, mqs: &HashSet<(String, i32)>) {
+        if mqs.is_empty() {
+            return;
+        }
         let snapshot: Vec<((String, i32), i64)> = self
             .offset_table
             .lock()
@@ -406,7 +411,6 @@ impl DefaultMQPushConsumer {
 // 单测经 `shutdown()` join 后断言，不依赖墙钟触发）。
 // ---------------------------------------------------------------------------
 
-use std::collections::BTreeSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Sender};
 use std::thread::JoinHandle;
@@ -648,6 +652,8 @@ pub fn compute_start_offset(
                 Ok(max_offset)
             }
         }
+        // Java RebalancePushImpl.java: FIRST 分支（-1 → 0；有记录走 stored）。
+        ConsumeFromWhere::ConsumeFromFirstOffset => Ok(0),
         ConsumeFromWhere::ConsumeFromMinOffset => Ok(min_offset),
         ConsumeFromWhere::ConsumeFromMaxOffset => Ok(max_offset),
         ConsumeFromWhere::ConsumeFromTimestamp => Ok(min_offset),
@@ -2586,6 +2592,21 @@ mod tests {
         );
     }
 
+    /// Java `RemoteBrokerOffsetStore.java:115-117` 空集守卫：
+    /// `persistAll(empty)` 直接返回，内存表保持不变（不摘除）。
+    #[test]
+    fn remote_store_persist_all_empty_keeps_table() {
+        let addr = fake_broker();
+        let api = Arc::new(MQClientAPIImpl::new(&addr).expect("connect must succeed"));
+        let store = RemoteBrokerOffsetStore::new(api, "group-pa-empty");
+        store.update_offset("TopicTest", 0, 7, false);
+        store.persist_all(&HashSet::new());
+        assert_eq!(
+            store.read_offset("TopicTest", 0, ReadOffsetType::ReadFromMemory),
+            7
+        );
+    }
+
     /// Task D: update_offset increase_only 仅递增（Java `MixAll.compareAndIncreaseOnly`）。
     #[test]
     fn remote_store_update_offset_increase_only() {
@@ -3244,7 +3265,8 @@ mod consumer_runtime_tests {
 // `org.apache.rocketmq.client.impl.consumer.PullAPIWrapper`
 // （canonical 4.9.2 tag；行号见各方法注释）。
 //
-// 4.9.2 拉面无 Pop/Lite（`DefaultLitePullConsumer` 系 5.x 产物，禁入）。
+// `DefaultLitePullConsumer` 系同属 4.9.2（`consumer/DefaultLitePullConsumer.java` /
+// `impl/consumer/DefaultLitePullConsumerImpl.java`），见文末 Wave D2 LitePull 面。
 // ---------------------------------------------------------------------------
 
 /// Java: `org.apache.rocketmq.client.consumer.MessageSelector`
@@ -3354,11 +3376,9 @@ pub trait PullCallback: Send + Sync {
 pub type MessageQueueListener =
     Arc<dyn Fn(&str, &BTreeSet<MessageQueue>, &BTreeSet<MessageQueue>) + Send + Sync>;
 
-// 偏差注记：`TopicMessageQueueChangeListener`（`client/.../consumer/
-// TopicMessageQueueChangeListener.java:onChanged`）在 4.9.2 tag 内仅被
-// LitePull 面引用（`DefaultLitePullConsumer.java` / `LitePullConsumer.java` /
-// `DefaultLitePullConsumerImpl.java`），`DefaultMQPullConsumer` 面无此监听器，
-// 故不接线。
+// 注记：`TopicMessageQueueChangeListener`（`client/.../consumer/
+// TopicMessageQueueChangeListener.java:28`：`onChanged(topic, messageQueues)`）
+// 的同名类型别名 + 接线见文末 Wave D2（`TopicMessageQueueChangeListener`）。
 
 /// Java: `FilterAPI.buildSubscriptionData(topic, subExpression)`
 /// （`org.apache.rocketmq.common.filter.FilterAPI`；空/`"*"` 归一为全订阅）。
@@ -3718,6 +3738,9 @@ pub struct DefaultMQPullConsumer {
     /// Java: `allocateMessageQueueStrategy`（`DefaultMQPullConsumer.java:83`；
     /// `AllocateMessageQueueAveragely` 初值）。
     allocate_strategy: Mutex<Arc<dyn AllocateMessageQueueStrategy + Send + Sync>>,
+    /// 上次 `do_rebalance` 的各 topic 分配快照（变化检测 → `messageQueueChanged`；
+    /// 对齐 `RebalanceImpl#updateProcessQueueTableInRebalance` 的 `changed` 语义）。
+    last_rebalance_alloc: Mutex<HashMap<String, BTreeSet<MessageQueue>>>,
     /// Java: `maxReconsumeTimes` = 16（`DefaultMQPullConsumer.java:89`）。
     max_reconsume_times: AtomicI32,
     /// Java: `messageModel`（66 行；`CLUSTERING` 初值）。
@@ -3751,6 +3774,7 @@ impl DefaultMQPullConsumer {
             consumer_pull_timeout_millis: AtomicI64::new(10_000),
             unit_mode: AtomicBool::new(false),
             allocate_strategy: Mutex::new(Arc::new(AllocateAveragely)),
+            last_rebalance_alloc: Mutex::new(HashMap::new()),
             max_reconsume_times: AtomicI32::new(16),
             message_model_clustering: AtomicBool::new(true),
             service_state: Mutex::new(ServiceState::CreateJust),
@@ -4379,14 +4403,90 @@ impl DefaultMQPullConsumer {
 
     /// Java: `setAllocateMessageQueueStrategy`
     /// （`consumer/DefaultMQPullConsumer.java:200-202`）。
-    /// 偏差：`DefaultMQPullConsumerImpl.java:634-640` 在 `start` 时装配进
-    /// `rebalanceImpl`；本树 pull 面无 `doRebalance`（按需 `pull`），此处仅存储，
-    /// 装配点待 rebalance 落地（deferred）。
+    /// `DefaultMQPullConsumerImpl.java:634-640` 在 `start` 时装配进
+    /// `rebalanceImpl`；本树装配点即 `do_rebalance`（下）：调用时克隆
+    /// 最新策略分摊（`Arc` 共享，运行时替换即时生效）。
     pub fn set_allocate_message_queue_strategy(
         &self,
         strategy: Arc<dyn AllocateMessageQueueStrategy + Send + Sync>,
     ) {
         *self.allocate_strategy.lock().unwrap() = strategy;
+    }
+
+    /// pull 版 `doRebalance`（`RebalancePullImpl` 覆盖语义，
+    /// 见 `rebalance::RebalancePullImpl::do_rebalance`）。
+    ///
+    /// 逐订阅 topic 取路由快照分摊（广播全量；集群按已装配策略，
+    /// 排序语义同 `rebalance::rebalance`；空路由/空 cids 跳过），
+    /// 表变化（相对上次分配快照）即回调 `messageQueueListener`
+    /// （`messageQueueChanged(topic, mqAll, mqDivided)`，Java
+    /// `RebalancePullImpl.java:50-59`）。返回各 topic 的归属分配；
+    /// pull 任务由调用方经分配结果自持（`RebalancePullImpl.dispatchPullRequest`
+    /// 空实现，无 `PullRequest` 派发）。
+    pub fn do_rebalance(
+        &self,
+        current_cid: &str,
+        all_cids: &HashMap<String, Vec<String>>,
+    ) -> BTreeMap<String, Vec<MessageQueue>> {
+        let clustering = self.message_model_clustering.load(Ordering::SeqCst);
+        let topics: Vec<String> = self
+            .subscription_table
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let mut out = BTreeMap::new();
+        for topic in &topics {
+            let mq_set = self
+                .topic_subscribe_info
+                .lock()
+                .unwrap()
+                .get(topic)
+                .cloned()
+                .unwrap_or_default();
+            if mq_set.is_empty() {
+                continue;
+            }
+            let allocated: Vec<MessageQueue> = if !clustering {
+                let mut all = mq_set.clone();
+                all.sort();
+                all
+            } else {
+                let cids = all_cids.get(topic).cloned().unwrap_or_default();
+                if cids.is_empty() {
+                    continue;
+                }
+                let strategy = self.allocate_strategy.lock().unwrap().clone();
+                let mut a = mq_set.clone();
+                let mut c = cids.clone();
+                a.sort();
+                c.sort();
+                strategy.allocate(current_cid, &a, &c)
+            };
+            // 变化检测：相对上次分配快照（Java `updateProcessQueueTable...changed`
+            // → `messageQueueChanged`，`RebalanceImpl.java:239-307`）。
+            let prev = self
+                .last_rebalance_alloc
+                .lock()
+                .unwrap()
+                .get(topic)
+                .cloned()
+                .unwrap_or_default();
+            let cur_set: BTreeSet<MessageQueue> = allocated.iter().cloned().collect();
+            if cur_set != prev {
+                self.last_rebalance_alloc
+                    .lock()
+                    .unwrap()
+                    .insert(topic.clone(), cur_set.clone());
+                if let Some(listener) = self.message_queue_listener.lock().unwrap().clone() {
+                    let all_set: BTreeSet<MessageQueue> = mq_set.into_iter().collect();
+                    listener(topic, &all_set, &cur_set);
+                }
+            }
+            out.insert(topic.clone(), allocated);
+        }
+        out
     }
 
     /// Java: `getMaxReconsumeTimes`
@@ -5643,5 +5743,3236 @@ mod d1_consumer_tests {
         let stats = c.fetch_consume_stats(None).expect("stats");
         assert_eq!(stats, br#"{"offsetTable":{"T@0":1}}"#.to_vec());
         let _ = std::fs::remove_dir_all(broker.message_store.config.store_path_root_dir.clone());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave D2 —— pull schedule / file offset store（port items 1-4 的前半）
+// ---------------------------------------------------------------------------
+//
+// - `TopicMessageQueueChangeListener` ↔
+//   `client/.../consumer/TopicMessageQueueChangeListener.java:28`
+//   （`onChanged(topic, messageQueues)`；`Set` 收敛为 `BTreeSet`）。
+// - `AssignedMessageQueue`（+ 私有 `AssignedQueueState` 即 Java 私有内部类
+//   `MessageQueueState`）↔
+//   `client/.../impl/consumer/AssignedMessageQueue.java` 全文
+//   （tag `rocketmq-all-4.9.2`；本树读到的行号：构造/:32-38，
+//   `messageQueues`/:40，`isPaused`/:42-48，`pause/resume`/:50-64，
+//   `getProcessQueue`/:66-71，`getPullOffset`/:73-78，
+//   `updatePullOffset`/:80-88，`getConsumerOffset`/:90-95，
+//   `updateConsumeOffset`/:97-102，`setSeekOffset`/:104-109，
+//   `getSeekOffset`/:111-116，`updateAssignedMessageQueue(topic, ...)`/全量
+//   重载/:118-159，`addAssignedMessageQueue`/:160-172（私有），
+//   `removeAssignedMessageQueue`/:174-186，
+//   `getAssignedMessageQueues`/:188-190，内部类 `MessageQueueState`/:192-260）。
+// - `PullTaskCallback` ↔ `client/.../consumer/PullTaskCallback.java:28`
+//   （`doPullTask(mq, context)`）；`PullTaskContext` ↔
+//   `client/.../consumer/PullTaskContext.java` 全文（初值 `delay 200`）。
+// - `MQPullConsumerScheduleService`（+ `PullTask` 即 `PullTaskImpl`）↔
+//   `client/.../consumer/MQPullConsumerScheduleService.java` 全文
+//   （tag `rocketmq-all-4.9.2`；`putTask`:64-84，`start`:86-99，
+//   `registerPullTaskCallback`:101-104，`shutdown`:106-112，
+//   `MessageQueueListenerImpl`:120-134，`PullTaskImpl.run`:170-216）。
+// - `OffsetSerializeWrapper` ↔
+//   `client/.../consumer/store/OffsetSerializeWrapper.java` 全文
+//   （`offsetTable` + getter/setter，见 Java:24-38；fastjson 编解码由
+//   `to_json`/`from_json` 的 std-only JSON 数组形态替代，见偏差）。
+// - `LocalFileOffsetStore` ↔
+//   `client/.../consumer/store/LocalFileOffsetStore.java` 全文
+//   （tag `rocketmq-all-4.9.2`；`load`:62-76，`updateOffset`:78-94，
+//   `readOffset`:96-130，`persistAll`:132-153，`persist`:155-156 空实现，
+//   `removeOffset`:159-161 空实现，`updateConsumeOffsetToBroker`:164-168
+//   空实现，`cloneOffsetTable`:170-181，`readLocalOffset`:183-204，
+//   `readLocalOffsetBak`:206-228）。
+//
+// 偏差汇总（本节）：
+// - `ScheduledThreadPoolExecutor` 不移植：`putTask` 只建表（Java 则
+//   `schedule(command, 0, MS)`），`run_pull_tasks` 由调用方周期驱动，
+//   返回 `(mq, delay)` 供调用方按最小延迟 pacing（`PullTaskImpl.run`
+//   的 `schedule(this, delay)` 语义的调用方投影）。
+// - `registerPullTaskCallback` 不做 `NamespaceUtil.wrapNamespace`
+//  （本树无命名空间），亦不触碰 `DefaultMQPullConsumer` 自身的
+//   `messageQueueListener`（Java 传 `null` 占位；本树 listener 字段
+//   `Option` 非空才覆盖——等价空操作）。Java `start` 内的
+//   `setMessageQueueListener(MessageQueueListenerImpl)` 接线收敛为调用方
+//   配方：`inner.register_message_queue_listener(topic, Arc::new(move |t, a, d|
+//   svc.message_queue_changed(t, a, d)))`（`svc: Arc<...>`），或直接以
+//   `do_rebalance` 产物调用 `message_queue_changed`。
+// - fastjson 不移植：`OffsetSerializeWrapper` 落盘形态为
+//   `{"offsetTable":[{"topic","brokerName","queueId","offset"}]}`；
+//   `MixAll.string2File` 的 tmp→bak→rename 三段式由
+//   `write_string_to_file_like_mixall` 复刻
+//   （`MixAll.java:139-155`：父目录建链、写 `file.tmp`、旧文读出写 `.bak`、
+//   删原文件、rename；任一步 IO 失败即 `Err`，Java 则抛 `IOException`）。
+// - `AssignedMessageQueue.setRebalanceImpl` 的表共享不移植：新增 state 配全新
+//   `ProcessQueue`（Java `rebalanceImpl == null` 分支同形）；`updatePullOffset`
+//   的引用同一性（Java `!=`）收敛为 `Arc::ptr_eq`。
+
+/// Java: `org.apache.rocketmq.client.consumer.TopicMessageQueueChangeListener`
+/// （`client/.../consumer/TopicMessageQueueChangeListener.java:28`：
+/// `onChanged(topic, messageQueues)`；`Set` 收敛为 `BTreeSet`）。
+pub type TopicMessageQueueChangeListener =
+    Arc<dyn Fn(&str, &BTreeSet<MessageQueue>) + Send + Sync>;
+
+/// Java: `AssignedMessageQueue` 私有内部类 `MessageQueueState`
+/// （`AssignedMessageQueue.java:192-260`：`messageQueue/processQueue` +
+/// `paused/pullOffset/consumeOffset/seekOffset`，初值 `false/-1/-1/-1`）。
+#[derive(Debug)]
+struct AssignedQueueState {
+    /// Java: `processQueue`（`updatePullOffset` 的引用同一性守卫对象）。
+    process_queue: Arc<ProcessQueue>,
+    /// Java: `paused`。
+    paused: AtomicBool,
+    /// Java: `pullOffset`（初值 -1）。
+    pull_offset: AtomicI64,
+    /// Java: `consumeOffset`（初值 -1）。
+    consume_offset: AtomicI64,
+    /// Java: `seekOffset`（初值 -1）。
+    seek_offset: AtomicI64,
+}
+
+impl AssignedQueueState {
+    /// Java: `new MessageQueueState(mq, processQueue)`（初值 `false/-1/-1/-1`）。
+    fn new(process_queue: Arc<ProcessQueue>) -> Self {
+        Self {
+            process_queue,
+            paused: AtomicBool::new(false),
+            pull_offset: AtomicI64::new(-1),
+            consume_offset: AtomicI64::new(-1),
+            seek_offset: AtomicI64::new(-1),
+        }
+    }
+}
+
+/// Java: `org.apache.rocketmq.client.impl.consumer.AssignedMessageQueue`
+/// （`client/.../impl/consumer/AssignedMessageQueue.java` 全文；行号见节头）。
+#[derive(Debug, Default)]
+pub struct AssignedMessageQueue {
+    /// Java: `assignedMessageQueueState`（`ConcurrentHashMap` 收敛为 `Mutex`）。
+    states: Mutex<BTreeMap<MessageQueue, Arc<AssignedQueueState>>>,
+}
+
+impl AssignedMessageQueue {
+    /// Java: 隐式无参构造（`AssignedMessageQueue.java:32-34`）。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Java: `AssignedMessageQueue(Collection)`（`updateAssignedMessageQueues`
+    /// 全量重载；本树 `BTreeSet` 形态）。
+    pub fn new_with(mqs: &BTreeSet<MessageQueue>) -> Self {
+        let q = Self::new();
+        q.update_assigned_full(mqs);
+        q
+    }
+
+    /// Java: `messageQueues()`（`AssignedMessageQueue.java:40`）。
+    pub fn message_queues(&self) -> BTreeSet<MessageQueue> {
+        self.states.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Java: `getAssignedMessageQueues()`（`AssignedMessageQueue.java:188-190`，
+    /// 与 `messageQueues()` 同形）。
+    pub fn assigned_message_queues(&self) -> BTreeSet<MessageQueue> {
+        self.message_queues()
+    }
+
+    /// Java: `isPaused(mq)`（`AssignedMessageQueue.java:42-48`；缺席即 `true`）。
+    pub fn is_paused(&self, mq: &MessageQueue) -> bool {
+        self.states
+            .lock()
+            .unwrap()
+            .get(mq)
+            .map(|s| s.paused.load(Ordering::SeqCst))
+            .unwrap_or(true)
+    }
+
+    /// Java: `pause(Collection)`（`AssignedMessageQueue.java:50-56`；缺席跳过）。
+    pub fn pause(&self, mqs: &BTreeSet<MessageQueue>) {
+        let states = self.states.lock().unwrap();
+        for mq in mqs {
+            if let Some(s) = states.get(mq) {
+                s.paused.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Java: `resume(Collection)`（`AssignedMessageQueue.java:58-64`；缺席跳过）。
+    pub fn resume(&self, mqs: &BTreeSet<MessageQueue>) {
+        let states = self.states.lock().unwrap();
+        for mq in mqs {
+            if let Some(s) = states.get(mq) {
+                s.paused.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Java: `getProcessQueue(mq)`（`AssignedMessageQueue.java:66-71`；
+    /// 缺席 `None`，Java 为 `null`）。
+    pub fn get_process_queue(&self, mq: &MessageQueue) -> Option<Arc<ProcessQueue>> {
+        self.states
+            .lock()
+            .unwrap()
+            .get(mq)
+            .map(|s| Arc::clone(&s.process_queue))
+    }
+
+    /// Java: `getPullOffset(mq)`（`AssignedMessageQueue.java:73-78`；缺席 -1）。
+    pub fn get_pull_offset(&self, mq: &MessageQueue) -> i64 {
+        self.states
+            .lock()
+            .unwrap()
+            .get(mq)
+            .map(|s| s.pull_offset.load(Ordering::SeqCst))
+            .unwrap_or(-1)
+    }
+
+    /// Java: `updatePullOffset(mq, offset, processQueue)`
+    /// （`AssignedMessageQueue.java:80-88`：state 缺席直接返回；
+    /// `messageQueueState.getProcessQueue() != processQueue`（引用同一性）
+    /// 即返回——此处收敛为 `Arc::ptr_eq`；否则 `setPullOffset`）。
+    pub fn update_pull_offset(
+        &self,
+        mq: &MessageQueue,
+        offset: i64,
+        process_queue: &Arc<ProcessQueue>,
+    ) {
+        if let Some(s) = self.states.lock().unwrap().get(mq) {
+            if !Arc::ptr_eq(&s.process_queue, process_queue) {
+                return;
+            }
+            s.pull_offset.store(offset, Ordering::SeqCst);
+        }
+    }
+
+    /// Java: `getConsumerOffset(mq)`（`AssignedMessageQueue.java:90-95`；缺席 -1）。
+    pub fn get_consume_offset(&self, mq: &MessageQueue) -> i64 {
+        self.states
+            .lock()
+            .unwrap()
+            .get(mq)
+            .map(|s| s.consume_offset.load(Ordering::SeqCst))
+            .unwrap_or(-1)
+    }
+
+    /// Java: `updateConsumeOffset(mq, offset)`（`AssignedMessageQueue.java:97-102`）。
+    pub fn update_consume_offset(&self, mq: &MessageQueue, offset: i64) {
+        if let Some(s) = self.states.lock().unwrap().get(mq) {
+            s.consume_offset.store(offset, Ordering::SeqCst);
+        }
+    }
+
+    /// Java: `setSeekOffset(mq, offset)`（`AssignedMessageQueue.java:104-109`）。
+    pub fn set_seek_offset(&self, mq: &MessageQueue, offset: i64) {
+        if let Some(s) = self.states.lock().unwrap().get(mq) {
+            s.seek_offset.store(offset, Ordering::SeqCst);
+        }
+    }
+
+    /// Java: `getSeekOffset(mq)`（`AssignedMessageQueue.java:111-116`；缺席 -1）。
+    pub fn get_seek_offset(&self, mq: &MessageQueue) -> i64 {
+        self.states
+            .lock()
+            .unwrap()
+            .get(mq)
+            .map(|s| s.seek_offset.load(Ordering::SeqCst))
+            .unwrap_or(-1)
+    }
+
+    /// Java: `updateAssignedMessageQueue(topic, assigned)`
+    /// （`AssignedMessageQueue.java:118-133`）：同 topic 缺席项先
+    /// `getProcessQueue().setDropped(true)` 再摘除（`if let` 守卫，
+    /// Java 直接解引用），随后 `addAssignedMessageQueue` 补齐。
+    pub fn update_assigned_for_topic(&self, topic: &str, assigned: &BTreeSet<MessageQueue>) {
+        {
+            let mut states = self.states.lock().unwrap();
+            let stale: Vec<MessageQueue> = states
+                .keys()
+                .filter(|mq| mq.topic == topic && !assigned.contains(*mq))
+                .cloned()
+                .collect();
+            for mq in &stale {
+                if let Some(s) = states.get(mq) {
+                    s.process_queue.set_dropped(true);
+                }
+                states.remove(mq);
+            }
+            for mq in assigned {
+                states
+                    .entry(mq.clone())
+                    .or_insert_with(|| Arc::new(AssignedQueueState::new(Arc::new(ProcessQueue::new()))));
+            }
+        }
+    }
+
+    /// Java: `updateAssignedMessageQueue(assigned)` 全量重载
+    /// （`AssignedMessageQueue.java:135-159`）：无 topic 过滤，其余同上。
+    pub fn update_assigned_full(&self, assigned: &BTreeSet<MessageQueue>) {
+        let mut states = self.states.lock().unwrap();
+        let stale: Vec<MessageQueue> = states
+            .keys()
+            .filter(|mq| !assigned.contains(*mq))
+            .cloned()
+            .collect();
+        for mq in &stale {
+            if let Some(s) = states.get(mq) {
+                s.process_queue.set_dropped(true);
+            }
+            states.remove(mq);
+        }
+        for mq in assigned {
+            states
+                .entry(mq.clone())
+                .or_insert_with(|| Arc::new(AssignedQueueState::new(Arc::new(ProcessQueue::new()))));
+        }
+    }
+
+    /// Java: `removeAssignedMessageQueue(topic)`
+    /// （`AssignedMessageQueue.java:174-186`；无 `setDropped`，直接摘除）。
+    pub fn remove_assigned_for_topic(&self, topic: &str) {
+        self.states
+            .lock()
+            .unwrap()
+            .retain(|mq, _| mq.topic != topic);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MQPullConsumerScheduleService —— caller-driven 调度
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.client.consumer.PullTaskContext`
+/// （`client/.../consumer/PullTaskContext.java` 全文：`pullNextDelayTimeMillis`
+/// 初值 200 + `pullConsumer` + getter/setter）。
+pub struct PullTaskContext {
+    /// Java: `pullNextDelayTimeMillis`（初值 200）。
+    pull_next_delay_time_millis: AtomicI32,
+    /// Java: `pullConsumer`（`MQPullConsumer`；`run` 前由 service 注入，
+    /// 独立构造时为 `None`，Java 为 `null`）。
+    pull_consumer: Mutex<Option<Arc<DefaultMQPullConsumer>>>,
+}
+
+impl Default for PullTaskContext {
+    /// Java 隐式构造同形（delay 初值 200，非 0）。
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PullTaskContext {
+    /// Java: 隐式无参构造（`delay = 200`，consumer 待注入）。
+    pub fn new() -> Self {
+        Self {
+            pull_next_delay_time_millis: AtomicI32::new(200),
+            pull_consumer: Mutex::new(None),
+        }
+    }
+
+    /// Java: `getPullNextDelayTimeMillis`。
+    pub fn pull_next_delay_time_millis(&self) -> i32 {
+        self.pull_next_delay_time_millis.load(Ordering::SeqCst)
+    }
+
+    /// Java: `setPullNextDelayTimeMillis`。
+    pub fn set_pull_next_delay_time_millis(&self, v: i32) {
+        self.pull_next_delay_time_millis.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getPullConsumer`（独立构造未注入时 `None`）。
+    pub fn pull_consumer(&self) -> Option<Arc<DefaultMQPullConsumer>> {
+        self.pull_consumer.lock().unwrap().clone()
+    }
+
+    /// Java: `setPullConsumer`。
+    pub fn set_pull_consumer(&self, consumer: Arc<DefaultMQPullConsumer>) {
+        *self.pull_consumer.lock().unwrap() = Some(consumer);
+    }
+}
+
+/// Java: `org.apache.rocketmq.client.consumer.PullTaskCallback`
+/// （`client/.../consumer/PullTaskCallback.java:28`：
+/// `doPullTask(mq, context)`）。
+pub trait PullTaskCallback: Send + Sync {
+    /// Java: `doPullTask(MessageQueue, PullTaskContext)`。
+    fn do_pull_task(&self, mq: &MessageQueue, ctx: &PullTaskContext);
+}
+
+/// Java: `MQPullConsumerScheduleService.PullTaskImpl`
+/// （`MQPullConsumerScheduleService.java:160-216`：`messageQueue` +
+/// `cancelled` + `run`；`run` 体收敛为
+/// `MQPullConsumerScheduleService::run_pull_tasks`，见该方法注释）。
+#[derive(Debug)]
+pub struct PullTask {
+    /// Java: `messageQueue`。
+    message_queue: MessageQueue,
+    /// Java: `cancelled`。
+    cancelled: AtomicBool,
+}
+
+impl PullTask {
+    /// Java: `PullTaskImpl(mq)`。
+    pub fn new(mq: MessageQueue) -> Self {
+        Self {
+            message_queue: mq,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    /// Java: `getMessageQueue`。
+    pub fn message_queue(&self) -> &MessageQueue {
+        &self.message_queue
+    }
+
+    /// Java: `isCancelled`（`PullTaskImpl` 无显式 getter，`run` 内直读字段；
+    /// 此处显式暴露供调用方驱动）。
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Java: `setCancelled`。
+    pub fn set_cancelled(&self, cancelled: bool) {
+        self.cancelled.store(cancelled, Ordering::SeqCst);
+    }
+}
+
+/// Java: `org.apache.rocketmq.client.consumer.MQPullConsumerScheduleService`
+/// （`client/.../consumer/MQPullConsumerScheduleService.java` 全文；
+/// 关键行号见节头）。
+///
+/// 单进程形态：`ScheduledThreadPoolExecutor` 不建（`pullThreadNums` 仅保留为
+/// 配置量）；`putTask` 只建表，`run_pull_tasks` 由调用方周期驱动并返回
+/// `(mq, delay)` 供 pacing（`PullTaskImpl.run` 末尾
+/// `schedule(this, delay)` 的调用方投影）。
+pub struct MQPullConsumerScheduleService {
+    /// Java: `defaultMQPullConsumer`（构造即建，`setMessageModel(CLUSTERING)`）。
+    inner: Arc<DefaultMQPullConsumer>,
+    /// Java: `callbackTable`（`topic → PullTaskCallback`；无命名空间包装）。
+    callback_table: Mutex<HashMap<String, Arc<dyn PullTaskCallback>>>,
+    /// Java: `taskTable`。
+    task_table: Mutex<BTreeMap<MessageQueue, PullTask>>,
+    /// Java: `pullThreadNums`（初值 20；无执行器，仅配置）。
+    pull_thread_nums: AtomicI32,
+    /// Java: （service 自身无状态机；std-only 显式持有，`start/shutdown` 推进）。
+    service_state: Mutex<ServiceState>,
+}
+
+impl MQPullConsumerScheduleService {
+    /// Java: `MQPullConsumerScheduleService(consumerGroup)`
+    /// （`MQPullConsumerScheduleService.java:40-43`；`RPCHook` 重载无
+    /// remoting 形态，不移植）+ `setMessageModel(CLUSTERING)`。
+    /// `broker` 为进程内直连目标（内建 `DefaultMQPullConsumer` 用）。
+    pub fn new(
+        consumer_group: &str,
+        broker: Arc<crate::broker::in_process::InProcessBroker>,
+    ) -> Self {
+        let inner = Arc::new(DefaultMQPullConsumer::new(consumer_group, broker));
+        inner.set_message_model_clustering(true);
+        Self {
+            inner,
+            callback_table: Mutex::new(HashMap::new()),
+            task_table: Mutex::new(BTreeMap::new()),
+            pull_thread_nums: AtomicI32::new(20),
+            service_state: Mutex::new(ServiceState::CreateJust),
+        }
+    }
+
+    /// Java: `getDefaultMQPullConsumer`。
+    pub fn default_mq_pull_consumer(&self) -> &Arc<DefaultMQPullConsumer> {
+        &self.inner
+    }
+
+    /// 当前服务状态。
+    pub fn service_state(&self) -> ServiceState {
+        *self.service_state.lock().unwrap()
+    }
+
+    /// Java: `putTask(topic, mqNewSet)`（`MQPullConsumerScheduleService.java:64-84`）：
+    /// 同 topic 缺席项 `setCancelled(true)` 后摘除；新增项建表（未取消态）。
+    /// 偏差：Java 随后 `schedule(command, 0, MS)` 立刻执行；此处只建表，
+    /// 执行由 `run_pull_tasks` 驱动。
+    pub fn put_task(&self, topic: &str, mq_new: &BTreeSet<MessageQueue>) {
+        let mut tasks = self.task_table.lock().unwrap();
+        let stale: Vec<MessageQueue> = tasks
+            .keys()
+            .filter(|mq| mq.topic == topic && !mq_new.contains(*mq))
+            .cloned()
+            .collect();
+        for mq in &stale {
+            if let Some(t) = tasks.get(mq) {
+                t.set_cancelled(true);
+            }
+            tasks.remove(mq);
+        }
+        for mq in mq_new {
+            tasks.entry(mq.clone()).or_insert_with(|| PullTask::new(mq.clone()));
+        }
+    }
+
+    /// Java: `MessageQueueListenerImpl.messageQueueChanged`
+    /// （`MQPullConsumerScheduleService.java:120-134`）：
+    /// BROADCASTING → `putTask(topic, mqAll)`，CLUSTERING → `putTask(topic, mqDivided)`。
+    pub fn message_queue_changed(
+        &self,
+        topic: &str,
+        mq_all: &BTreeSet<MessageQueue>,
+        mq_divided: &BTreeSet<MessageQueue>,
+    ) {
+        if self.inner.is_clustering() {
+            self.put_task(topic, mq_divided);
+        } else {
+            self.put_task(topic, mq_all);
+        }
+    }
+
+    /// Java: `registerPullTaskCallback(topic, callback)`
+    /// （`MQPullConsumerScheduleService.java:101-104`）：直存（无
+    /// `NamespaceUtil.wrapNamespace`，本树无命名空间）。
+    pub fn register_pull_task_callback(
+        &self,
+        topic: &str,
+        callback: Arc<dyn PullTaskCallback>,
+    ) {
+        self.callback_table
+            .lock()
+            .unwrap()
+            .insert(topic.to_string(), callback);
+    }
+
+    /// Java: `getCallbackTable` 快照（测试/观测用；Java 直接暴露 map）。
+    pub fn has_callback(&self, topic: &str) -> bool {
+        self.callback_table.lock().unwrap().contains_key(topic)
+    }
+
+    /// Java: `PullTaskImpl.run`（`MQPullConsumerScheduleService.java:170-216`）
+    /// 的调用方驱动形态：遍历任务快照逐个执行一次。
+    ///
+    /// 单任务语义（与 Java `run` 同序）：
+    /// - 已取消 → 摘除并跳过（Java 记 warn 后结束；调用方投影为惰性回收，
+    ///   `putTask` 的 `containsKey` 守卫不受影响——重建即新任务）；
+    /// - 无 callback → 跳过并保留（Java 记 warn 后结束，任务留表——同形）；
+    /// - 有 callback → 组装 `PullTaskContext`（delay 200 + 注入 consumer）后
+    ///   `doPullTask`（panic 经 `catch_unwind` 吞掉并记错，delay 置 1000，
+    ///   对齐 Java `catch (Throwable)` + `setPullNextDelayTimeMillis(1000)`）；
+    /// - 执行后取消 → 跳过（Java 记 warn，不重调度——同形）。
+    ///
+    /// 返回成功执行的 `(mq, 下次延迟毫秒)` 列表（Java `schedule(this, delay)` 的
+    /// 可观测投影；调用方可按最小延迟 pacing 下一轮驱动）。
+    pub fn run_pull_tasks(&self) -> Vec<(MessageQueue, i32)> {
+        let mqs: Vec<MessageQueue> = self
+            .task_table
+            .lock()
+            .unwrap()
+            .values()
+            .map(|t| t.message_queue().clone())
+            .collect();
+        let mut done = Vec::new();
+        for mq in &mqs {
+            let task_cancelled = self
+                .task_table
+                .lock()
+                .unwrap()
+                .get(mq)
+                .map(|t| t.is_cancelled())
+                .unwrap_or(true);
+            if task_cancelled {
+                self.task_table.lock().unwrap().remove(mq);
+                continue;
+            }
+            let callback = self
+                .callback_table
+                .lock()
+                .unwrap()
+                .get(&mq.topic)
+                .cloned();
+            let Some(callback) = callback else {
+                eprintln!("Pull Task Callback not exist, {}", mq.topic);
+                continue;
+            };
+            let ctx = PullTaskContext::new();
+            ctx.set_pull_consumer(Arc::clone(&self.inner));
+            let outcome = catch_unwind(AssertUnwindSafe(|| callback.do_pull_task(mq, &ctx)));
+            if outcome.is_err() {
+                ctx.set_pull_next_delay_time_millis(1000);
+                eprintln!("doPullTask Exception, {}", mq.topic);
+            }
+            let cancelled_after = self
+                .task_table
+                .lock()
+                .unwrap()
+                .get(mq)
+                .map(|t| t.is_cancelled())
+                .unwrap_or(true);
+            if cancelled_after {
+                eprintln!("The Pull Task is cancelled after doPullTask, {:?}", mq);
+                continue;
+            }
+            done.push((mq.clone(), ctx.pull_next_delay_time_millis()));
+        }
+        done
+    }
+
+    /// 任务表规模（观测口；Java 无，测试用）。
+    pub fn task_count(&self) -> usize {
+        self.task_table.lock().unwrap().len()
+    }
+
+    /// Java `taskTable` 侧观测：任务是否存在且已取消（缺席 `None`）。
+    pub fn is_task_cancelled(&self, mq: &MessageQueue) -> Option<bool> {
+        self.task_table
+            .lock()
+            .unwrap()
+            .get(mq)
+            .map(|t| t.is_cancelled())
+    }
+
+    /// Java: `start()`（`MQPullConsumerScheduleService.java:86-99`）：
+    /// 建执行器（此处省略，无执行器）+ `inner.start()`（失败即 `Err`，
+    /// Java 抛 `MQClientException`）。重复 start 即 `Err`。
+    pub fn start(&self) -> Result<(), String> {
+        let mut state = self.service_state.lock().unwrap();
+        if *state != ServiceState::CreateJust {
+            return Err(format!(
+                "The schedule service state not OK, maybe started once, {:?}",
+                *state
+            ));
+        }
+        self.inner.start_checked()?;
+        *state = ServiceState::Running;
+        Ok(())
+    }
+
+    /// Java: `shutdown()`（`MQPullConsumerScheduleService.java:106-112`）：
+    /// 停执行器（此处为取消全部任务并清表）+ `inner.shutdown()`。
+    pub fn shutdown(&self) {
+        {
+            let mut tasks = self.task_table.lock().unwrap();
+            for t in tasks.values() {
+                t.set_cancelled(true);
+            }
+            tasks.clear();
+        }
+        self.inner.shutdown();
+        *self.service_state.lock().unwrap() = ServiceState::ShutdownAlready;
+    }
+
+    /// Java: `getPullThreadNums`。
+    pub fn pull_thread_nums(&self) -> i32 {
+        self.pull_thread_nums.load(Ordering::SeqCst)
+    }
+
+    /// Java: `setPullThreadNums`（无执行器，仅存值）。
+    pub fn set_pull_thread_nums(&self, v: i32) {
+        self.pull_thread_nums.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getMessageModel`（透传 inner）。
+    pub fn is_clustering(&self) -> bool {
+        self.inner.is_clustering()
+    }
+
+    /// Java: `setMessageModel`（透传 inner）。
+    pub fn set_message_model_clustering(&self, clustering: bool) {
+        self.inner.set_message_model_clustering(clustering);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OffsetSerializeWrapper / LocalFileOffsetStore —— std-only JSON 文件位点
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.client.consumer.store.OffsetSerializeWrapper`
+/// （`client/.../consumer/store/OffsetSerializeWrapper.java` 全文：
+/// `offsetTable` + getter/setter，见 Java:24-38）。
+///
+/// 偏差：fastjson（`RemotingSerializable.toJson/fromJson`）不移植；落盘形态为
+/// std-only JSON 数组
+/// `{"offsetTable":[{"topic","brokerName","queueId","offset"}]}`，
+/// 键序即 `BTreeMap` 序（确定性输出，单测可断言）。
+#[derive(Debug, Clone, Default)]
+pub struct OffsetSerializeWrapper {
+    /// Java: `offsetTable`（`MessageQueue → AtomicLong` 收敛为 `i64`）。
+    offset_table: BTreeMap<MessageQueue, i64>,
+}
+
+impl OffsetSerializeWrapper {
+    /// 空 wrapper（Java 隐式无参构造同形）。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Java: `getOffsetTable` 快照。
+    pub fn offset_table(&self) -> &BTreeMap<MessageQueue, i64> {
+        &self.offset_table
+    }
+
+    /// Java: `setOffsetTable`。
+    pub fn set_offset_table(&mut self, table: BTreeMap<MessageQueue, i64>) {
+        self.offset_table = table;
+    }
+
+    /// 单条写入（`persistAll` 组装用；Java 经 `getOffsetTable().put` 同形）。
+    pub fn insert(&mut self, mq: MessageQueue, offset: i64) {
+        self.offset_table.insert(mq, offset);
+    }
+
+    /// std-only 序列化（fastjson `toJson` 的确定性替代，见节头偏差）。
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"offsetTable\":[");
+        for (i, (mq, offset)) in self.offset_table.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"topic\":\"{}\",\"brokerName\":\"{}\",\"queueId\":{},\"offset\":{}}}",
+                json_escape(&mq.topic),
+                json_escape(&mq.broker_name),
+                mq.queue_id,
+                offset
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+
+    /// std-only 反序列化（fastjson `fromJson` 的替代；未知键容忍跳过，
+    /// 缺失 `offsetTable` 即空表；畸形输入 `Err`）。
+    pub fn from_json(s: &str) -> Result<Self, String> {
+        let mut p = JsonCursor { b: s.as_bytes(), pos: 0 };
+        p.skip_ws();
+        p.expect(b'{')?;
+        let mut table = BTreeMap::new();
+        p.skip_ws();
+        if p.peek() == Some(b'}') {
+            p.pos += 1;
+            p.skip_ws();
+            p.end()?;
+            return Ok(Self { offset_table: table });
+        }
+        loop {
+            p.skip_ws();
+            let key = p.parse_string()?;
+            p.skip_ws();
+            p.expect(b':')?;
+            p.skip_ws();
+            if key == "offsetTable" {
+                p.expect(b'[')?;
+                p.skip_ws();
+                if p.peek() == Some(b']') {
+                    p.pos += 1;
+                } else {
+                    loop {
+                        p.skip_ws();
+                        let (mq, offset) = p.parse_offset_entry()?;
+                        table.insert(mq, offset);
+                        p.skip_ws();
+                        match p.peek() {
+                            Some(b',') => {
+                                p.pos += 1;
+                            }
+                            Some(b']') => {
+                                p.pos += 1;
+                                break;
+                            }
+                            _ => return Err("offsetTable: expected ',' or ']'".to_string()),
+                        }
+                    }
+                }
+            } else {
+                p.skip_value()?;
+            }
+            p.skip_ws();
+            match p.peek() {
+                Some(b',') => {
+                    p.pos += 1;
+                }
+                Some(b'}') => {
+                    p.pos += 1;
+                    break;
+                }
+                _ => return Err("object: expected ',' or '}'".to_string()),
+            }
+        }
+        p.skip_ws();
+        p.end()?;
+        Ok(Self { offset_table: table })
+    }
+}
+
+/// JSON 字符串转义（`to_json` 用；`"`/`\`/控制字符全覆盖）。
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `from_json` 的游标解析器（对象/数组/字符串/整数/字面量子集）。
+struct JsonCursor<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn end(&self) -> Result<(), String> {
+        if self.pos == self.b.len() {
+            Ok(())
+        } else {
+            Err("trailing characters after JSON value".to_string())
+        }
+    }
+
+    fn expect(&mut self, c: u8) -> Result<(), String> {
+        if self.peek() == Some(c) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(format!("expected '{}'", c as char))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        loop {
+            let c = self.peek().ok_or_else(|| "unterminated string".to_string())?;
+            self.pos += 1;
+            match c {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let e = self.peek().ok_or_else(|| "unterminated escape".to_string())?;
+                    self.pos += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            if self.pos + 4 > self.b.len() {
+                                return Err("bad \\u escape".to_string());
+                            }
+                            let hex = std::str::from_utf8(&self.b[self.pos..self.pos + 4])
+                                .map_err(|_| "bad \\u escape".to_string())?;
+                            let cp = u32::from_str_radix(hex, 16)
+                                .map_err(|_| "bad \\u escape".to_string())?;
+                            out.push(char::from_u32(cp).ok_or_else(|| "bad \\u escape".to_string())?);
+                            self.pos += 4;
+                        }
+                        _ => return Err("bad escape".to_string()),
+                    }
+                }
+                _ => {
+                    // UTF-8 多字节：按字节取剩余连续段解码（输入即 &str，无效字节不出现）。
+                    let start = self.pos - 1;
+                    let mut end = start + 1;
+                    while end < self.b.len()
+                        && self.b[end] >= 0x80
+                        && !matches!(self.b[end], 0x22 | 0x5C)
+                    {
+                        end += 1;
+                    }
+                    // ASCII 控制字符必须转义（JSON 严格性）。
+                    if c < 0x20 {
+                        return Err("unescaped control character".to_string());
+                    }
+                    out.push_str(
+                        std::str::from_utf8(&self.b[start..end])
+                            .map_err(|_| "invalid utf-8".to_string())?,
+                    );
+                    self.pos = end;
+                }
+            }
+        }
+    }
+
+    fn parse_i64(&mut self) -> Result<i64, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == digits {
+            return Err("expected number".to_string());
+        }
+        std::str::from_utf8(&self.b[start..self.pos])
+            .map_err(|_| "bad number".to_string())?
+            .parse::<i64>()
+            .map_err(|_| "bad number".to_string())
+    }
+
+    fn skip_value(&mut self) -> Result<(), String> {
+        match self.peek() {
+            Some(b'"') => {
+                self.parse_string()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    self.parse_string()?;
+                    self.skip_ws();
+                    self.expect(b':')?;
+                    self.skip_ws();
+                    self.skip_value()?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("object: expected ',' or '}'".to_string()),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    self.skip_value()?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                        }
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("array: expected ',' or ']'".to_string()),
+                    }
+                }
+            }
+            Some(b't') => self.literal("true"),
+            Some(b'f') => self.literal("false"),
+            Some(b'n') => self.literal("null"),
+            Some(b'-') | Some(b'0'..=b'9') => {
+                self.parse_i64()?;
+                Ok(())
+            }
+            _ => Err("unexpected value".to_string()),
+        }
+    }
+
+    fn literal(&mut self, word: &str) -> Result<(), String> {
+        if self.b.len() >= self.pos + word.len() && &self.b[self.pos..self.pos + word.len()] == word.as_bytes() {
+            self.pos += word.len();
+            Ok(())
+        } else {
+            Err(format!("expected {}", word))
+        }
+    }
+
+    fn parse_offset_entry(&mut self) -> Result<(MessageQueue, i64), String> {
+        self.expect(b'{')?;
+        let mut topic: Option<String> = None;
+        let mut broker_name: Option<String> = None;
+        let mut queue_id: Option<i64> = None;
+        let mut offset: Option<i64> = None;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Err("empty offset entry".to_string());
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            self.expect(b':')?;
+            self.skip_ws();
+            match key.as_str() {
+                "topic" => topic = Some(self.parse_string()?),
+                "brokerName" => broker_name = Some(self.parse_string()?),
+                "queueId" => queue_id = Some(self.parse_i64()?),
+                "offset" => offset = Some(self.parse_i64()?),
+                _ => self.skip_value()?,
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("entry: expected ',' or '}'".to_string()),
+            }
+        }
+        let queue_id = queue_id.ok_or_else(|| "entry missing queueId".to_string())?;
+        Ok((
+            MessageQueue {
+                topic: topic.ok_or_else(|| "entry missing topic".to_string())?,
+                broker_name: broker_name.ok_or_else(|| "entry missing brokerName".to_string())?,
+                queue_id: i32::try_from(queue_id)
+                    .map_err(|_| "queueId out of range".to_string())?,
+            },
+            offset.ok_or_else(|| "entry missing offset".to_string())?,
+        ))
+    }
+}
+
+/// Java: `MixAll.string2File(str, fileName)`（`MixAll.java:139-155`）的三段式：
+/// 父目录建链 → 写 `fileName.tmp` → 旧文读出写 `.bak`（缺席跳过）→ 删原文件
+/// （结果忽略，Java 同形）→ `tmp` rename 到原位。任一步 IO 失败即 `Err`。
+fn write_string_to_file_like_mixall(content: &str, path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create dir {:?} failed: {}", parent, e))?;
+        }
+    }
+    let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+    let bak = std::path::PathBuf::from(format!("{}.bak", path.display()));
+    std::fs::write(&tmp, content).map_err(|e| format!("write {:?} failed: {}", tmp, e))?;
+    match std::fs::read_to_string(path) {
+        Ok(prev) => {
+            std::fs::write(&bak, prev).map_err(|e| format!("write {:?} failed: {}", bak, e))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("read {:?} failed: {}", path, e)),
+    }
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {:?} failed: {}", tmp, e))?;
+    Ok(())
+}
+
+/// Java: `org.apache.rocketmq.client.consumer.store.LocalFileOffsetStore`
+/// （`client/.../consumer/store/LocalFileOffsetStore.java` 全文；行号见节头）。
+///
+/// 本地文件位点：内存表 + `offsets.json`（`readOffset` 的 `READ_FROM_STORE`
+/// 分支每次重读文件并回填内存，与 Java 同形）。
+pub struct LocalFileOffsetStore {
+    /// Java: `groupName`。
+    group: String,
+    /// Java: `storePath`（`LOCAL_OFFSET_STORE_DIR/clientId/group/offsets.json`；
+    /// `clientId` 概念本树无，路径由调用方经 `default_store_path` 组装，见偏差）。
+    store_path: std::path::PathBuf,
+    /// Java: `offsetTable`（`MessageQueue → AtomicLong` 收敛为 `Mutex` + `i64`）。
+    offset_table: Mutex<BTreeMap<MessageQueue, i64>>,
+}
+
+impl LocalFileOffsetStore {
+    /// Java: `LOCAL_OFFSET_STORE_DIR`（`LocalFileOffsetStore.java:42-44`：
+    /// 系统属性 `rocketmq.client.localOffsetStoreDir`，缺省
+    /// `user.home/.rocketmq_offsets`）的 std-only 缺省：
+    /// 系统临时目录 `rocketmq_offsets/<group>/offsets.json`
+    /// （`clientId` 层级省略，见节头偏差）。
+    pub fn default_store_path(group: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push("rocketmq_offsets");
+        p.push(group);
+        p.push("offsets.json");
+        p
+    }
+
+    /// Java: `LocalFileOffsetStore(factory, groupName)`（`LocalFileOffsetStore.java:52-58`；
+    /// `mQClientFactory` 仅用于 `storePath` 的 `clientId`，此处路径直给）。
+    pub fn new(group: &str, store_path: &std::path::Path) -> Self {
+        Self {
+            group: group.to_string(),
+            store_path: store_path.to_path_buf(),
+            offset_table: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Java: `getGroupName` 形态（`groupName` 字段观测口）。
+    pub fn group(&self) -> &str {
+        &self.group
+    }
+
+    /// Java: `storePath` 观测口（测试断言落盘位置用；Java 无 getter）。
+    pub fn store_path(&self) -> &std::path::Path {
+        &self.store_path
+    }
+
+    /// Java: `load()`（`LocalFileOffsetStore.java:62-76`）：读本地文件后
+    /// `putAll` 进内存（bak 损坏即 `Err`，Java 抛 `MQClientException`；
+    /// 主备皆无即空操作）。
+    pub fn load(&self) -> Result<(), String> {
+        if let Some(wrapper) = self.read_local_offset()? {
+            self.offset_table
+                .lock()
+                .unwrap()
+                .extend(wrapper.offset_table.iter().map(|(k, v)| (k.clone(), *v)));
+        }
+        Ok(())
+    }
+
+    /// Java: `updateOffset(mq, offset, increaseOnly)`
+    /// （`LocalFileOffsetStore.java:78-94`；`mq` 非空守卫——Rust 无 null，
+    /// 不可达分支省略；`increaseOnly` 走 `compareAndIncreaseOnly`）。
+    pub fn update_offset(&self, mq: &MessageQueue, offset: i64, increase_only: bool) {
+        let mut table = self.offset_table.lock().unwrap();
+        let entry = table.entry(mq.clone()).or_insert(offset);
+        if increase_only {
+            if offset > *entry {
+                *entry = offset;
+            }
+        } else {
+            *entry = offset;
+        }
+    }
+
+    /// Java: `readOffset(mq, type)`（`LocalFileOffsetStore.java:96-130`）：
+    /// 内存命中直返；`READ_FROM_MEMORY` 未命中返 -1；
+    /// `READ_FROM_STORE`（及 `MEMORY_FIRST_THEN_STORE` 未命中）重读文件，
+    /// 成功回填内存（`updateOffset(..., false)`），读文件异常返 -1。
+    pub fn read_offset(&self, mq: &MessageQueue, read_type: ReadOffsetType) -> i64 {
+        if read_type != ReadOffsetType::ReadFromStore {
+            if let Some(v) = self.offset_table.lock().unwrap().get(mq) {
+                return *v;
+            }
+            if read_type == ReadOffsetType::ReadFromMemory {
+                return -1;
+            }
+        }
+        match self.read_local_offset() {
+            Ok(Some(wrapper)) => {
+                if let Some(v) = wrapper.offset_table.get(mq) {
+                    self.update_offset(mq, *v, false);
+                    return *v;
+                }
+                -1
+            }
+            Ok(None) => -1,
+            Err(_) => -1,
+        }
+    }
+
+    /// Java: `persistAll(mqs)`（`LocalFileOffsetStore.java:132-153`）：
+    /// 空集直接返回；内存表 ∩ `mqs` 组装 wrapper 后 `string2File`
+    /// （IO 异常记错不抛，Java `log.error` 同形——此处收敛为静默 `Ok`，
+    /// 见偏差注记；调用方可经 `persist_all_strict` 拿 `Err`）。
+    pub fn persist_all(&self, mqs: &BTreeSet<MessageQueue>) {
+        let _ = self.persist_all_strict(mqs);
+    }
+
+    /// `persistAll` 的可观测形态（IO 失败返回 `Err`；单测断言用）。
+    pub fn persist_all_strict(&self, mqs: &BTreeSet<MessageQueue>) -> Result<(), String> {
+        if mqs.is_empty() {
+            return Ok(());
+        }
+        let table = self.offset_table.lock().unwrap();
+        let mut wrapper = OffsetSerializeWrapper::new();
+        for (mq, offset) in table.iter() {
+            if mqs.contains(mq) {
+                wrapper.insert(mq.clone(), *offset);
+            }
+        }
+        drop(table);
+        write_string_to_file_like_mixall(&wrapper.to_json(), &self.store_path)
+    }
+
+    /// Java: `persist(mq)`（`LocalFileOffsetStore.java:155-156`）：空实现。
+    pub fn persist(&self, _mq: &MessageQueue) {}
+
+    /// Java: `removeOffset(mq)`（`LocalFileOffsetStore.java:159-161`）：空实现。
+    pub fn remove_offset(&self, _mq: &MessageQueue) {}
+
+    /// Java: `updateConsumeOffsetToBroker(mq, offset, isOneway)`
+    /// （`LocalFileOffsetStore.java:164-168`）：空实现（`Ok`）。
+    pub fn update_consume_offset_to_broker(
+        &self,
+        _mq: &MessageQueue,
+        _offset: i64,
+        _is_oneway: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Java: `cloneOffsetTable(topic)`（`LocalFileOffsetStore.java:170-181`；
+    /// `UtilAll.isBlank(topic)`（null/空/空白）即全量，否则按 topic 过滤）。
+    pub fn clone_offset_table(&self, topic: Option<&str>) -> BTreeMap<MessageQueue, i64> {
+        let blank = topic.map(|t| t.trim().is_empty()).unwrap_or(true);
+        self.offset_table
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(mq, _)| blank || Some(mq.topic.as_str()) == topic)
+            .map(|(mq, v)| (mq.clone(), *v))
+            .collect()
+    }
+
+    /// Java: `readLocalOffset()`（`LocalFileOffsetStore.java:183-204`）：
+    /// 主文件读失败记 warn 后走 `.bak`；主文件内容空走 `.bak`；
+    /// 解析失败记 warn 后走 `.bak`。
+    fn read_local_offset(&self) -> Result<Option<OffsetSerializeWrapper>, String> {
+        let content = match std::fs::read_to_string(&self.store_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Load local offset store file exception: {}", e);
+                return self.read_local_offset_bak();
+            }
+        };
+        if content.is_empty() {
+            return self.read_local_offset_bak();
+        }
+        match OffsetSerializeWrapper::from_json(&content) {
+            Ok(w) => Ok(Some(w)),
+            Err(e) => {
+                eprintln!("readLocalOffset Exception, and try to correct: {}", e);
+                self.read_local_offset_bak()
+            }
+        }
+    }
+
+    /// Java: `readLocalOffsetBak()`（`LocalFileOffsetStore.java:206-228`）：
+    /// `.bak` 缺席/空即 `None`（Java `null`）；解析失败即 `Err`
+    /// （Java 抛 `MQClientException("...maybe fastjson version too low...")`）。
+    fn read_local_offset_bak(&self) -> Result<Option<OffsetSerializeWrapper>, String> {
+        let bak = std::path::PathBuf::from(format!("{}.bak", self.store_path.display()));
+        let content = match std::fs::read_to_string(&bak) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Load local offset store bak file exception: {}", e);
+                return Ok(None);
+            }
+        };
+        if content.is_empty() {
+            return Ok(None);
+        }
+        match OffsetSerializeWrapper::from_json(&content) {
+            Ok(w) => Ok(Some(w)),
+            Err(e) => {
+                eprintln!("readLocalOffset Exception: {}", e);
+                Err("readLocalOffset Exception, maybe json version too low".to_string())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave D2 —— LitePull 消费面（port item 5 + TopicMessageQueueChangeListener 接线）
+// ---------------------------------------------------------------------------
+//
+// - `LitePullConsumer` ↔
+//   `client/.../consumer/LitePullConsumer.java` 全文（tag `rocketmq-all-4.9.2`；
+//   `start`:31，`shutdown`:36，`isRunning`:43，`subscribe`:52/60，
+//   `unsubscribe`:67，`assign`:75，`poll`:82/91，`seek`:101，`pause`:114，
+//   `resume`:121，`isAutoCommit`:128，`setAutoCommit`:135，
+//   `fetchMessageQueues`:144，`offsetForTimestamp`:156，`commitSync`:161，
+//   `committed`:170，`registerTopicMessageQueueChangeListener`:180，
+//   `updateNameServerAddress`:186，`seekToBegin`:195，`seekToEnd`:204）。
+// - `DefaultLitePullConsumer`（门面 + impl 合并为单一结构体，沿本树
+//   `DefaultMQPullConsumer` 形态）↔
+//   `client/.../consumer/DefaultLitePullConsumer.java` 全文（配置缺省：
+//   `brokerSuspendMaxTimeMillis` 20000/:59，`consumerTimeoutMillisWhenSuspend`
+//   30000/:65，`consumerPullTimeoutMillis` 10000/:70，`messageModel`
+//   CLUSTERING/:75，`allocateMessageQueueStrategy` Averagely/:88，
+//   `unitMode` false/:92，`autoCommit` true/:97，`pullThreadNums` 20/:102，
+//   `autoCommitIntervalMillis` 5000/:112，`pullBatchSize` 10/:117，
+//   `pullThresholdForAll` 10000/:123，`consumeMaxSpan` 2000/:128，
+//   `pullThresholdForQueue` 1000/:134，`pullThresholdSizeForQueue` 100/:143，
+//   `pollTimeoutMillis` 5000/:148，`topicMetadataCheckIntervalMillis`
+//   30000/:153，`consumeFromWhere` LAST/:155，`consumeTimestamp`
+//   now-30min/:161；`offsetForTimestamp` → `searchOffset`/:303-305）
+//   + `client/.../impl/consumer/DefaultLitePullConsumerImpl.java` 全文
+//   （关键行号：`PullTaskImpl.run`:749-864，`pull/pullSyncImpl`:876-915，
+//   `poll`:535-571，`seek`:581-611，`commitAll`:647-664，
+//   `committed`:686-694，`nextPullOffset`:705-722，`searchOffset`:724-727，
+//   `persistConsumerOffset`:996-1012，`updateTopicSubscribeInfo`:1014-1022，
+//   `fetchMessageQueues`:1065-1070，`register...Listener`:1107-1131，
+//   `ConsumeRequest`:1133-1156，`start`:274-365（含 `checkConfig`:394-432，
+//   `operateAfterRunning`:367-392），`shutdown`:252-268，
+//   `MessageQueueListenerImpl`:233-250，`updatePullTask`:219-231，
+//   `startPullTask`:434-442，`updateAssignPullTask`:444-455，
+//   `assign`:516-524，`subscribe`:467-508，`unsubscribe`:510-514，
+//   `setPullTimeDelayMillsWhenException`:1158-1160）。
+//
+// 偏差汇总（本节）：
+// - 无线程池：`scheduledExecutorService/scheduledThreadPoolExecutor` 不建；
+//   `PullTaskImpl.schedule(task, delay)` 收敛为 `drive_pull_tasks` 调用方驱动
+//   （`poll` 内顺带驱动一轮，保持单测可达；严格分离时调用方直驱）。
+// - 无网络总线：`MQClientInstance`（heartbeat/route/nameserver/checkClientInBroker）
+//   全省略；路由经 `update_topic_subscribe_info` 由调用方喂入，rebalance 由
+//   `do_rebalance` 显式触发（`PullTaskImpl.run` 的任务创建经
+//   `sync_tasks_for_topic/full` 复刻 `updatePullTask/updateAssignPullTask`）。
+// - `currentThread/interrupt` 不移植：`tryInterrupt` 收敛为
+//   `cancel_pull_task`（`setCancelled(true)` + 摘表；`decodeMessageId` 等
+//   remoting 形态无）。
+// - `consumeMessageHook/filterMessageHook/ConsumeMessageHook`（`pullSyncImpl`
+//   的 hook 段，Java:900-912）与 trace 系（`TraceDispatcher`）不移植。
+// - 位点双道：BROADCASTING 走 `LocalFileOffsetStore`（内存 + 文件，与 Java
+//   同形）；CLUSTERING 走 `mem_offsets` + 已绑定 api（`RemoteBrokerOffsetStore`
+//   语义的调用方投影：内存→broker 查询回填，`-1/-2` 回码一致）。
+// - `poll` 的受检异常（Java `checkServiceState` 抛 `IllegalStateException`、
+//   `timeout < 0` 抛 `IllegalArgumentException`，均为 unchecked）收敛为空
+//   `Vec`（可观测、无 panic）；`resetTopic` 命名空间剥离无命名空间即空操作。
+
+/// Java: `SubscriptionType`（`impl/consumer` 侧订阅形态：`NONE/SUBSCRIBE/ASSIGN`；
+/// `setSubscriptionType` 冲突抛 `IllegalStateException`，见 impl:207-217）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiteSubscriptionType {
+    /// Java: `NONE`（初始态）。
+    None,
+    /// Java: `SUBSCRIBE`。
+    Subscribe,
+    /// Java: `ASSIGN`。
+    Assign,
+}
+
+/// Java: `DefaultLitePullConsumerImpl.ConsumeRequest`
+/// （`DefaultLitePullConsumerImpl.java:1133-1156`：`messageExts/messageQueue/processQueue`）。
+#[derive(Debug, Clone)]
+pub struct ConsumeRequest {
+    /// Java: `getMessageExts`。
+    pub message_exts: Vec<MessageExt>,
+    /// Java: `getMessageQueue`。
+    pub message_queue: MessageQueue,
+    /// Java: `getProcessQueue`。
+    pub process_queue: Arc<ProcessQueue>,
+}
+
+/// Java: `DefaultLitePullConsumerImpl.PullTaskImpl`
+/// （`DefaultLitePullConsumerImpl.java:730-875`；`run` 体收敛为
+/// `DefaultLitePullConsumer::drive_pull_tasks`，见该方法注释；
+/// `tryInterrupt` 收敛为 `cancel_pull_task`）。
+#[derive(Debug)]
+struct LitePullTask {
+    /// Java: `messageQueue`。
+    message_queue: MessageQueue,
+    /// Java: `cancelled`。
+    cancelled: AtomicBool,
+}
+
+impl LitePullTask {
+    /// Java: `PullTaskImpl(mq)`。
+    fn new(mq: MessageQueue) -> Self {
+        Self {
+            message_queue: mq,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    /// Java: `isCancelled`。
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Java: `setCancelled`。
+    fn set_cancelled(&self, cancelled: bool) {
+        self.cancelled.store(cancelled, Ordering::SeqCst);
+    }
+
+    /// Java: `getMessageQueue`。
+    fn message_queue(&self) -> &MessageQueue {
+        &self.message_queue
+    }
+}
+
+/// Java: `org.apache.rocketmq.client.consumer.LitePullConsumer`
+/// （`client/.../consumer/LitePullConsumer.java` 全文；行号见节头）。
+///
+/// 受检异常（`throws MQClientException`）收敛为 `Result<_, String>`；
+/// unchecked（`assign` 空参 `IllegalArgumentException`、`seek` 越界等）
+/// 同样收敛为 `Err`（无 panic，可观测）。
+pub trait LitePullConsumer {
+    /// Java: `start()`（`LitePullConsumer.java:31`）。
+    fn start(&self) -> Result<(), String>;
+    /// Java: `shutdown()`（`LitePullConsumer.java:36`）。
+    fn shutdown(&self);
+    /// Java: `isRunning()`（`LitePullConsumer.java:43`）。
+    fn is_running(&self) -> bool;
+    /// Java: `subscribe(topic, subExpression)`（`LitePullConsumer.java:52`）。
+    fn subscribe(&self, topic: &str, sub_expression: &str) -> Result<(), String>;
+    /// Java: `subscribe(topic, selector)`（`LitePullConsumer.java:60`；
+    /// Rust 无重载，命名区分）。
+    fn subscribe_with_selector(&self, topic: &str, selector: &MessageSelector) -> Result<(), String>;
+    /// Java: `unsubscribe(topic)`（`LitePullConsumer.java:67`）。
+    fn unsubscribe(&self, topic: &str);
+    /// Java: `assign(messageQueues)`（`LitePullConsumer.java:75`）。
+    fn assign(&self, message_queues: &BTreeSet<MessageQueue>) -> Result<(), String>;
+    /// Java: `poll()`（`LitePullConsumer.java:82`；取 `pollTimeoutMillis`）。
+    fn poll(&self) -> Vec<MessageExt>;
+    /// Java: `poll(timeout)`（`LitePullConsumer.java:91`）。
+    fn poll_with_timeout(&self, timeout_ms: i64) -> Vec<MessageExt>;
+    /// Java: `seek(mq, offset)`（`LitePullConsumer.java:101`）。
+    fn seek(&self, mq: &MessageQueue, offset: i64) -> Result<(), String>;
+    /// Java: `pause(mqs)`（`LitePullConsumer.java:114`）。
+    fn pause(&self, mqs: &BTreeSet<MessageQueue>);
+    /// Java: `resume(mqs)`（`LitePullConsumer.java:121`）。
+    fn resume(&self, mqs: &BTreeSet<MessageQueue>);
+    /// Java: `isAutoCommit()`（`LitePullConsumer.java:128`）。
+    fn is_auto_commit(&self) -> bool;
+    /// Java: `setAutoCommit(auto)`（`LitePullConsumer.java:135`）。
+    fn set_auto_commit(&self, auto: bool);
+    /// Java: `fetchMessageQueues(topic)`（`LitePullConsumer.java:144`）。
+    fn fetch_message_queues(&self, topic: &str) -> Result<BTreeSet<MessageQueue>, String>;
+    /// Java: `offsetForTimestamp(mq, timestamp)`（`LitePullConsumer.java:156`；
+    /// 门面直调 impl `searchOffset`，`DefaultLitePullConsumer.java:303-305`）。
+    fn offset_for_timestamp(&self, mq: &MessageQueue, timestamp: i64) -> Result<i64, String>;
+    /// Java: `commitSync()`（`LitePullConsumer.java:161`）。
+    fn commit_sync(&self);
+    /// Java: `committed(mq)`（`LitePullConsumer.java:170`）。
+    fn committed(&self, mq: &MessageQueue) -> Result<i64, String>;
+    /// Java: `registerTopicMessageQueueChangeListener(topic, listener)`
+    /// （`LitePullConsumer.java:180`）。
+    fn register_topic_message_queue_change_listener(
+        &self,
+        topic: &str,
+        listener: TopicMessageQueueChangeListener,
+    ) -> Result<(), String>;
+    /// Java: `updateNameServerAddress(addr)`（`LitePullConsumer.java:186`；
+    /// 仅寄存，见偏差）。
+    fn update_name_server_address(&self, addr: &str);
+    /// Java: `seekToBegin(mq)`（`LitePullConsumer.java:195`）。
+    fn seek_to_begin(&self, mq: &MessageQueue) -> Result<(), String>;
+    /// Java: `seekToEnd(mq)`（`LitePullConsumer.java:204`）。
+    fn seek_to_end(&self, mq: &MessageQueue) -> Result<(), String>;
+}
+
+/// Java: `UtilAll.timeMillisToHumanString3` / `UtilAll.parseDate`
+/// （`consumeTimestamp` 缺省与 TIMESTAMP 回溯，`DefaultLitePullConsumer.java:161` /
+/// `RebalanceLitePullImpl.java:154`）：复用 Wave D1 的 `format/parse_consume_timestamp`
+///（`consumer.rs:1980-2040`），此处不再重复定义。
+
+/// Java: `org.apache.rocketmq.client.consumer.DefaultLitePullConsumer` +
+/// `org.apache.rocketmq.client.impl.consumer.DefaultLitePullConsumerImpl`
+/// 合并体（配置缺省与方法映射见节头；`ServiceState` 状态机与 pull 面同例）。
+pub struct DefaultLitePullConsumer {
+    /// Java: `consumerGroup`。
+    consumer_group: String,
+    /// 进程内直连 broker（默认拉取内核目标）。
+    broker: Arc<crate::broker::in_process::InProcessBroker>,
+    /// 已绑定网络口（`bind_broker_api` 后启用网络内核 + broker 进度双道）。
+    broker_api: Mutex<Option<Arc<MQClientAPIImpl>>>,
+    /// 拉取内核（默认进程内；测试/传输替换 seam）。
+    pull_kernel: Mutex<PullKernelFn>,
+    /// Java: `pullAPIWrapper`（`processPullResult` + TAG 二次过滤）。
+    pull_wrapper: Arc<PullAPIWrapper>,
+    /// Java: `brokerSuspendMaxTimeMillis`（初值 20000）。
+    broker_suspend_max_time_millis: AtomicI64,
+    /// Java: `consumerTimeoutMillisWhenSuspend`（初值 30000）。
+    consumer_timeout_millis_when_suspend: AtomicI64,
+    /// Java: `consumerPullTimeoutMillis`（初值 10000）。
+    consumer_pull_timeout_millis: AtomicI64,
+    /// Java: `DefaultLitePullConsumerImpl#pullTimeDelayMillsWhenException`
+    /// （初值 1000；`PullTaskImpl.run` 的 catch 分支延迟，见 impl:1158-1160）。
+    pull_time_delay_millis_when_exception: AtomicI64,
+    /// Java: `messageModel`（初值 CLUSTERING；`bool` 收敛）。
+    message_model_clustering: AtomicBool,
+    /// Java: `allocateMessageQueueStrategy`（初值 Averagely）。
+    allocate_strategy: Mutex<Arc<dyn AllocateMessageQueueStrategy + Send + Sync>>,
+    /// Java: `unitMode`（同步透传 `pull_wrapper`）。
+    unit_mode: AtomicBool,
+    /// Java: `autoCommit`（初值 true）。
+    auto_commit: AtomicBool,
+    /// Java: `pullThreadNums`（初值 20；无执行器，仅配置量）。
+    pull_thread_nums: AtomicI32,
+    /// Java: `autoCommitIntervalMillis`（初值 5000）。
+    auto_commit_interval_millis: AtomicI64,
+    /// Java: `nextAutoCommitDeadline`（初值 -1；首轮 `poll` 即提交）。
+    next_auto_commit_deadline: AtomicI64,
+    /// Java: `pullBatchSize`（初值 10）。
+    pull_batch_size: AtomicI32,
+    /// Java: `pullThresholdForAll`（初值 10000）。
+    pull_threshold_for_all: AtomicI64,
+    /// Java: `consumeMaxSpan`（初值 2000）。
+    consume_max_span: AtomicI32,
+    /// Java: `pullThresholdForQueue`（初值 1000）。
+    pull_threshold_for_queue: AtomicI32,
+    /// Java: `pullThresholdSizeForQueue`（初值 100 MiB）。
+    pull_threshold_size_for_queue_mib: AtomicI32,
+    /// Java: `pollTimeoutMillis`（初值 5000；`poll()` 用）。
+    poll_timeout_millis: AtomicI64,
+    /// Java: `topicMetadataCheckIntervalMillis`（初值 30000；无定时器，仅寄存）。
+    topic_metadata_check_interval_millis: AtomicI64,
+    /// Java: `consumeFromWhere`（初值 LAST；`set` 限定三态）。
+    consume_from_where: Mutex<ConsumeFromWhere>,
+    /// Java: `consumeTimestamp`（缺省 now-30min；内部存 UTC 毫秒）。
+    consume_timestamp_millis: AtomicI64,
+    /// Java: `subscriptionType`（初值 NONE）。
+    subscription_type: Mutex<LiteSubscriptionType>,
+    /// Java: `rebalanceImpl.subscriptionInner`（本消费者的订阅表）。
+    subscription_table: Mutex<HashMap<String, SubscriptionData>>,
+    /// Java: `rebalanceImpl.topicSubscribeInfoTable`（路由快照，调用方喂入）。
+    topic_subscribe_info: Mutex<HashMap<String, Vec<MessageQueue>>>,
+    /// Java: `assignedMessageQueue`。
+    assigned: AssignedMessageQueue,
+    /// Java: `taskTable`。
+    tasks: Mutex<BTreeMap<MessageQueue, LitePullTask>>,
+    /// Java: `consumeRequestCache`（`LinkedBlockingQueue` 收敛为 `VecDeque`）。
+    consume_requests: Mutex<VecDeque<ConsumeRequest>>,
+    /// Java: `topicMessageQueueChangeListenerMap`。
+    topic_listeners: Mutex<HashMap<String, TopicMessageQueueChangeListener>>,
+    /// Java: `messageQueuesForTopic`（上次快照；`fetch...AndCompare` 用）。
+    topic_queues_snapshot: Mutex<HashMap<String, BTreeSet<MessageQueue>>>,
+    /// Java: `offsetStore`（BROADCASTING 形态；CLUSTERING 形态见 `mem_offsets`）。
+    file_store: LocalFileOffsetStore,
+    /// CLUSTERING 形态内存进度（`RemoteBrokerOffsetStore.offsetTable` 的
+    /// 调用方投影；BROADCASTING 形态走 `file_store` 内存表）。
+    mem_offsets: Mutex<BTreeMap<MessageQueue, AtomicI64>>,
+    /// Java: `updateNameServerAddr` 寄存（无 remoting 地址表，仅存值）。
+    name_server_addr: Mutex<Option<String>>,
+    /// Java: `ServiceState`。
+    service_state: Mutex<ServiceState>,
+}
+
+impl DefaultLitePullConsumer {
+    /// Java: `DefaultLitePullConsumer(consumerGroup)`（门面构造；
+    /// `namespace/rpcHook` 无网络形态，不移植）。
+    pub fn new(
+        consumer_group: &str,
+        broker: Arc<crate::broker::in_process::InProcessBroker>,
+    ) -> Self {
+        let kernel = in_process_pull_kernel(&broker);
+        let consume_timestamp_millis =
+            crate::client::process_queue::now_millis() - 30 * 60 * 1000;
+        Self {
+            consumer_group: consumer_group.to_string(),
+            broker,
+            broker_api: Mutex::new(None),
+            pull_kernel: Mutex::new(kernel),
+            pull_wrapper: Arc::new(PullAPIWrapper::new(consumer_group, false)),
+            broker_suspend_max_time_millis: AtomicI64::new(20_000),
+            consumer_timeout_millis_when_suspend: AtomicI64::new(30_000),
+            consumer_pull_timeout_millis: AtomicI64::new(10_000),
+            pull_time_delay_millis_when_exception: AtomicI64::new(1000),
+            message_model_clustering: AtomicBool::new(true),
+            allocate_strategy: Mutex::new(Arc::new(AllocateAveragely)),
+            unit_mode: AtomicBool::new(false),
+            auto_commit: AtomicBool::new(true),
+            pull_thread_nums: AtomicI32::new(20),
+            auto_commit_interval_millis: AtomicI64::new(5_000),
+            next_auto_commit_deadline: AtomicI64::new(-1),
+            pull_batch_size: AtomicI32::new(10),
+            pull_threshold_for_all: AtomicI64::new(10_000),
+            consume_max_span: AtomicI32::new(2000),
+            pull_threshold_for_queue: AtomicI32::new(1000),
+            pull_threshold_size_for_queue_mib: AtomicI32::new(100),
+            poll_timeout_millis: AtomicI64::new(5_000),
+            topic_metadata_check_interval_millis: AtomicI64::new(30_000),
+            consume_from_where: Mutex::new(ConsumeFromWhere::ConsumeFromLastOffset),
+            consume_timestamp_millis: AtomicI64::new(consume_timestamp_millis),
+            subscription_type: Mutex::new(LiteSubscriptionType::None),
+            subscription_table: Mutex::new(HashMap::new()),
+            topic_subscribe_info: Mutex::new(HashMap::new()),
+            assigned: AssignedMessageQueue::new(),
+            tasks: Mutex::new(BTreeMap::new()),
+            consume_requests: Mutex::new(VecDeque::new()),
+            topic_listeners: Mutex::new(HashMap::new()),
+            topic_queues_snapshot: Mutex::new(HashMap::new()),
+            file_store: LocalFileOffsetStore::new(
+                consumer_group,
+                &LocalFileOffsetStore::default_store_path(consumer_group),
+            ),
+            mem_offsets: Mutex::new(BTreeMap::new()),
+            name_server_addr: Mutex::new(None),
+            service_state: Mutex::new(ServiceState::CreateJust),
+        }
+    }
+
+    /// 绑定网络通道（`pull` 内核 + broker 进度双道切网络；pull 面同例）。
+    pub fn bind_broker_api(&self, api: Arc<MQClientAPIImpl>) {
+        *self.broker_api.lock().unwrap() = Some(Arc::clone(&api));
+        *self.pull_kernel.lock().unwrap() = network_pull_kernel(&api);
+    }
+
+    /// 设置拉取内核（测试/传输替换 seam）。
+    pub fn set_pull_kernel(&self, kernel: PullKernelFn) {
+        *self.pull_kernel.lock().unwrap() = kernel;
+    }
+
+    /// Java: `getPullAPIWrapper`（`DefaultLitePullConsumerImpl.java:430-432`）。
+    pub fn pull_wrapper(&self) -> &PullAPIWrapper {
+        &self.pull_wrapper
+    }
+
+    /// 进程内 broker。
+    pub fn broker(&self) -> &Arc<crate::broker::in_process::InProcessBroker> {
+        &self.broker
+    }
+
+    /// 当前服务状态。
+    pub fn service_state(&self) -> ServiceState {
+        *self.service_state.lock().unwrap()
+    }
+
+    /// Java: `groupName()`（`MQConsumerInner` 口，`DefaultLitePullConsumerImpl.java:960-962`）。
+    pub fn consumer_group(&self) -> &str {
+        &self.consumer_group
+    }
+
+    /// Java: `getMessageModel`。
+    pub fn is_clustering(&self) -> bool {
+        self.message_model_clustering.load(Ordering::SeqCst)
+    }
+
+    /// Java: `setMessageModel`。
+    pub fn set_message_model_clustering(&self, clustering: bool) {
+        self.message_model_clustering.store(clustering, Ordering::SeqCst);
+    }
+
+    /// Java: `getConsumeFromWhere`。
+    pub fn consume_from_where(&self) -> ConsumeFromWhere {
+        *self.consume_from_where.lock().unwrap()
+    }
+
+    /// Java: `setConsumeFromWhere`（限定三态 `LAST/FIRST/TIMESTAMP`，
+    /// 其余抛 `RuntimeException`——此处收敛为 `Err`）。
+    pub fn set_consume_from_where(&self, v: ConsumeFromWhere) -> Result<(), String> {
+        match v {
+            ConsumeFromWhere::ConsumeFromLastOffset
+            | ConsumeFromWhere::ConsumeFromFirstOffset
+            | ConsumeFromWhere::ConsumeFromTimestamp => {
+                *self.consume_from_where.lock().unwrap() = v;
+                Ok(())
+            }
+            _ => Err("consumeFromWhere must be LAST/FIRST/TIMESTAMP".to_string()),
+        }
+    }
+
+    /// Java: `getConsumeTimestamp`（`yyyyMMddHHmmss` 字符串形态）。
+    pub fn consume_timestamp(&self) -> String {
+        format_consume_timestamp(self.consume_timestamp_millis.load(Ordering::SeqCst))
+    }
+
+    /// Java: （`consumeTimestamp` 无门面 setter；此处按字符串设置，
+    /// 解析失败即 `Err`）。
+    pub fn set_consume_timestamp(&self, ts: &str) -> Result<(), String> {
+        let millis =
+            parse_consume_timestamp(ts).ok_or_else(|| format!("invalid consumeTimestamp: {}", ts))?;
+        self.consume_timestamp_millis.store(millis, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Java: `isUnitMode` / setter（同步透传 `pull_wrapper`）。
+    pub fn is_unit_mode(&self) -> bool {
+        self.unit_mode.load(Ordering::SeqCst)
+    }
+
+    pub fn set_unit_mode(&self, unit_mode: bool) {
+        self.unit_mode.store(unit_mode, Ordering::SeqCst);
+        self.pull_wrapper.set_unit_mode(unit_mode);
+    }
+
+    /// Java: `getAllocateMessageQueueStrategy` / setter。
+    pub fn get_allocate_message_queue_strategy(
+        &self,
+    ) -> Arc<dyn AllocateMessageQueueStrategy + Send + Sync> {
+        self.allocate_strategy.lock().unwrap().clone()
+    }
+
+    pub fn set_allocate_message_queue_strategy(
+        &self,
+        strategy: Arc<dyn AllocateMessageQueueStrategy + Send + Sync>,
+    ) {
+        *self.allocate_strategy.lock().unwrap() = strategy;
+    }
+
+    /// Java: `getPullBatchSize` / setter。
+    pub fn pull_batch_size(&self) -> i32 {
+        self.pull_batch_size.load(Ordering::SeqCst)
+    }
+
+    pub fn set_pull_batch_size(&self, v: i32) {
+        self.pull_batch_size.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getPullThresholdForQueue` / setter。
+    pub fn pull_threshold_for_queue(&self) -> i32 {
+        self.pull_threshold_for_queue.load(Ordering::SeqCst)
+    }
+
+    pub fn set_pull_threshold_for_queue(&self, v: i32) {
+        self.pull_threshold_for_queue.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getPullThresholdSizeForQueue` / setter。
+    pub fn pull_threshold_size_for_queue_mib(&self) -> i32 {
+        self.pull_threshold_size_for_queue_mib.load(Ordering::SeqCst)
+    }
+
+    pub fn set_pull_threshold_size_for_queue_mib(&self, v: i32) {
+        self.pull_threshold_size_for_queue_mib.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getPullThresholdForAll` / setter。
+    pub fn pull_threshold_for_all(&self) -> i64 {
+        self.pull_threshold_for_all.load(Ordering::SeqCst)
+    }
+
+    pub fn set_pull_threshold_for_all(&self, v: i64) {
+        self.pull_threshold_for_all.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getConsumeMaxSpan` / setter。
+    pub fn consume_max_span(&self) -> i32 {
+        self.consume_max_span.load(Ordering::SeqCst)
+    }
+
+    pub fn set_consume_max_span(&self, v: i32) {
+        self.consume_max_span.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getPollTimeoutMillis` / setter。
+    pub fn poll_timeout_millis(&self) -> i64 {
+        self.poll_timeout_millis.load(Ordering::SeqCst)
+    }
+
+    pub fn set_poll_timeout_millis(&self, v: i64) {
+        self.poll_timeout_millis.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getAutoCommitIntervalMillis` / setter。
+    pub fn auto_commit_interval_millis(&self) -> i64 {
+        self.auto_commit_interval_millis.load(Ordering::SeqCst)
+    }
+
+    pub fn set_auto_commit_interval_millis(&self, v: i64) {
+        self.auto_commit_interval_millis.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getPullThreadNums` / setter（无执行器，仅存值）。
+    pub fn pull_thread_nums(&self) -> i32 {
+        self.pull_thread_nums.load(Ordering::SeqCst)
+    }
+
+    pub fn set_pull_thread_nums(&self, v: i32) {
+        self.pull_thread_nums.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getTopicMetadataCheckIntervalMillis` / setter（无定时器，仅寄存）。
+    pub fn topic_metadata_check_interval_millis(&self) -> i64 {
+        self.topic_metadata_check_interval_millis.load(Ordering::SeqCst)
+    }
+
+    pub fn set_topic_metadata_check_interval_millis(&self, v: i64) {
+        self.topic_metadata_check_interval_millis.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getBrokerSuspendMaxTimeMillis` / setter。
+    pub fn broker_suspend_max_time_millis(&self) -> i64 {
+        self.broker_suspend_max_time_millis.load(Ordering::SeqCst)
+    }
+
+    pub fn set_broker_suspend_max_time_millis(&self, v: i64) {
+        self.broker_suspend_max_time_millis.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getConsumerTimeoutMillisWhenSuspend` / setter。
+    pub fn consumer_timeout_millis_when_suspend(&self) -> i64 {
+        self.consumer_timeout_millis_when_suspend.load(Ordering::SeqCst)
+    }
+
+    pub fn set_consumer_timeout_millis_when_suspend(&self, v: i64) {
+        self.consumer_timeout_millis_when_suspend.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getConsumerPullTimeoutMillis` / setter。
+    pub fn consumer_pull_timeout_millis(&self) -> i64 {
+        self.consumer_pull_timeout_millis.load(Ordering::SeqCst)
+    }
+
+    pub fn set_consumer_pull_timeout_millis(&self, v: i64) {
+        self.consumer_pull_timeout_millis.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `setPullTimeDelayMillsWhenException`
+    /// （`DefaultLitePullConsumerImpl.java:1158-1160`）。
+    pub fn pull_time_delay_millis_when_exception(&self) -> i64 {
+        self.pull_time_delay_millis_when_exception.load(Ordering::SeqCst)
+    }
+
+    pub fn set_pull_time_delay_millis_when_exception(&self, v: i64) {
+        self.pull_time_delay_millis_when_exception.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getOffsetStore`（`DefaultLitePullConsumer.java:442-444`）：
+    /// BROADCASTING 形态文件 store 引用。
+    pub fn local_file_store(&self) -> &LocalFileOffsetStore {
+        &self.file_store
+    }
+
+    /// 当前订阅形态（`setSubscriptionType` 冲突判定用；Java 无 getter）。
+    pub fn subscription_type(&self) -> LiteSubscriptionType {
+        *self.subscription_type.lock().unwrap()
+    }
+
+    /// 待投递消费请求数（观测口；Java `consumeRequestCache.size()`）。
+    pub fn pending_len(&self) -> usize {
+        self.consume_requests.lock().unwrap().len()
+    }
+
+    /// 任务表规模（观测口；Java `taskTable.size()`，测试用）。
+    pub fn task_count(&self) -> usize {
+        self.tasks.lock().unwrap().len()
+    }
+
+    /// Java `isRunning` 门（`DefaultLitePullConsumerImpl` 各方法 `checkServiceState`；
+    /// `NOT_RUNNING_EXCEPTION_MESSAGE` 收敛为 `Err`）。
+    fn ensure_running(&self) -> Result<(), String> {
+        if *self.service_state.lock().unwrap() != ServiceState::Running {
+            return Err(
+                "The consumer not running, please start it first.".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Java: `checkConfig`（`DefaultLitePullConsumerImpl.java:394-432`）：
+    /// `Validators.checkGroup`（复用 `producer::check_group` 同源 port）+
+    /// group 非 `DEFAULT_CONSUMER` + 超时 ordering；`messageModel`/
+    /// `allocateStrategy` Rust 类型级恒存在，无 Java null 校验。
+    pub fn check_config(&self) -> Result<(), String> {
+        crate::client::producer::check_group(&self.consumer_group)?;
+        if self.consumer_group == crate::common::mix_all::DEFAULT_CONSUMER_GROUP {
+            return Err(format!(
+                "consumerGroup can not equal {}, please specify another one.",
+                crate::common::mix_all::DEFAULT_CONSUMER_GROUP
+            ));
+        }
+        if self.consumer_timeout_millis_when_suspend.load(Ordering::SeqCst)
+            < self.broker_suspend_max_time_millis.load(Ordering::SeqCst)
+        {
+            return Err("Long polling mode, the consumer consumerTimeoutMillisWhenSuspend must greater than brokerSuspendMaxTimeMillis".to_string());
+        }
+        Ok(())
+    }
+
+    /// Java: `setSubscriptionType`（`DefaultLitePullConsumerImpl.java:207-217`）：
+    /// NONE→定型；异构抛 `IllegalStateException`（收敛 `Err`，
+    /// `SUBSCRIPTION_CONFLICT_EXCEPTION_MESSAGE` 同文）。
+    fn set_subscription_type(&self, t: LiteSubscriptionType) -> Result<(), String> {
+        let mut cur = self.subscription_type.lock().unwrap();
+        if *cur == LiteSubscriptionType::None {
+            *cur = t;
+            Ok(())
+        } else if *cur == t {
+            Ok(())
+        } else {
+            Err("Subscribe and assign are mutually exclusive.".to_string())
+        }
+    }
+
+    /// Java: `updateTopicSubscribeInfo(topic, info)`
+    /// （`DefaultLitePullConsumerImpl.java:1014-1022`，经 `MQConsumerInner` 口）：
+    /// 仅订阅表含该 topic 才写路由快照。
+    pub fn update_topic_subscribe_info(&self, topic: &str, mqs: Vec<MessageQueue>) {
+        if !self.subscription_table.lock().unwrap().contains_key(topic) {
+            return;
+        }
+        self.topic_subscribe_info
+            .lock()
+            .unwrap()
+            .insert(topic.to_string(), mqs);
+    }
+
+    /// Java: `startPullTask(mqSet)`（`DefaultLitePullConsumerImpl.java:434-442`）：
+    /// 缺席即建（`schedule(task, 0, MS)` 由调用方驱动替代）。
+    fn start_pull_task(&self, mq: &MessageQueue) {
+        self.tasks
+            .lock()
+            .unwrap()
+            .entry(mq.clone())
+            .or_insert_with(|| LitePullTask::new(mq.clone()));
+    }
+
+    /// Java: `PullTaskImpl.tryInterrupt` + 摘表（`seek`/`update*PullTask` 公共段）：
+    /// `setCancelled(true)` 后摘除（`currentThread.interrupt` 无线程可断，省略）。
+    fn cancel_pull_task(&self, mq: &MessageQueue) {
+        let mut tasks = self.tasks.lock().unwrap();
+        if let Some(t) = tasks.get(mq) {
+            t.set_cancelled(true);
+        }
+        tasks.remove(mq);
+    }
+
+    /// Java: `updatePullTask(topic, mqNewSet)`
+    /// （`DefaultLitePullConsumerImpl.java:219-231`）：同 topic 缺席项
+    /// 取消摘除，随后 `startPullTask(mqNewSet)`。
+    fn sync_tasks_for_topic(&self, topic: &str, mq_new: &BTreeSet<MessageQueue>) {
+        {
+            let mut tasks = self.tasks.lock().unwrap();
+            let stale: Vec<MessageQueue> = tasks
+                .keys()
+                .filter(|mq| mq.topic == topic && !mq_new.contains(*mq))
+                .cloned()
+                .collect();
+            for mq in &stale {
+                if let Some(t) = tasks.get(mq) {
+                    t.set_cancelled(true);
+                }
+                tasks.remove(mq);
+            }
+        }
+        for mq in mq_new {
+            self.start_pull_task(mq);
+        }
+    }
+
+    /// Java: `updateAssignPullTask(mqNewSet)`
+    /// （`DefaultLitePullConsumerImpl.java:444-455`）：全量版（assign 用）。
+    fn sync_tasks_full(&self, mq_new: &BTreeSet<MessageQueue>) {
+        {
+            let mut tasks = self.tasks.lock().unwrap();
+            let stale: Vec<MessageQueue> = tasks
+                .keys()
+                .filter(|mq| !mq_new.contains(*mq))
+                .cloned()
+                .collect();
+            for mq in &stale {
+                if let Some(t) = tasks.get(mq) {
+                    t.set_cancelled(true);
+                }
+                tasks.remove(mq);
+            }
+        }
+        for mq in mq_new {
+            self.start_pull_task(mq);
+        }
+    }
+
+    /// Java: `operateAfterRunning`（`DefaultLitePullConsumerImpl.java:367-392`）：
+    /// SUBSCRIBE 形态的路由刷新（`updateTopicSubscribeInfoWhenSubscriptionChanged`
+    /// 拉 nameserver 路由）无总线，调用方已经 `update_topic_subscribe_info`
+    /// 喂入，此处跳过；ASSIGN 形态同步全量任务；listeners 快照路由
+    /// （缺路由即 `Err`，Java `fetchMessageQueues` 抛 `MQClientException` 同形）。
+    fn operate_after_running(&self) -> Result<(), String> {
+        match self.subscription_type() {
+            LiteSubscriptionType::Assign => {
+                let mqs = self.assigned.message_queues();
+                self.sync_tasks_full(&mqs);
+            }
+            _ => {}
+        }
+        let topics: Vec<String> = self.topic_listeners.lock().unwrap().keys().cloned().collect();
+        for topic in &topics {
+            let mqs = self.fetch_message_queues(topic)?;
+            self.topic_queues_snapshot
+                .lock()
+                .unwrap()
+                .insert(topic.clone(), mqs);
+        }
+        Ok(())
+    }
+
+    /// CLUSTERING 形态内存进度写（`RemoteBrokerOffsetStore.updateOffset`
+    /// `increaseOnly=false` 分支的调用方投影，见 `consumer.rs:130-147`）。
+    fn update_mem_offset(&self, mq: &MessageQueue, offset: i64) {
+        let mut table = self.mem_offsets.lock().unwrap();
+        let entry = table.entry(mq.clone()).or_insert_with(|| AtomicI64::new(offset));
+        entry.store(offset, Ordering::SeqCst);
+    }
+
+    /// 位点写双道（`DefaultLitePullConsumerImpl.updateConsumeOffset`，
+    /// Java:954-957：`offsetStore.updateOffset(mq, offset, false)`）：
+    /// BROADCASTING → `file_store` 内存表；CLUSTERING → `mem_offsets`。
+    fn update_consume_offset_store(&self, mq: &MessageQueue, offset: i64) {
+        if self.is_clustering() {
+            self.update_mem_offset(mq, offset);
+        } else {
+            self.file_store.update_offset(mq, offset, false);
+        }
+    }
+
+    /// 位点读双道（`offsetStore.readOffset(mq, type)` 的调用方投影）：
+    /// BROADCASTING → `file_store.read_offset`（内存→文件回填）；
+    /// CLUSTERING → `mem_offsets` 命中直返，未命中读已绑定 api
+    /// （回填内存；无记录 -1，异常 -2——`RemoteBrokerOffsetStore.readOffset`
+    /// `consumer.rs:149-187` 同码）。
+    fn read_consume_offset_lite(&self, mq: &MessageQueue, read_type: ReadOffsetType) -> i64 {
+        if !self.is_clustering() {
+            return self.file_store.read_offset(mq, read_type);
+        }
+        if read_type != ReadOffsetType::ReadFromStore {
+            if let Some(v) = self.mem_offsets.lock().unwrap().get(mq) {
+                return v.load(Ordering::SeqCst);
+            }
+            if read_type == ReadOffsetType::ReadFromMemory {
+                return -1;
+            }
+        }
+        match self.broker_api.lock().unwrap().clone() {
+            Some(api) => match api.query_consumer_offset(&self.consumer_group, &mq.topic, mq.queue_id) {
+                Ok(Some(off)) => {
+                    self.update_mem_offset(mq, off);
+                    off
+                }
+                Ok(None) => -1,
+                Err(e) => {
+                    eprintln!("fetchConsumeOffsetFromBroker exception, {}/{}: {}", mq.topic, mq.queue_id, e);
+                    -2
+                }
+            },
+            None => {
+                if read_type == ReadOffsetType::ReadFromStore {
+                    -1
+                } else {
+                    self.mem_offsets
+                        .lock()
+                        .unwrap()
+                        .get(mq)
+                        .map(|v| v.load(Ordering::SeqCst))
+                        .unwrap_or(-1)
+                }
+            }
+        }
+    }
+
+    /// Java: `RebalanceLitePullImpl.computePullFromWhereWithException`
+    /// （`RebalanceLitePullImpl.java:94-145`）的三态投影：
+    /// LAST（有记录用记录；无记录重试取 0 否则 `max_offset`）/
+    /// FIRST（无记录取 0）/ TIMESTAMP（无记录重试取 max 否则按时间检索）；
+    /// `%RETRY%` 前缀即 `MixAll.RETRY_GROUP_TOPIC_PREFIX`；`-2` 上抛。
+    fn lite_compute_pull_from_where(&self, mq: &MessageQueue, stored: i64) -> Result<i64, String> {
+        if stored >= 0 {
+            return Ok(stored);
+        }
+        if stored == -2 {
+            return Err("fetchConsumeOffsetFromBroker exception".to_string());
+        }
+        let retry = mq.topic.starts_with(crate::common::mix_all::RETRY_GROUP_TOPIC_PREFIX);
+        match self.consume_from_where() {
+            ConsumeFromWhere::ConsumeFromLastOffset => {
+                if retry {
+                    Ok(0)
+                } else {
+                    self.max_offset(mq)
+                }
+            }
+            ConsumeFromWhere::ConsumeFromFirstOffset => Ok(0),
+            ConsumeFromWhere::ConsumeFromTimestamp => {
+                if retry {
+                    self.max_offset(mq)
+                } else {
+                    self.search_offset(mq, self.consume_timestamp_millis.load(Ordering::SeqCst))
+                }
+            }
+            ConsumeFromWhere::ConsumeFromMinOffset | ConsumeFromWhere::ConsumeFromMaxOffset => Ok(-1),
+        }
+    }
+
+    /// Java: `fetchConsumeOffset(mq)`（`DefaultLitePullConsumerImpl.java:681-684`，
+    /// 经 `rebalanceImpl.computePullFromWhereWithException`）。
+    fn fetch_consume_offset_lite(&self, mq: &MessageQueue) -> Result<i64, String> {
+        let stored = self.read_consume_offset_lite(mq, ReadOffsetType::MemoryFirstThenStore);
+        self.lite_compute_pull_from_where(mq, stored)
+    }
+
+    /// Java: `nextPullOffset(mq)`（`DefaultLitePullConsumerImpl.java:705-722`）：
+    /// seek 优先（同步消费位点并清 seek），否则 pull 表，无记录再算起拉位点。
+    fn next_pull_offset(&self, mq: &MessageQueue) -> Result<i64, String> {
+        let seek = self.assigned.get_seek_offset(mq);
+        if seek != -1 {
+            self.assigned.update_consume_offset(mq, seek);
+            self.assigned.set_seek_offset(mq, -1);
+            Ok(seek)
+        } else {
+            let pull = self.assigned.get_pull_offset(mq);
+            if pull == -1 {
+                self.fetch_consume_offset_lite(mq)
+            } else {
+                Ok(pull)
+            }
+        }
+    }
+
+    /// Java: `maxOffset(mq)`（`DefaultLitePullConsumerImpl.java:620-623` +
+    /// `checkServiceState`；未绑定读进程内 store，pull 面同约定）。
+    pub fn max_offset(&self, mq: &MessageQueue) -> Result<i64, String> {
+        self.ensure_running()?;
+        if let Some(api) = self.broker_api.lock().unwrap().clone() {
+            return api.get_max_offset(&mq.topic, mq.queue_id);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_max_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `minOffset(mq)`（`DefaultLitePullConsumerImpl.java:625-628` 同上）。
+    pub fn min_offset(&self, mq: &MessageQueue) -> Result<i64, String> {
+        self.ensure_running()?;
+        if let Some(api) = self.broker_api.lock().unwrap().clone() {
+            return api.get_min_offset(&mq.topic, mq.queue_id);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_min_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `searchOffset(mq, timestamp)`（`DefaultLitePullConsumerImpl.java:724-727`；
+    /// 未绑定回退 max，pull 面同约定）。
+    pub fn search_offset(&self, mq: &MessageQueue, timestamp: i64) -> Result<i64, String> {
+        self.ensure_running()?;
+        if let Some(api) = self.broker_api.lock().unwrap().clone() {
+            return api.search_offset_by_timestamp(&mq.topic, mq.queue_id, timestamp);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_max_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `pull(mq, sub, offset, maxNums, timeout)` 私有重载经
+    /// `pullSyncImpl(block=true)`（`DefaultLitePullConsumerImpl.java:876-915`）：
+    /// 校验 + 长轮询（FOUND 即返，否则沿用同一位点重拉至
+    /// `consumerTimeoutMillisWhenSuspend` 到期）+ `processPullResult`。
+    /// 偏差：hook 段（Java:900-912）与命名空间不移植，见节头。
+    fn pull_blocking(
+        &self,
+        mq: &MessageQueue,
+        sub: &SubscriptionData,
+        offset: i64,
+        max_nums: i32,
+    ) -> Result<PullResult, String> {
+        if offset < 0 {
+            return Err("offset < 0".to_string());
+        }
+        if max_nums <= 0 {
+            return Err("maxNums <= 0".to_string());
+        }
+        let filter = message_filter_for(sub);
+        let kernel = self.pull_kernel.lock().unwrap().clone();
+        let suspend_timeout = self.consumer_timeout_millis_when_suspend.load(Ordering::SeqCst);
+        let deadline = crate::client::process_queue::now_millis() + suspend_timeout.max(0);
+        loop {
+            let raw = kernel(
+                &self.consumer_group,
+                &mq.topic,
+                mq.queue_id,
+                offset,
+                max_nums,
+                filter.as_ref(),
+            )?;
+            // Java `PullAPIWrapper.processPullResult`（`PullAPIWrapper.java:76-116`）
+            // 不重写 `nextBeginOffset`；D1 共享 wrapper 的 `OFFSET_ILLEGAL → min`
+            // 系 push 口径（D1 单测已 pin），lite 在此恢复 broker 原值——队尾
+            // overflow（nextBegin = 队尾）即停留在队尾，不回绕到 min。
+            let raw_next = raw.next_begin_offset;
+            let mut processed = self.pull_wrapper.process_pull_result(mq, raw, sub);
+            if processed.pull_status == PullStatus::OffsetIllegal {
+                processed.next_begin_offset = raw_next;
+            }
+            if processed.pull_status == PullStatus::Found {
+                return Ok(processed);
+            }
+            if crate::client::process_queue::now_millis() >= deadline {
+                return Ok(processed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Java: `PullTaskImpl.run`（`DefaultLitePullConsumerImpl.java:749-864`）
+    /// 的调用方驱动形态（单任务一次执行；延迟语义由返回值承载，见
+    /// `drive_pull_tasks`）。
+    ///
+    /// 门控顺序与 Java 同序：取消 → 暂停 → dropped/缺席 → 全局阈值 →
+    /// 队列条数 → 队列字节 → span → 起拉位点（失败即 `false`，Java 按
+    /// `PULL_TIME_DELAY_MILLS_ON_EXCEPTION` 重调度）→ 二次取消/dropped 检查
+    /// → 订阅数据（SUBSCRIBE 缺订阅即 `false`；ASSIGN 恒 `"*"/TAG`）→ 拉取
+    /// （异常即 `false`，Java 按 `pullTimeDelayMillsWhenException` 重调度）→
+    /// FOUND 入队（seek 非 -1 时跳过，Java 同形）→ `updatePullOffset`
+    /// （seek 非 -1 时 `update_pull_offset` 内跳过，`assigned` 守卫同形）。
+    /// 返回是否执行了拉取尝试。
+    fn drive_one(&self, mq: &MessageQueue) -> bool {
+        let task_cancelled = self
+            .tasks
+            .lock()
+            .unwrap()
+            .get(mq)
+            .map(|t| t.is_cancelled())
+            .unwrap_or(true);
+        if task_cancelled {
+            self.tasks.lock().unwrap().remove(mq);
+            return false;
+        }
+        if self.assigned.is_paused(mq) {
+            return false;
+        }
+        let Some(pq) = self.assigned.get_process_queue(mq) else {
+            return false;
+        };
+        if pq.is_dropped() {
+            return false;
+        }
+        {
+            let pending = self.consume_requests.lock().unwrap().len() as i64;
+            if pending * self.pull_batch_size.load(Ordering::SeqCst) as i64
+                > self.pull_threshold_for_all.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+        }
+        if pq.msg_count() > self.pull_threshold_for_queue.load(Ordering::SeqCst) as i64 {
+            return false;
+        }
+        if pq.msg_size_bytes() / 1024 / 1024
+            > self.pull_threshold_size_for_queue_mib.load(Ordering::SeqCst) as i64
+        {
+            return false;
+        }
+        if pq.get_max_span() > self.consume_max_span.load(Ordering::SeqCst) as i64 {
+            return false;
+        }
+        let offset = match self.next_pull_offset(mq) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("Failed to get next pull offset: {}", e);
+                return false;
+            }
+        };
+        let still_there = self
+            .tasks
+            .lock()
+            .unwrap()
+            .get(mq)
+            .map(|t| !t.is_cancelled())
+            .unwrap_or(false);
+        if !still_there || pq.is_dropped() {
+            return false;
+        }
+        let sub = match self.subscription_type() {
+            LiteSubscriptionType::Subscribe => match self.subscription_table.lock().unwrap().get(&mq.topic).cloned() {
+                Some(s) => s,
+                None => {
+                    eprintln!("subscription missing for {}", mq.topic);
+                    return false;
+                }
+            },
+            _ => build_subscription_data(&mq.topic, "*"),
+        };
+        let batch = self.pull_batch_size.load(Ordering::SeqCst);
+        if batch <= 0 {
+            eprintln!("pullBatchSize <= 0");
+            return false;
+        }
+        let pulled = match self.pull_blocking(mq, &sub, offset, batch) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("An error occurred in pull message process: {}", e);
+                return false;
+            }
+        };
+        if pulled.pull_status == PullStatus::Found {
+            if !pulled.msg_found_list.is_empty() && self.assigned.get_seek_offset(mq) == -1 {
+                pq.put_message(pulled.msg_found_list.clone());
+                self.consume_requests.lock().unwrap().push_back(ConsumeRequest {
+                    message_exts: pulled.msg_found_list.clone(),
+                    message_queue: mq.clone(),
+                    process_queue: Arc::clone(&pq),
+                });
+            }
+        } else if pulled.pull_status == PullStatus::OffsetIllegal {
+            eprintln!("The pull request offset illegal, {:?}", mq);
+        }
+        if self.assigned.get_seek_offset(mq) == -1 {
+            self.assigned.update_pull_offset(mq, pulled.next_begin_offset, &pq);
+        }
+        true
+    }
+
+    /// `PullTaskImpl.run` 调度语义的调用方投影：遍历任务快照逐个 `drive_one`，
+    /// 返回实际拉取尝试数。未 `Running` 即 0（`PullTaskImpl` 只活在
+    /// `scheduledThreadPoolExecutor` 存续期，Java 同形）。
+    pub fn drive_pull_tasks(&self) -> usize {
+        if *self.service_state.lock().unwrap() != ServiceState::Running {
+            return 0;
+        }
+        // Java `scheduledThreadPoolExecutor` 轮询快照同形（经 `getMessageQueue` 取键）。
+        let mqs: Vec<MessageQueue> = self
+            .tasks
+            .lock()
+            .unwrap()
+            .values()
+            .map(|t| t.message_queue().clone())
+            .collect();
+        let mut n = 0;
+        for mq in &mqs {
+            if self.drive_one(mq) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Java: `maybeAutoCommit`（`DefaultLitePullConsumerImpl.java:526-532`）：
+    /// 到期即 `commitAll` 并顺延（初值 -1 故首轮必提交）。
+    fn maybe_auto_commit(&self) {
+        let now = crate::client::process_queue::now_millis();
+        if now >= self.next_auto_commit_deadline.load(Ordering::SeqCst) {
+            self.commit_all_inner();
+            self.next_auto_commit_deadline.store(
+                now + self.auto_commit_interval_millis.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    /// Java: `commitAll`（`DefaultLitePullConsumerImpl.java:647-664`）：
+    /// 逐 assigned 队列取 `getConsumerOffset`（-1 跳过；dropped 跳过）→
+    /// `updateConsumeOffset`（内存/文件双道）；BROADCASTING 再
+    /// `persistAll(assigned)`。异常吞掉（Java `catch (Exception)` 记错同形，
+    /// 此处各 fallible 点均为内存操作/`persist_all` 静默版）。
+    fn commit_all_inner(&self) {
+        for mq in self.assigned.message_queues() {
+            let consumer_offset = self.assigned.get_consume_offset(&mq);
+            if consumer_offset == -1 {
+                continue;
+            }
+            let drop_or_missing = self
+                .assigned
+                .get_process_queue(&mq)
+                .map(|pq| pq.is_dropped())
+                .unwrap_or(true);
+            if drop_or_missing {
+                continue;
+            }
+            self.update_consume_offset_store(&mq, consumer_offset);
+        }
+        if !self.is_clustering() {
+            let mqs = self.assigned.message_queues();
+            let set: BTreeSet<MessageQueue> = mqs.into_iter().collect();
+            self.file_store.persist_all(&set);
+        }
+    }
+
+    /// Java: `persistConsumerOffset`（`DefaultLitePullConsumerImpl.java:996-1012`，
+    /// 经 `MQConsumerInner` 口）：SUBSCRIBE 取 rebalance 表键（此处以
+    /// `assigned` 集合代理——SUBSCRIBE 形态下两者同源，见偏差），ASSIGN 取
+    /// assigned 集合；`offsetStore.persistAll(mqs)`（CLUSTERING 形态 broker
+    /// 双道 + 内存剪枝，`RemoteBrokerOffsetStore.persistAll`
+    /// `consumer.rs:214-250` 同语义；BROADCASTING 文件落盘）。
+    fn persist_consumer_offset(&self) {
+        let mqs: BTreeSet<MessageQueue> = self.assigned.message_queues();
+        if self.is_clustering() {
+            let snapshot: Vec<(MessageQueue, i64)> = self
+                .mem_offsets
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.load(Ordering::SeqCst)))
+                .collect();
+            if let Some(api) = self.broker_api.lock().unwrap().clone() {
+                for (mq, offset) in &snapshot {
+                    if mqs.contains(mq) {
+                        if let Err(e) = api.update_consumer_offset(
+                            &self.consumer_group,
+                            &mq.topic,
+                            mq.queue_id,
+                            *offset,
+                        ) {
+                            eprintln!("updateConsumeOffsetToBroker exception: {}", e);
+                        }
+                    }
+                }
+            }
+            self.mem_offsets.lock().unwrap().retain(|mq, _| mqs.contains(mq));
+        } else {
+            self.file_store.persist_all(&mqs);
+        }
+    }
+
+    /// lite 版 `doRebalance`（`MessageQueueListenerImpl.messageQueueChanged`，
+    /// `DefaultLitePullConsumerImpl.java:233-250` 的调用方内联形态）：
+    /// 逐订阅 topic 取路由快照分摊（广播全量；集群按已装配策略，排序语义同
+    /// pull 面 `do_rebalance`；空路由/空 cids 跳过）→
+    /// `updateAssignedMessageQueue(topic, divided)` +
+    /// `updatePullTask(topic, divided)`（BROADCASTING 传全量，CLUSTERING 传
+    /// 分摊——`mqAll/mqDivided` 参数同形）。返回各 topic 归属分配。
+    pub fn do_rebalance(
+        &self,
+        current_cid: &str,
+        all_cids: &HashMap<String, Vec<String>>,
+    ) -> BTreeMap<String, Vec<MessageQueue>> {
+        let clustering = self.is_clustering();
+        let topics: Vec<String> = self
+            .subscription_table
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let mut out = BTreeMap::new();
+        for topic in &topics {
+            let mq_set = self
+                .topic_subscribe_info
+                .lock()
+                .unwrap()
+                .get(topic)
+                .cloned()
+                .unwrap_or_default();
+            if mq_set.is_empty() {
+                continue;
+            }
+            let allocated: Vec<MessageQueue> = if !clustering {
+                let mut all = mq_set.clone();
+                all.sort();
+                all
+            } else {
+                let cids = all_cids.get(topic).cloned().unwrap_or_default();
+                if cids.is_empty() {
+                    continue;
+                }
+                let strategy = self.allocate_strategy.lock().unwrap().clone();
+                let mut a = mq_set.clone();
+                let mut c = cids.clone();
+                a.sort();
+                c.sort();
+                strategy.allocate(current_cid, &a, &c)
+            };
+            let divided: BTreeSet<MessageQueue> = allocated.iter().cloned().collect();
+            self.assigned.update_assigned_for_topic(topic, &divided);
+            self.sync_tasks_for_topic(topic, &divided);
+            out.insert(topic.clone(), allocated);
+        }
+        out
+    }
+
+    /// Java: `fetchTopicMessageQueuesAndCompare`
+    /// （`DefaultLitePullConsumerImpl.java:1073-1087`）的调用方驱动形态：
+    /// 逐注册 listener topic 拉取最新路由，`isSetEqual`
+    /// （`DefaultLitePullConsumerImpl.java:1089-1105`：双空 true；任一
+    /// 空/不等长/空集 false；否则包含判定）为 false 即更新快照并
+    /// `onChanged`。返回变化的 topic 列表（可观测；Java `void`）。
+    /// 首个拉取失败即 `Err`（Java 定时任务记错继续——无定时器，调用方定夺）。
+    pub fn check_topic_queue_changes(&self) -> Result<Vec<String>, String> {
+        let topics: Vec<String> = self.topic_listeners.lock().unwrap().keys().cloned().collect();
+        let mut changed = Vec::new();
+        for topic in &topics {
+            let next = self.fetch_message_queues(topic)?;
+            let prev = self.topic_queues_snapshot.lock().unwrap().get(topic).cloned();
+            if !lite_set_equal(Some(&next), prev.as_ref()) {
+                self.topic_queues_snapshot
+                    .lock()
+                    .unwrap()
+                    .insert(topic.clone(), next.clone());
+                if let Some(listener) = self.topic_listeners.lock().unwrap().get(topic).cloned() {
+                    listener(topic, &next);
+                }
+                changed.push(topic.clone());
+            }
+        }
+        Ok(changed)
+    }
+}
+
+/// Java: `DefaultLitePullConsumerImpl.isSetEqual`
+/// （`DefaultLitePullConsumerImpl.java:1089-1105`）同形判定。
+fn lite_set_equal(a: Option<&BTreeSet<MessageQueue>>, b: Option<&BTreeSet<MessageQueue>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            if x.len() != y.len() || x.is_empty() || y.is_empty() {
+                return false;
+            }
+            y.iter().all(|mq| x.contains(mq))
+        }
+        _ => false,
+    }
+}
+
+impl LitePullConsumer for DefaultLitePullConsumer {
+    /// Java: `start()`（门面 `DefaultLitePullConsumer.java:226-238` →
+    /// impl `start`，`DefaultLitePullConsumerImpl.java:274-365`）：
+    /// CREATE_JUST 置 START_FAILED → `checkConfig` → clustering 更名
+    /// （无进程语义，跳过）→ 各 `init*`（字段构造时已就绪，见结构注释）→
+    /// RUNNING → `operateAfterRunning`。失败留 START_FAILED（Java 同形），
+    /// 重复 start / SHUTDOWN 后 start 即 `Err`。
+    fn start(&self) -> Result<(), String> {
+        {
+            let mut state = self.service_state.lock().unwrap();
+            if *state != ServiceState::CreateJust {
+                return Err(format!(
+                    "The consumer state not OK, maybe started once, {:?}",
+                    *state
+                ));
+            }
+            *state = ServiceState::StartFailed;
+        }
+        self.check_config()?;
+        // Java: changeInstanceNameToPID（CLUSTERING）——无进程语义，跳过；
+        // initMQClientFactory/initRebalanceImpl/initPullAPIWrapper/initOffsetStore/
+        // mQClientFactory.start()/startScheduleTask——字段构造时就绪 + 调用方驱动，跳过。
+        *self.service_state.lock().unwrap() = ServiceState::Running;
+        self.operate_after_running()?;
+        Ok(())
+    }
+
+    /// Java: `shutdown()`（门面 `:240-246` → impl `:252-268`）：
+    /// 仅 RUNNING 落位点（`persistConsumerOffset`）后 SHUTDOWN_ALREADY；
+    /// CREATE_JUST/START_FAILED 空转（Java `switch` 同形）。
+    fn shutdown(&self) {
+        let state = self.service_state.lock().unwrap();
+        if *state == ServiceState::Running {
+            drop(state);
+            self.persist_consumer_offset();
+            *self.service_state.lock().unwrap() = ServiceState::ShutdownAlready;
+        }
+    }
+
+    /// Java: `isRunning()`（impl `:270-272`）。
+    fn is_running(&self) -> bool {
+        *self.service_state.lock().unwrap() == ServiceState::Running
+    }
+
+    /// Java: `subscribe(topic, subExpression)`（impl `:467-484`）：
+    /// 空 topic 即 `Err`（Java 抛 `IllegalArgumentException`，此处收敛）；
+    /// `setSubscriptionType(SUBSCRIBE)` 冲突即 `Err`；
+    /// RUNNING 态的心跳 + 路由刷新无总线，跳过（路由调用方喂入）。
+    fn subscribe(&self, topic: &str, sub_expression: &str) -> Result<(), String> {
+        if topic.is_empty() {
+            return Err("Topic can not be null or empty.".to_string());
+        }
+        self.set_subscription_type(LiteSubscriptionType::Subscribe)?;
+        let sub = build_subscription_data(topic, sub_expression);
+        self.subscription_table
+            .lock()
+            .unwrap()
+            .insert(topic.to_string(), sub);
+        // Java: setMessageQueueListener(MessageQueueListenerImpl) + sendHeartbeat +
+        // updateTopicSubscribeInfoWhenSubscriptionChanged——rebalance/路由调用方驱动（do_rebalance）。
+        Ok(())
+    }
+
+    /// Java: `subscribe(topic, selector)`（impl `:486-508`）：
+    /// 空 topic 即 `Err`；`selector`（Rust 非空类型）经
+    /// `build_subscription_data_with_selector` 组装（Java `FilterAPI.build` 同形）。
+    fn subscribe_with_selector(
+        &self,
+        topic: &str,
+        selector: &MessageSelector,
+    ) -> Result<(), String> {
+        if topic.is_empty() {
+            return Err("Topic can not be null or empty.".to_string());
+        }
+        self.set_subscription_type(LiteSubscriptionType::Subscribe)?;
+        let sub = build_subscription_data_with_selector(topic, selector);
+        self.subscription_table
+            .lock()
+            .unwrap()
+            .insert(topic.to_string(), sub);
+        Ok(())
+    }
+
+    /// Java: `unsubscribe(topic)`（impl `:510-514`）：订阅摘除 +
+    /// `removePullTaskCallback`（`removePullTask` 同 topic 取消摘除）+
+    /// `removeAssignedMessageQueue(topic)`。
+    fn unsubscribe(&self, topic: &str) {
+        self.subscription_table.lock().unwrap().remove(topic);
+        {
+            let mut tasks = self.tasks.lock().unwrap();
+            let stale: Vec<MessageQueue> =
+                tasks.keys().filter(|mq| mq.topic == topic).cloned().collect();
+            for mq in &stale {
+                if let Some(t) = tasks.get(mq) {
+                    t.set_cancelled(true);
+                }
+                tasks.remove(mq);
+            }
+        }
+        self.assigned.remove_assigned_for_topic(topic);
+    }
+
+    /// Java: `assign(messageQueues)`（impl `:516-524`）：空集即 `Err`
+    /// （Java 抛 `IllegalArgumentException`，此处收敛）；定型 ASSIGN；
+    /// `updateAssignedMessageQueue` 全量；RUNNING 态 `updateAssignPullTask`。
+    fn assign(&self, message_queues: &BTreeSet<MessageQueue>) -> Result<(), String> {
+        if message_queues.is_empty() {
+            return Err("Message queues can not be null or empty.".to_string());
+        }
+        self.set_subscription_type(LiteSubscriptionType::Assign)?;
+        self.assigned.update_assigned_full(message_queues);
+        if *self.service_state.lock().unwrap() == ServiceState::Running {
+            self.sync_tasks_full(message_queues);
+        }
+        Ok(())
+    }
+
+    /// Java: `poll()`（门面 `DefaultLitePullConsumer.java:273-281` →
+    /// `poll(getPollTimeoutMillis())`）。
+    fn poll(&self) -> Vec<MessageExt> {
+        self.poll_with_timeout(self.poll_timeout_millis.load(Ordering::SeqCst))
+    }
+
+    /// Java: `poll(timeout)`（impl `:535-571`）：`checkServiceState`/
+    /// `timeout < 0` 的 unchecked 异常收敛为空 `Vec`（见节头偏差）；
+    /// autoCommit 到期先 `maybeAutoCommit`；`consumeRequestCache.poll(deadline)`
+    /// + dropped 跳过；命中即 `removeMessage` 推进消费位点并 `resetTopic`
+    /// （无命名空间，空操作）后返回；否则 `drive_pull_tasks` 一轮再等。
+    fn poll_with_timeout(&self, timeout_ms: i64) -> Vec<MessageExt> {
+        if timeout_ms < 0 {
+            return Vec::new();
+        }
+        if *self.service_state.lock().unwrap() != ServiceState::Running {
+            return Vec::new();
+        }
+        if self.auto_commit.load(Ordering::SeqCst) {
+            self.maybe_auto_commit();
+        }
+        let deadline = crate::client::process_queue::now_millis() + timeout_ms.max(0);
+        loop {
+            let req = {
+                let mut q = self.consume_requests.lock().unwrap();
+                let mut hit = None;
+                while let Some(r) = q.pop_front() {
+                    if !r.process_queue.is_dropped() {
+                        hit = Some(r);
+                        break;
+                    }
+                }
+                hit
+            };
+            if let Some(req) = req {
+                let offset = req.process_queue.remove_message(&req.message_exts);
+                if offset >= 0 {
+                    self.assigned.update_consume_offset(&req.message_queue, offset);
+                }
+                return req.message_exts;
+            }
+            if crate::client::process_queue::now_millis() >= deadline {
+                return Vec::new();
+            }
+            self.drive_pull_tasks();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Java: `seek(mq, offset)`（impl `:581-611`）：未分配即 `Err`
+    /// （SUBSCRIBE/ASSIGN 双文案，此处合一）；min/max 越界即 `Err`；
+    /// `clearMessageQueueInCache`（`processQueue.clear()` + 缓存请求摘除，
+    /// `ProcessQueue.clear` 见 `process_queue.rs:236-247`）→ 取消旧任务 →
+    /// `setSeekOffset` → 建新任务。
+    fn seek(&self, mq: &MessageQueue, offset: i64) -> Result<(), String> {
+        if !self.assigned.message_queues().contains(mq) {
+            return Err(format!(
+                "The message queue is not in assigned list, message queue: {:?}",
+                mq
+            ));
+        }
+        let min = self.min_offset(mq)?;
+        let max = self.max_offset(mq)?;
+        if offset < min || offset > max {
+            return Err(format!(
+                "Seek offset illegal, seek offset = {}, min offset = {}, max offset = {}",
+                offset, min, max
+            ));
+        }
+        if let Some(pq) = self.assigned.get_process_queue(mq) {
+            pq.clear();
+        }
+        self.consume_requests
+            .lock()
+            .unwrap()
+            .retain(|r| r.message_queue != *mq);
+        self.cancel_pull_task(mq);
+        self.assigned.set_seek_offset(mq, offset);
+        self.start_pull_task(mq);
+        Ok(())
+    }
+
+    /// Java: `pause(mqs)`（impl `:573-575`）。
+    fn pause(&self, mqs: &BTreeSet<MessageQueue>) {
+        self.assigned.pause(mqs);
+    }
+
+    /// Java: `resume(mqs)`（impl `:577-579`）。
+    fn resume(&self, mqs: &BTreeSet<MessageQueue>) {
+        self.assigned.resume(mqs);
+    }
+
+    /// Java: `isAutoCommit()`（门面 `:339-346`）。
+    fn is_auto_commit(&self) -> bool {
+        self.auto_commit.load(Ordering::SeqCst)
+    }
+
+    /// Java: `setAutoCommit(auto)`。
+    fn set_auto_commit(&self, auto: bool) {
+        self.auto_commit.store(auto, Ordering::SeqCst);
+    }
+
+    /// Java: `fetchMessageQueues(topic)`（impl `:1065-1070`，
+    /// `checkServiceState` + `parseMessageQueues` 命名空间剥离——无命名空间，
+    /// 恒等返回；无路由即 `Err`，Java 抛 `MQClientException`）。
+    fn fetch_message_queues(&self, topic: &str) -> Result<BTreeSet<MessageQueue>, String> {
+        self.ensure_running()?;
+        self.topic_subscribe_info
+            .lock()
+            .unwrap()
+            .get(topic)
+            .cloned()
+            .filter(|mqs| !mqs.is_empty())
+            .map(|mqs| mqs.into_iter().collect())
+            .ok_or_else(|| format!("NO_ROUTE for topic {}", topic))
+    }
+
+    /// Java: `offsetForTimestamp`（门面 `:303-305` → impl `searchOffset`）。
+    fn offset_for_timestamp(&self, mq: &MessageQueue, timestamp: i64) -> Result<i64, String> {
+        self.search_offset(mq, timestamp)
+    }
+
+    /// Java: `commitSync()`（门面 `:314-337` → `commitAll`，含 `commitConsumeOffset`
+    /// 兼容段——本树 `commit_all_inner` 即全量）。
+    fn commit_sync(&self) {
+        self.commit_all_inner();
+    }
+
+    /// Java: `committed(mq)`（impl `:686-694`）：
+    /// `readOffset(MEMORY_FIRST_THEN_STORE)`；`-2` 即 `Err`
+    /// （Java 抛 `MQClientException("Fetch consume offset from broker exception")`）。
+    fn committed(&self, mq: &MessageQueue) -> Result<i64, String> {
+        self.ensure_running()?;
+        let offset = self.read_consume_offset_lite(mq, ReadOffsetType::MemoryFirstThenStore);
+        if offset == -2 {
+            return Err("Fetch consume offset from broker exception".to_string());
+        }
+        Ok(offset)
+    }
+
+    /// Java: `registerTopicMessageQueueChangeListener(topic, listener)`
+    /// （impl `:1107-1131`）：空 topic 即 `Err`（Java null 抛
+    /// `MQClientException`）；`listener` Rust 非空类型（Java null 校验不可达）；
+    /// 已注册覆盖记 warn（`eprintln`）；RUNNING 态快照路由（失败上抛，
+    /// listener 已登记——Java 先 `put` 后 `fetch` 同序）。
+    fn register_topic_message_queue_change_listener(
+        &self,
+        topic: &str,
+        listener: TopicMessageQueueChangeListener,
+    ) -> Result<(), String> {
+        if topic.is_empty() {
+            return Err("Topic or listener is null".to_string());
+        }
+        if self.topic_listeners.lock().unwrap().contains_key(topic) {
+            eprintln!("Topic {} had been registered, new listener will overwrite the old one", topic);
+        }
+        self.topic_listeners.lock().unwrap().insert(topic.to_string(), listener);
+        if *self.service_state.lock().unwrap() == ServiceState::Running {
+            let mqs = self.fetch_message_queues(topic)?;
+            self.topic_queues_snapshot.lock().unwrap().insert(topic.to_string(), mqs);
+        }
+        Ok(())
+    }
+
+    /// Java: `updateNameServerAddr(newAddresses)`（impl `:203-205`，
+    /// 转调 `MQClientAPIImpl.updateNameServerAddressList`）：无 remoting 地址表，
+    /// 仅寄存（`update_name_server_address` 调 `api` 口本树未移植）。
+    fn update_name_server_address(&self, addr: &str) {
+        *self.name_server_addr.lock().unwrap() = Some(addr.to_string());
+    }
+
+    /// Java: `seekToBegin(mq)`（impl `:612-615`：`seek(mq, minOffset(mq))`）。
+    fn seek_to_begin(&self, mq: &MessageQueue) -> Result<(), String> {
+        let begin = self.min_offset(mq)?;
+        self.seek(mq, begin)
+    }
+
+    /// Java: `seekToEnd(mq)`（impl `:617-620`：`seek(mq, maxOffset(mq))`）。
+    fn seek_to_end(&self, mq: &MessageQueue) -> Result<(), String> {
+        let end = self.max_offset(mq)?;
+        self.seek(mq, end)
+    }
+}
+
+#[cfg(test)]
+mod d2_consumer_tests {
+    use super::*;
+    use crate::store::commit_log::MessageStoreConfig;
+
+    fn d2_broker(suffix: &str) -> Arc<crate::broker::in_process::InProcessBroker> {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rmq-d2c-{}-{}", std::process::id(), suffix));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 1024,
+            mapped_file_size_consume_queue: 32,
+            max_message_size: 1024 * 1024 * 4,
+            file_reserved_time: 72,
+            store_path_root_dir: dir,
+            ..Default::default()
+        };
+        Arc::new(crate::broker::in_process::InProcessBroker::new(config, 4))
+    }
+
+    fn d2_mq(topic: &str, queue_id: i32) -> MessageQueue {
+        MessageQueue {
+            topic: topic.to_string(),
+            broker_name: "broker-a".to_string(),
+            queue_id,
+        }
+    }
+
+    fn d2_put(broker: &Arc<crate::broker::in_process::InProcessBroker>, topic: &str, body: &[u8]) {
+        let mut m = Message::new(topic, None, None, body.to_vec());
+        broker.put_message(&mut m, 0).unwrap();
+    }
+
+    fn d2_lite(group: &str, broker: Arc<crate::broker::in_process::InProcessBroker>) -> DefaultLitePullConsumer {
+        let c = DefaultLitePullConsumer::new(group, broker);
+        // 长轮询短超时（`checkConfig` 要求 timeout >= suspend，同步下调两者）。
+        c.set_broker_suspend_max_time_millis(50);
+        c.set_consumer_timeout_millis_when_suspend(100);
+        c
+    }
+
+    /// AssignedMessageQueue：缺席默认（paused=true/位点-1），pause/resume 缺席空操作。
+    #[test]
+    fn d2_assigned_defaults_and_pause_absent_noop() {
+        let q = AssignedMessageQueue::new();
+        let mq = d2_mq("T", 0);
+        assert!(q.is_paused(&mq));
+        assert_eq!(q.get_pull_offset(&mq), -1);
+        assert_eq!(q.get_consume_offset(&mq), -1);
+        assert_eq!(q.get_seek_offset(&mq), -1);
+        assert!(q.get_process_queue(&mq).is_none());
+        q.pause(&BTreeSet::from([mq.clone()]));
+        q.resume(&BTreeSet::from([mq.clone()]));
+        assert!(q.is_paused(&mq));
+    }
+
+    /// AssignedMessageQueue：topic 分配标记 stale dropped 并新增；`update_pull_offset` 引用守卫。
+    #[test]
+    fn d2_assigned_update_marks_stale_dropped_and_ptr_guard() {
+        let q = AssignedMessageQueue::new();
+        let a = d2_mq("T", 0);
+        let b = d2_mq("T", 1);
+        q.update_assigned_for_topic("T", &BTreeSet::from([a.clone()]));
+        let pq_a = q.get_process_queue(&a).unwrap();
+        assert!(!q.is_paused(&a));
+        q.update_assigned_for_topic("T", &BTreeSet::from([b.clone()]));
+        assert!(pq_a.is_dropped());
+        assert!(q.get_process_queue(&a).is_none());
+        assert!(!q.is_paused(&b));
+        // 同引用更新生效。
+        q.update_pull_offset(&b, 7, &q.get_process_queue(&b).unwrap());
+        assert_eq!(q.get_pull_offset(&b), 7);
+        // 异引用（stale ProcessQueue）更新被忽略。
+        let stale = Arc::new(ProcessQueue::new());
+        q.update_pull_offset(&b, 99, &stale);
+        assert_eq!(q.get_pull_offset(&b), 7);
+    }
+
+    /// AssignedMessageQueue：全量更新 + topic 摘除保留他 topic。
+    #[test]
+    fn d2_assigned_full_update_and_remove_topic() {
+        let q = AssignedMessageQueue::new();
+        let t0 = d2_mq("T", 0);
+        let u0 = d2_mq("U", 0);
+        q.update_assigned_full(&BTreeSet::from([t0.clone(), u0.clone()]));
+        assert_eq!(q.message_queues().len(), 2);
+        q.update_assigned_for_topic("T", &BTreeSet::from([t0.clone()]));
+        q.remove_assigned_for_topic("T");
+        assert!(!q.message_queues().contains(&t0));
+        assert!(q.message_queues().contains(&u0));
+    }
+
+    /// PullTaskContext：delay 缺省 200，consumer 缺省空。
+    #[test]
+    fn d2_pull_task_context_defaults() {
+        let ctx = PullTaskContext::default();
+        assert_eq!(ctx.pull_next_delay_time_millis(), 200);
+        assert!(ctx.pull_consumer().is_none());
+        ctx.set_pull_next_delay_time_millis(1000);
+        assert_eq!(ctx.pull_next_delay_time_millis(), 1000);
+    }
+
+    struct Rec {
+        calls: Mutex<Vec<(MessageQueue, i32)>>,
+        panic: bool,
+    }
+
+    impl PullTaskCallback for Rec {
+        fn do_pull_task(&self, mq: &MessageQueue, ctx: &PullTaskContext) {
+            if self.panic {
+                panic!("boom");
+            }
+            assert!(ctx.pull_consumer().is_some());
+            self.calls.lock().unwrap().push((mq.clone(), ctx.pull_next_delay_time_millis()));
+        }
+    }
+
+    fn d2_service(broker: Arc<crate::broker::in_process::InProcessBroker>) -> MQPullConsumerScheduleService {
+        MQPullConsumerScheduleService::new("G-d2sched", broker)
+    }
+
+    /// ScheduleService：put/去重 + broadcast 路由全量建任务。
+    #[test]
+    fn d2_schedule_put_and_broadcast_changed() {
+        let broker = d2_broker("sched-bc");
+        let s = d2_service(broker);
+        let inner = s.default_mq_pull_consumer();
+        inner.set_message_model_clustering(false);
+        let t = "T";
+        let mqs = vec![d2_mq(t, 0), d2_mq(t, 1)];
+        inner.update_topic_subscribe_info(t, mqs.clone());
+        inner.register_message_queue_listener(t, Arc::new(|_, _, _| {}));
+        let cb = Arc::new(Rec { calls: Mutex::new(Vec::new()), panic: false });
+        s.register_pull_task_callback(t, Arc::clone(&cb) as Arc<dyn PullTaskCallback>);
+        let set: BTreeSet<MessageQueue> = mqs.iter().cloned().collect();
+        s.put_task(t, &set);
+        assert_eq!(s.task_count(), 2);
+        // 同集重放去重。
+        s.put_task(t, &set);
+        assert_eq!(s.task_count(), 2);
+        s.message_queue_changed(t, &set, &set);
+        let ran = s.run_pull_tasks();
+        assert_eq!(ran.len(), 2);
+        assert!(ran.iter().all(|(_, d)| *d == 200));
+        assert_eq!(cb.calls.lock().unwrap().len(), 2);
+    }
+
+    /// ScheduleService：clustering 分摊裁剪 stale + 缺回调跳过（任务保留）。
+    #[test]
+    fn d2_schedule_clustering_division_and_stale_prune() {
+        let broker = d2_broker("sched-cl");
+        let s = d2_service(broker);
+        let t = "T";
+        let mqs = vec![d2_mq(t, 0), d2_mq(t, 1)];
+        s.default_mq_pull_consumer().update_topic_subscribe_info(t, mqs.clone());
+        s.default_mq_pull_consumer().register_message_queue_listener(t, Arc::new(|_, _, _| {}));
+        let cb = Arc::new(Rec { calls: Mutex::new(Vec::new()), panic: false });
+        s.register_pull_task_callback(t, Arc::clone(&cb) as Arc<dyn PullTaskCallback>);
+        let all: BTreeSet<MessageQueue> = mqs.iter().cloned().collect();
+        let one: BTreeSet<MessageQueue> = BTreeSet::from([mqs[0].clone()]);
+        s.put_task(t, &all);
+        s.message_queue_changed(t, &all, &one);
+        assert_eq!(s.task_count(), 1);
+        // 缺回调 topic 的任务被跳过但保留（Java 记 warn 留表同形）。
+        let orphan_topic = "O";
+        let orphan = d2_mq(orphan_topic, 0);
+        s.put_task(orphan_topic, &BTreeSet::from([orphan.clone()]));
+        let ran = s.run_pull_tasks();
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].0, mqs[0]);
+        assert_eq!(s.task_count(), 2);
+    }
+
+    /// ScheduleService：回调 panic 收敛延迟 200→1000 + stale 摘除后跳过。
+    #[test]
+    fn d2_schedule_run_panic_delay_and_stale_prune() {
+        let broker = d2_broker("sched-panic");
+        let s = d2_service(broker);
+        let t = "T";
+        let mq = d2_mq(t, 0);
+        let cb = Arc::new(Rec { calls: Mutex::new(Vec::new()), panic: true });
+        s.register_pull_task_callback(t, Arc::clone(&cb) as Arc<dyn PullTaskCallback>);
+        s.put_task(t, &BTreeSet::from([mq.clone()]));
+        let ran = s.run_pull_tasks();
+        assert_eq!(ran, vec![(mq.clone(), 1000)]);
+        // 同 topic 空集重放 → stale 摘除；此后无任务可跑。
+        s.put_task(t, &BTreeSet::new());
+        assert_eq!(s.task_count(), 0);
+        assert!(s.run_pull_tasks().is_empty());
+    }
+
+    /// OffsetSerializeWrapper：编解码 roundtrip + 转义 + 未知键容忍 + 残缺报错。
+    #[test]
+    fn d2_offset_wrapper_codec_and_tolerance() {
+        let mut w = OffsetSerializeWrapper::new();
+        w.insert(d2_mq("T\"x", 3), 42);
+        let s = w.to_json();
+        assert!(s.contains("\\\""));
+        let back = OffsetSerializeWrapper::from_json(&s).unwrap();
+        assert_eq!(back.offset_table().get(&d2_mq("T\"x", 3)), Some(&42));
+        let other = OffsetSerializeWrapper::from_json("{\"offsetTable\":[],\"junk\":1}").unwrap();
+        assert!(other.offset_table().is_empty());
+        let empty = OffsetSerializeWrapper::from_json("{}").unwrap();
+        assert!(empty.offset_table().is_empty());
+        assert!(OffsetSerializeWrapper::from_json("{bad").is_err());
+        assert!(OffsetSerializeWrapper::from_json("{\"offsetTable\":[{\"topic\":1}]}").is_err());
+    }
+
+    /// MixAll-like 写盘：tmp→bak→主语义（二次写入后 .bak 留上一版）。
+    #[test]
+    fn d2_mixall_like_write_bak_cycle() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("rmq-d2-mixall-{}-a.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let mut bak = p.clone();
+        bak.set_extension("json.bak");
+        let _ = std::fs::remove_file(&bak);
+        write_string_to_file_like_mixall("v1", &p).unwrap();
+        write_string_to_file_like_mixall("v2", &p).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "v2");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "v1");
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&bak);
+    }
+
+    /// LocalFileOffsetStore：内存读写 + 子集落盘 + 文件回填 + 空实现群。
+    #[test]
+    fn d2_local_file_store_memory_and_persist_subset() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("rmq-d2-file-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let store = LocalFileOffsetStore::new("G-d2file", &p);
+        let a = d2_mq("T", 0);
+        let b = d2_mq("U", 0);
+        // 空实现群。
+        assert!(store.update_consume_offset_to_broker(&a, 1, false).is_ok());
+        store.remove_offset(&a);
+        store.persist(&a);
+        store.update_offset(&a, 5, false);
+        store.update_offset(&b, 9, false);
+        // increaseOnly 语义：小值不覆盖，大值覆盖。
+        store.update_offset(&a, 3, true);
+        assert_eq!(store.read_offset(&a, ReadOffsetType::ReadFromMemory), 5);
+        store.update_offset(&a, 7, true);
+        assert_eq!(store.read_offset(&a, ReadOffsetType::ReadFromMemory), 7);
+        // `READ_FROM_STORE` 恒重读文件（Java 同形），落盘前为 -1；内存优先命中 7。
+        assert_eq!(store.read_offset(&a, ReadOffsetType::MemoryFirstThenStore), 7);
+        assert_eq!(store.read_offset(&a, ReadOffsetType::ReadFromStore), -1);
+        assert_eq!(store.read_offset(&d2_mq("N", 0), ReadOffsetType::ReadFromMemory), -1);
+        // 仅子集落盘。
+        store.persist_all(&BTreeSet::from([a.clone()]));
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("\"U\""));
+        assert!(text.contains("\"T\""));
+        // 新实例 load 回填。
+        let store2 = LocalFileOffsetStore::new("G-d2file", &p);
+        store2.load().unwrap();
+        assert_eq!(store2.read_offset(&a, ReadOffsetType::ReadFromStore), 7);
+        assert_eq!(store2.read_offset(&b, ReadOffsetType::ReadFromStore), -1);
+        assert_eq!(store2.clone_offset_table(None).get(&a), Some(&7));
+        assert!(store2.clone_offset_table(Some("U")).get(&a).is_none());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// LitePull 缺省配置对齐门面行号注释。
+    #[test]
+    fn d2_lite_defaults() {
+        let c = DefaultLitePullConsumer::new("G-d2lite-def", d2_broker("lite-def"));
+        assert_eq!(c.broker_suspend_max_time_millis(), 20_000);
+        assert_eq!(c.consumer_pull_timeout_millis(), 10_000);
+        assert!(c.is_clustering());
+        assert!(c.is_auto_commit());
+        assert_eq!(c.pull_batch_size(), 10);
+        assert_eq!(c.pull_threshold_for_queue(), 1000);
+        assert_eq!(c.pull_threshold_size_for_queue_mib(), 100);
+        assert_eq!(c.pull_threshold_for_all(), 10_000);
+        assert_eq!(c.consume_max_span(), 2000);
+        assert_eq!(c.poll_timeout_millis(), 5_000);
+        assert_eq!(c.pull_thread_nums(), 20);
+        assert_eq!(c.topic_metadata_check_interval_millis(), 30_000);
+        assert_eq!(c.consume_from_where(), ConsumeFromWhere::ConsumeFromLastOffset);
+        assert_eq!(c.pull_time_delay_millis_when_exception(), 1000);
+        assert_eq!(c.consume_timestamp().len(), 14);
+        assert!(!c.is_running());
+        assert_eq!(c.subscription_type(), LiteSubscriptionType::None);
+    }
+
+    /// LitePull start 校验：非法组/DEFAULT 组/超时 ordering/重复 start/关后启。
+    #[test]
+    fn d2_lite_start_config_validation() {
+        let bad = d2_lite("", d2_broker("lite-bad"));
+        assert!(bad.start().is_err());
+        let def = d2_lite(crate::common::mix_all::DEFAULT_CONSUMER_GROUP, d2_broker("lite-def2"));
+        assert!(def.start().is_err());
+        let ord = d2_lite("G-d2lite-ord", d2_broker("lite-ord"));
+        ord.set_consumer_timeout_millis_when_suspend(1);
+        assert!(ord.start().is_err());
+        let ok = d2_lite("G-d2lite-ok", d2_broker("lite-ok"));
+        ok.start().unwrap();
+        assert!(ok.is_running());
+        assert!(ok.start().is_err());
+        ok.shutdown();
+        assert!(!ok.is_running());
+        assert!(ok.start().is_err());
+    }
+
+    /// LitePull 订阅/指派互斥 + 空参拒绝。
+    #[test]
+    fn d2_lite_subscribe_assign_conflict() {
+        let c = d2_lite("G-d2lite-conf", d2_broker("lite-conf"));
+        assert!(c.subscribe("", "*").is_err());
+        c.subscribe("T", "*").unwrap();
+        assert!(c.assign(&BTreeSet::from([d2_mq("T", 0)])).is_err());
+        c.unsubscribe("T");
+        let d = d2_lite("G-d2lite-conf2", d2_broker("lite-conf2"));
+        assert!(d.assign(&BTreeSet::new()).is_err());
+        d.assign(&BTreeSet::from([d2_mq("T", 0)])).unwrap();
+        assert!(d.subscribe("T", "*").is_err());
+    }
+
+    /// LitePull 全链路：订阅→路由→start→rebalance→poll→commit→committed。
+    #[test]
+    fn d2_lite_poll_flow_and_commit() {
+        let broker = d2_broker("lite-flow");
+        for i in 0..3 {
+            d2_put(&broker, "T", format!("m{}", i).as_bytes());
+        }
+        let c = d2_lite("G-d2lite-flow", broker);
+        c.subscribe("T", "*").unwrap();
+        // 存量消息：FIRST 起拉（LAST 只收 start 后新消息，Java 同语义）。
+        c.set_consume_from_where(ConsumeFromWhere::ConsumeFromFirstOffset).unwrap();
+        c.update_topic_subscribe_info("T", vec![d2_mq("T", 0)]);
+        c.start().unwrap();
+        let mut all = HashMap::new();
+        all.insert("T".to_string(), vec!["G-d2lite-flow#self".to_string()]);
+        let alloc = c.do_rebalance("G-d2lite-flow#self", &all);
+        assert_eq!(alloc.get("T").unwrap().len(), 1);
+        let msgs = c.poll_with_timeout(3_000);
+        assert_eq!(msgs.len(), 3);
+        // 未提交前 committed 为 -1（内存投影）。
+        assert_eq!(c.committed(&d2_mq("T", 0)).unwrap(), -1);
+        c.commit_sync();
+        assert_eq!(c.committed(&d2_mq("T", 0)).unwrap(), 3);
+        c.shutdown();
+    }
+
+    /// LitePull BROADCASTING 走文件 store：提交落盘 + shutdown 持久化。
+    #[test]
+    fn d2_lite_broadcast_file_store() {
+        let group = format!("G-d2lite-bc-{}", std::process::id());
+        let broker = d2_broker("lite-bc");
+        d2_put(&broker, "T", b"hello");
+        let c = d2_lite(&group, broker);
+        c.set_message_model_clustering(false);
+        c.subscribe("T", "*").unwrap();
+        c.set_consume_from_where(ConsumeFromWhere::ConsumeFromFirstOffset).unwrap();
+        c.update_topic_subscribe_info("T", vec![d2_mq("T", 0)]);
+        c.start().unwrap();
+        let mut all = HashMap::new();
+        all.insert("T".to_string(), vec!["x".to_string()]);
+        c.do_rebalance("x", &all);
+        let msgs = c.poll_with_timeout(3_000);
+        assert_eq!(msgs.len(), 1);
+        c.commit_sync();
+        assert_eq!(c.committed(&d2_mq("T", 0)).unwrap(), 1);
+        let path = LocalFileOffsetStore::default_store_path(&group);
+        assert!(path.exists());
+        c.shutdown();
+        assert!(path.exists());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    /// LitePull seek/pause/resume：暂停期无投递，seek 越界/未分配拒绝。
+    #[test]
+    fn d2_lite_seek_pause_resume() {
+        let broker = d2_broker("lite-seek");
+        for i in 0..4 {
+            d2_put(&broker, "T", format!("s{}", i).as_bytes());
+        }
+        let c = d2_lite("G-d2lite-seek", broker);
+        c.subscribe("T", "*").unwrap();
+        c.set_consume_from_where(ConsumeFromWhere::ConsumeFromFirstOffset).unwrap();
+        c.update_topic_subscribe_info("T", vec![d2_mq("T", 0)]);
+        c.start().unwrap();
+        let mut all = HashMap::new();
+        all.insert("T".to_string(), vec!["me".to_string()]);
+        c.do_rebalance("me", &all);
+        let mq = d2_mq("T", 0);
+        c.pause(&BTreeSet::from([mq.clone()]));
+        assert!(c.poll_with_timeout(150).is_empty());
+        c.resume(&BTreeSet::from([mq.clone()]));
+        let msgs = c.poll_with_timeout(3_000);
+        assert_eq!(msgs.len(), 4);
+        assert!(c.seek(&d2_mq("N", 0), 0).is_err());
+        assert!(c.seek(&mq, 999).is_err());
+        c.seek(&mq, 1).unwrap();
+        let msgs = c.poll_with_timeout(3_000);
+        assert_eq!(msgs.len(), 3);
+        c.seek_to_begin(&mq).unwrap();
+        assert_eq!(c.poll_with_timeout(3_000).len(), 4);
+        c.seek_to_end(&mq).unwrap();
+        assert!(c.poll_with_timeout(400).is_empty());
+    }
+
+    /// LitePull listener：路由变化检测 + onChanged 回调 + 快照去重。
+    #[test]
+    fn d2_lite_listener_change_detect() {
+        let broker = d2_broker("lite-lis");
+        let c = d2_lite("G-d2lite-lis", broker);
+        let fired: Arc<Mutex<Vec<BTreeSet<MessageQueue>>>> = Arc::new(Mutex::new(Vec::new()));
+        let f2 = Arc::clone(&fired);
+        c.subscribe("T", "*").unwrap();
+        c.update_topic_subscribe_info("T", vec![d2_mq("T", 0)]);
+        c.register_topic_message_queue_change_listener(
+            "T",
+            Arc::new(move |_, mqs| {
+                f2.lock().unwrap().push(mqs.clone());
+            }),
+        )
+        .unwrap();
+        c.start().unwrap();
+        assert!(c.check_topic_queue_changes().unwrap().is_empty());
+        c.update_topic_subscribe_info("T", vec![d2_mq("T", 0), d2_mq("T", 1)]);
+        let changed = c.check_topic_queue_changes().unwrap();
+        assert_eq!(changed, vec!["T".to_string()]);
+        assert_eq!(fired.lock().unwrap().len(), 1);
+        assert_eq!(fired.lock().unwrap()[0].len(), 2);
+        assert!(c.check_topic_queue_changes().unwrap().is_empty());
+    }
+
+    /// LitePull 错误面：未运行门 + 无路由 + consumeTimestamp 解析 + offset 透传。
+    #[test]
+    fn d2_lite_error_surfaces() {
+        let broker = d2_broker("lite-err");
+        d2_put(&broker, "T", b"x");
+        let c = d2_lite("G-d2lite-err", broker);
+        assert!(c.fetch_message_queues("T").is_err());
+        assert!(c.committed(&d2_mq("T", 0)).is_err());
+        assert!(c.set_consume_timestamp("not-a-date").is_err());
+        c.set_consume_timestamp("20240102120000").unwrap();
+        assert_eq!(c.consume_timestamp(), "20240102120000");
+        c.subscribe("T", "*").unwrap();
+        c.update_topic_subscribe_info("T", vec![d2_mq("T", 0)]);
+        c.start().unwrap();
+        // 未绑定 api 的 search 退化为 max（pull 面同约定）。
+        let max = c.max_offset(&d2_mq("T", 0)).unwrap();
+        assert_eq!(c.offset_for_timestamp(&d2_mq("T", 0), 0).unwrap(), max);
+        c.update_name_server_address("127.0.0.1:9876");
+    }
+
+    /// LitePull rebalance：广播全量 vs 集群分摊。
+    #[test]
+    fn d2_lite_rebalance_broadcast_vs_clustering() {
+        let broker = d2_broker("lite-reb");
+        let c = d2_lite("G-d2lite-reb", broker);
+        let mqs = vec![d2_mq("T", 0), d2_mq("T", 1)];
+        c.subscribe("T", "*").unwrap();
+        c.update_topic_subscribe_info("T", mqs.clone());
+        c.start().unwrap();
+        let mut all = HashMap::new();
+        all.insert("T".to_string(), vec!["a".to_string(), "b".to_string()]);
+        let out = c.do_rebalance("a", &all);
+        assert_eq!(out.get("T").unwrap().len(), 1);
+        c.set_message_model_clustering(false);
+        let out = c.do_rebalance("a", &all);
+        assert_eq!(out.get("T").unwrap().len(), 2);
     }
 }
