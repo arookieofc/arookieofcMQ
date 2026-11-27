@@ -129,6 +129,8 @@ pub enum RequestCode {
     DeleteTopicInNamesrv = 216,
     /// Java: GET_TOPICS_BY_CLUSTER —— 按集群查 topic 列表
     GetTopicsByCluster = 224,
+    /// Java: QUERY_DATA_VERSION —— broker 探询 namesrv 侧版本（needRegister）
+    QueryDataVersion = 322,
 }
 
 impl RequestCode {
@@ -147,6 +149,7 @@ impl RequestCode {
             206 => Some(RequestCode::GetAllTopicList),
             216 => Some(RequestCode::DeleteTopicInNamesrv),
             224 => Some(RequestCode::GetTopicsByCluster),
+            322 => Some(RequestCode::QueryDataVersion),
             _ => None,
         }
     }

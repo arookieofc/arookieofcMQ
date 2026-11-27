@@ -46,7 +46,10 @@ pub struct BrokerData {
 #[derive(Debug, Clone)]
 pub struct BrokerLiveInfo {
     pub last_update_timestamp: i64,
-    pub data_version: i64,
+    /// Java: dataVersion: DataVersion —— 该 broker 的 topic 配置版本
+    /// （REGISTER_BROKER body 的 TopicConfigSerializeWrapper.dataVersion；
+    /// QUERY_DATA_VERSION 探询即比对它）
+    pub data_version: crate::common::data_version::DataVersion,
     /// Java: haServerAddr —— master 的 HA 服务地址（slave 同步用）
     pub ha_server_addr: String,
 }
@@ -182,12 +185,24 @@ impl RouteInfoManager {
         broker_addr: &str,
         queues: Vec<(String, i32, i32)>, // (topic, read_nums, write_nums)
     ) -> i64 {
-        self.register_broker_with_id(cluster, broker_name, 0, broker_addr, "", queues)
-            .0
+        self.register_broker_with_id(
+            cluster,
+            broker_name,
+            0,
+            broker_addr,
+            "",
+            queues,
+            crate::common::data_version::DataVersion::new(),
+        )
+        .0
     }
 
     /// Java: registerBroker 完整形态 —— 带 brokerId 与应答体。
     /// 返回 (dataVersion, RegisterBrokerResult)。
+    ///
+    /// `data_version` 对齐 Java `topicConfigWrapper.getDataVersion()`：
+    /// REGISTER_BROKER body 解出的 broker 侧版本，存进 brokerLiveTable
+    /// 供 QUERY_DATA_VERSION 探询比对。
     pub fn register_broker_with_id(
         &self,
         cluster: &str,
@@ -196,6 +211,7 @@ impl RouteInfoManager {
         broker_addr: &str,
         ha_server_addr: &str,
         queues: Vec<(String, i32, i32)>,
+        data_version: crate::common::data_version::DataVersion,
     ) -> (i64, RegisterBrokerResult) {
         let mut result = RegisterBrokerResult::default();
         // 1. Java: clusterAddrTable.put(cluster, {brokerName})
@@ -246,12 +262,13 @@ impl RouteInfoManager {
             }
         }
 
-        // 5. Java: brokerLiveTable.put(brokerAddr, BrokerLiveInfo(now, ...))
+        // 5. Java: brokerLiveTable.put(brokerAddr,
+        //      new BrokerLiveInfo(now, topicConfigWrapper.getDataVersion(), ...))
         self.broker_live_table.lock().unwrap().insert(
             broker_addr.to_string(),
             BrokerLiveInfo {
                 last_update_timestamp: Self::now_millis(),
-                data_version: self.data_version.load(Ordering::SeqCst),
+                data_version,
                 ha_server_addr: ha_server_addr.to_string(),
             },
         );
@@ -414,11 +431,53 @@ impl RouteInfoManager {
         topics.sort();
         topics
     }
+
+    /// Java: `RouteInfoManager#isBrokerTopicConfigChanged(brokerAddr, dataVersion)`
+    /// —— `prev == null || !prev.equals(dataVersion)`。
+    /// brokerLiveTable 无该 broker（namesrv 重启/过期摘除）→ 视为 changed，
+    /// 触发全量重注册。
+    pub fn is_broker_topic_config_changed(
+        &self,
+        broker_addr: &str,
+        data_version: &crate::common::data_version::DataVersion,
+    ) -> bool {
+        match self.query_broker_topic_config(broker_addr) {
+            None => true,
+            Some(prev) => prev != *data_version,
+        }
+    }
+
+    /// Java: `RouteInfoManager#queryBrokerTopicConfig(brokerAddr)`
+    /// —— brokerLiveTable 取该 broker 注册时存下的 DataVersion。
+    pub fn query_broker_topic_config(
+        &self,
+        broker_addr: &str,
+    ) -> Option<crate::common::data_version::DataVersion> {
+        self.broker_live_table
+            .lock()
+            .unwrap()
+            .get(broker_addr)
+            .map(|info| info.data_version.clone())
+    }
+
+    /// Java: `RouteInfoManager#updateBrokerInfoUpdateTimestamp(brokerAddr)`
+    /// —— 版本一致时只续心跳，不重建路由。
+    pub fn update_broker_info_update_timestamp(&self, broker_addr: &str) {
+        if let Some(info) = self
+            .broker_live_table
+            .lock()
+            .unwrap()
+            .get_mut(broker_addr)
+        {
+            info.last_update_timestamp = Self::now_millis();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::data_version::DataVersion;
 
     fn sample_queues() -> Vec<(String, i32, i32)> {
         vec![
@@ -465,6 +524,7 @@ mod tests {
             "127.0.0.1:10911",
             "127.0.0.1:10912",
             sample_queues(),
+            DataVersion::new(),
         );
         // slave 注册（brokerId=1）
         let (_, result) = mgr.register_broker_with_id(
@@ -474,6 +534,7 @@ mod tests {
             "127.0.0.1:10921",
             "",
             vec![], // Java: slave 不携带 topic 配置
+            DataVersion::new(),
         );
         assert_eq!(result.master_addr, "127.0.0.1:10911", "必须回填 master 地址");
         assert_eq!(result.ha_server_addr, "127.0.0.1:10912", "必须回填 HA 地址");
@@ -488,16 +549,16 @@ mod tests {
     #[test]
     fn same_addr_re_register_with_new_id_replaces_old_entry() {
         let mgr = RouteInfoManager::new();
-        mgr.register_broker_with_id("C1", "broker-a", 1, "10.0.0.1:10911", "", vec![]);
+        mgr.register_broker_with_id("C1", "broker-a", 1, "10.0.0.1:10911", "", vec![], DataVersion::new());
         // 同地址改注册为 master(brokerId=0)
-        mgr.register_broker_with_id("C1", "broker-a", 0, "10.0.0.1:10911", "", vec![]);
+        mgr.register_broker_with_id("C1", "broker-a", 0, "10.0.0.1:10911", "", vec![], DataVersion::new());
         let route_brokers = mgr.get_route_info("NoSuchTopic"); // 无 topic 也不影响 addr 表
         assert!(route_brokers.is_none());
         // 直接查 brokerAddrTable 语义: 用 register 结果验证 —— 再注册 slave 应看到 master 存在
-        let (_, result) = mgr.register_broker_with_id("C1", "broker-b", 1, "10.0.0.2:10921", "", vec![]);
+        let (_, result) = mgr.register_broker_with_id("C1", "broker-b", 1, "10.0.0.2:10921", "", vec![], DataVersion::new());
         assert_eq!(result.master_addr, "", "broker-b 无 master（隔离验证）");
         // broker-a 同地址只剩一个条目: 通过再次注册 slave 验证 master 可见
-        let (_, r2) = mgr.register_broker_with_id("C1", "broker-a", 1, "10.0.0.1:10922", "", vec![]);
+        let (_, r2) = mgr.register_broker_with_id("C1", "broker-a", 1, "10.0.0.1:10922", "", vec![], DataVersion::new());
         assert_eq!(r2.master_addr, "10.0.0.1:10911", "升主后旧 slave ID 已被摘除, master 在位");
     }
 
@@ -606,5 +667,39 @@ mod tests {
         );
         // 未知 cluster：Java NPE 被 catch 吃掉 → 空 TopicList
         assert!(mgr.get_topics_by_cluster("NoCluster").is_empty());
+    }
+
+    /// Java: isBrokerTopicConfigChanged / queryBrokerTopicConfig /
+    /// updateBrokerInfoUpdateTimestamp —— QUERY_DATA_VERSION 的 namesrv 侧语义
+    #[test]
+    fn broker_topic_config_version_probe() {
+        let mgr = RouteInfoManager::new();
+        // 未注册的 broker → changed=true（Java: prev==null）
+        let v1 = DataVersion::decode(br#"{"counter":0,"timestamp":100}"#).unwrap();
+        assert!(
+            mgr.is_broker_topic_config_changed("127.0.0.1:10911", &v1),
+            "namesrv 无记录必须视为 changed"
+        );
+        assert!(mgr.query_broker_topic_config("127.0.0.1:10911").is_none());
+
+        // 注册带上版本
+        mgr.register_broker_with_id(
+            "DefaultCluster",
+            "broker-a",
+            0,
+            "127.0.0.1:10911",
+            "",
+            sample_queues(),
+            v1.clone(),
+        );
+        // 相同版本 → 不 changed；且续心跳
+        assert!(!mgr.is_broker_topic_config_changed("127.0.0.1:10911", &v1));
+        mgr.update_broker_info_update_timestamp("127.0.0.1:10911");
+        // 版本推进 → changed
+        v1.next_version();
+        assert!(mgr.is_broker_topic_config_changed("127.0.0.1:10911", &v1));
+        // 存下的是注册时的版本（clone 快照，不随 broker 侧 nextVersion 变）
+        let stored = mgr.query_broker_topic_config("127.0.0.1:10911").unwrap();
+        assert_eq!(stored.counter(), 0);
     }
 }

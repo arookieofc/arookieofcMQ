@@ -76,6 +76,7 @@ pub fn namesrv_request_processor(
             ctx.route_info_manager.delete_topic(topic);
             RemotingCommand::create_response(ResponseCode::Success, request.opaque)
         }
+        Some(RequestCode::QueryDataVersion) => query_broker_topic_config(ctx, request),
         _ => {
             // Java 原文 default 分支 return null（协议层转 SYSTEM_ERROR）。
             // 对齐：SystemError + remark 指明不支持的码。
@@ -126,6 +127,21 @@ fn register_broker(ctx: &NamesrvRequestContext, request: &RemotingCommand) -> Re
         }
     }
 
+    // Java: request.getBody() != null → TopicConfigSerializeWrapper.decode，
+    // 否则空 wrapper（dataVersion counter=0/timestamp=0）
+    let data_version = match &request.body {
+        Some(body) => match crate::common::data_version::DataVersion::decode(body) {
+            Ok(dv) => dv,
+            Err(e) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some(format!("decode topic config version failed: {}", e));
+                return resp;
+            }
+        },
+        None => crate::common::data_version::DataVersion::empty(),
+    };
+
     let (_, result): (i64, RegisterBrokerResult) = ctx.route_info_manager.register_broker_with_id(
         cluster_name,
         broker_name,
@@ -133,12 +149,80 @@ fn register_broker(ctx: &NamesrvRequestContext, request: &RemotingCommand) -> Re
         broker_addr,
         ha_server_addr,
         queues,
+        data_version,
     );
 
     // Java: RegisterBrokerResponseHeader —— haServerAddr / masterAddr
     let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
     resp.set_ext_field("haServerAddr", &result.ha_server_addr);
     resp.set_ext_field("masterAddr", &result.master_addr);
+    resp
+}
+
+/// Java: `DefaultRequestProcessor#queryBrokerTopicConfig`
+/// （RequestCode.QUERY_DATA_VERSION=322；BrokerOuterAPI#needRegister 探询）。
+///
+/// QueryDataVersionRequestHeader（@CFNotNull 全校验）：
+/// brokerName / brokerAddr / clusterName / brokerId。
+/// body：broker 侧 DataVersion 编码。
+///
+/// 语义（Java 263-285 行）：
+/// changed = isBrokerTopicConfigChanged(brokerAddr, dataVersion)；
+/// !changed → updateBrokerInfoUpdateTimestamp（只续心跳）；
+/// SUCCESS + body=namesrv 侧版本编码（无记录则无 body）+
+/// QueryDataVersionResponseHeader{changed}（extField `changed`）。
+fn query_broker_topic_config(
+    ctx: &NamesrvRequestContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java: decodeCommandCustomHeader(@CFNotNull) —— 缺字段 → SYSTEM_ERROR
+    let broker_name = request.get_ext_field("brokerName").unwrap_or("");
+    let broker_addr = request.get_ext_field("brokerAddr").unwrap_or("");
+    let cluster_name = request.get_ext_field("clusterName").unwrap_or("");
+    let broker_id: Option<i64> = request
+        .get_ext_field("brokerId")
+        .and_then(|s| s.parse().ok());
+    if broker_name.is_empty()
+        || broker_addr.is_empty()
+        || cluster_name.is_empty()
+        || broker_id.is_none()
+    {
+        let mut resp =
+            RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        resp.remark = Some("brokerName/brokerAddr/clusterName/brokerId is null".into());
+        return resp;
+    }
+
+    // Java: DataVersion.decode(request.getBody())
+    let data_version = match &request.body {
+        Some(body) => match crate::common::data_version::DataVersion::decode(body) {
+            Ok(dv) => dv,
+            Err(e) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some(format!("decode data version failed: {}", e));
+                return resp;
+            }
+        },
+        None => crate::common::data_version::DataVersion::empty(),
+    };
+
+    let changed = ctx
+        .route_info_manager
+        .is_broker_topic_config_changed(broker_addr, &data_version);
+    if !changed {
+        // Java: 版本一致只续心跳，不重建路由
+        ctx.route_info_manager
+            .update_broker_info_update_timestamp(broker_addr);
+    }
+
+    // Java: setRemark(null) + body=namesrv 侧版本（无记录则无 body）
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    if let Some(stored) = ctx.route_info_manager.query_broker_topic_config(broker_addr) {
+        resp.body = Some(stored.encode());
+    }
+    // Java: QueryDataVersionResponseHeader{changed: Boolean @CFNotNull}
+    resp.set_ext_field("changed", &changed.to_string());
     resp
 }
 
@@ -330,6 +414,62 @@ mod tests {
         let missing = RemotingCommand::create_request(RequestCode::GetTopicsByCluster);
         let resp2 = namesrv_request_processor(&c, &missing);
         assert_eq!(resp2.code, ResponseCode::SystemError as i32);
+    }
+
+    /// Java: QUERY_DATA_VERSION —— 版本一致 changed=false 且续心跳；
+    /// 版本推进/未知 broker → changed=true
+    #[test]
+    fn query_data_version_probe() {
+        use crate::common::data_version::DataVersion;
+
+        let c = ctx();
+        // 注册时带上版本 body（Java: TopicConfigSerializeWrapper.dataVersion）
+        let dv = DataVersion::decode(br#"{"counter":0,"timestamp":100}"#).unwrap();
+        let mut reg = register_request("127.0.0.1:10911", 0, "TopicTest:4:4");
+        reg.body = Some(dv.encode());
+        let r = namesrv_request_processor(&c, &reg);
+        assert_eq!(r.code, ResponseCode::Success as i32);
+
+        // 相同版本探询 → changed=false，body 带 namesrv 侧版本
+        let mut q = RemotingCommand::create_request(RequestCode::QueryDataVersion);
+        q.set_ext_field("clusterName", "DefaultCluster");
+        q.set_ext_field("brokerName", "broker-a");
+        q.set_ext_field("brokerAddr", "127.0.0.1:10911");
+        q.set_ext_field("brokerId", "0");
+        q.body = Some(dv.encode());
+        let resp = namesrv_request_processor(&c, &q);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert_eq!(resp.get_ext_field("changed"), Some("false"));
+        let stored = DataVersion::decode(&resp.body.expect("须回传 namesrv 侧版本")).unwrap();
+        assert_eq!(stored, dv);
+
+        // 推进版本 → changed=true
+        dv.next_version();
+        let mut q2 = RemotingCommand::create_request(RequestCode::QueryDataVersion);
+        q2.set_ext_field("clusterName", "DefaultCluster");
+        q2.set_ext_field("brokerName", "broker-a");
+        q2.set_ext_field("brokerAddr", "127.0.0.1:10911");
+        q2.set_ext_field("brokerId", "0");
+        q2.body = Some(dv.encode());
+        let resp2 = namesrv_request_processor(&c, &q2);
+        assert_eq!(resp2.get_ext_field("changed"), Some("true"));
+
+        // 未知 broker → changed=true 且无 body（Java: prev==null）
+        let mut q3 = RemotingCommand::create_request(RequestCode::QueryDataVersion);
+        q3.set_ext_field("clusterName", "DefaultCluster");
+        q3.set_ext_field("brokerName", "ghost");
+        q3.set_ext_field("brokerAddr", "10.9.9.9:10911");
+        q3.set_ext_field("brokerId", "0");
+        q3.body = Some(dv.encode());
+        let resp3 = namesrv_request_processor(&c, &q3);
+        assert_eq!(resp3.code, ResponseCode::Success as i32);
+        assert_eq!(resp3.get_ext_field("changed"), Some("true"));
+        assert!(resp3.body.is_none(), "无记录则无 body");
+
+        // 缺 @CFNotNull 字段 → SYSTEM_ERROR
+        let missing = RemotingCommand::create_request(RequestCode::QueryDataVersion);
+        let resp4 = namesrv_request_processor(&c, &missing);
+        assert_eq!(resp4.code, ResponseCode::SystemError as i32);
     }
 
     /// Java: DELETE_TOPIC_IN_NAMESRV —— 删路由后 GET_ROUTEINFO_BY_TOPIC
