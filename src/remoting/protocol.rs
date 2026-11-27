@@ -82,6 +82,25 @@ impl SerializeType {
             _ => None,
         }
     }
+
+    /// Java: SerializeType#valueOf(String) —— 大小写敏感；未知抛
+    /// IllegalArgumentException（此处返 None，把"抛"留给调用点的 Java
+    /// 对应位置，见 `parse_serialize_type_config`）。
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "JSON" => Some(SerializeType::Json),
+            "ROCKETMQ" => Some(SerializeType::RocketMq),
+            _ => None,
+        }
+    }
+
+    /// fastjson 枚举名写出（wire 实证：`"serializeTypeCurrentRPC":"JSON"`）。
+    pub fn name(self) -> &'static str {
+        match self {
+            SerializeType::Json => "JSON",
+            SerializeType::RocketMq => "ROCKETMQ",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -181,6 +200,99 @@ fn mark_protocol_type(source: usize, serialize_type: SerializeType) -> [u8; 4] {
     ]
 }
 
+/// Java: RemotingSerializable#encode(RemotingCommand)
+///（`JSON.toJSONString(cmd, false)`，fastjson 1.2.x；键集合/键序/转义/
+/// 空值策略均经真机实证，见 `json_header_golden_bytes`）。
+///
+/// 键序（字母序 —— fastjson bean 属性序，对 4.9.2 RemotingCommand 的实测
+/// 输出）：code / extFields? / flag / language / opaque / remark? /
+/// serializeTypeCurrentRPC / version。
+///
+/// 空值策略（fastjson 默认跳过 null）：
+/// - remark=`None` → 键省略；`Some("")` → 写 `"remark":""`（实证）；
+/// - extFields 为空 → 键省略。
+///   此时与 Java 有一处有意差：Java 仅在 map 非 null（即 customHeader 挂载过）
+///   且为空时才写 `"extFields":{}`；Rust 侧 Option 与空无法区分（`HashMap`
+///   无 null），统一省略 —— 该情形解码等价（`{}` 与缺键都落空表），
+///   且线上只出现在无字段自定义头的请求中，罕见。
+/// - `serializeTypeCurrentRPC` 为非空枚举恒在
+///   （实证 BARE 帧 `"serializeTypeCurrentRPC":"JSON"`）。
+///
+/// 转义（fastjson 实证）：`"` → `\"`、`\\` → `\\`、0x08/09/0A/0C/0D →
+/// `\b \t \n \f \r` 短形式、其余 <0x20 与 0x7F → `\u00xx`（小写）、
+/// `/` 与非 ASCII（UTF-8 原字节）不转义。
+///
+/// extFields 条目序：Java 为 HashMap 迭代序（无定义）；Rust 按 key 排序
+/// 保证字节可复现（`map_serialize` 同例）。
+///
+/// language=`Unknown` 写 `"UNKNOWN"`（Java 不可能产生；解码侧按未知名
+/// 拒绝，对齐 fastjson JSONException —— Rust 侧扩展，见 `LanguageCode#name`）。
+pub fn json_header_encode(cmd: &RemotingCommand) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"{\"code\":");
+    push_json_int(&mut buf, cmd.code as i64);
+    if !cmd.ext_fields.is_empty() {
+        buf.extend_from_slice(b",\"extFields\":{");
+        let mut keys: Vec<&String> = cmd.ext_fields.keys().collect();
+        keys.sort();
+        for (i, k) in keys.iter().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
+            buf.push(b'"');
+            json_escape_into(&mut buf, k);
+            buf.extend_from_slice(b"\":\"");
+            json_escape_into(&mut buf, &cmd.ext_fields[*k]);
+            buf.push(b'"');
+        }
+        buf.push(b'}');
+    }
+    buf.extend_from_slice(b",\"flag\":");
+    push_json_int(&mut buf, cmd.flag as i64);
+    buf.extend_from_slice(b",\"language\":\"");
+    buf.extend_from_slice(cmd.language.name().as_bytes());
+    buf.push(b'"');
+    buf.extend_from_slice(b",\"opaque\":");
+    push_json_int(&mut buf, cmd.opaque);
+    if let Some(remark) = cmd.remark.as_deref() {
+        buf.extend_from_slice(b",\"remark\":\"");
+        json_escape_into(&mut buf, remark);
+        buf.push(b'"');
+    }
+    buf.extend_from_slice(b",\"serializeTypeCurrentRPC\":\"");
+    buf.extend_from_slice(cmd.serialize_type_current_rpc.name().as_bytes());
+    buf.extend_from_slice(b"\",\"version\":");
+    push_json_int(&mut buf, cmd.version as i64);
+    buf.push(b'}');
+    buf
+}
+
+fn push_json_int(buf: &mut Vec<u8>, v: i64) {
+    buf.extend_from_slice(v.to_string().as_bytes());
+}
+
+/// fastjson 字符串转义写出（语义见 `json_header_encode`）。
+fn json_escape_into(buf: &mut Vec<u8>, s: &str) {
+    for c in s.chars() {
+        match c {
+            '"' => buf.extend_from_slice(b"\\\""),
+            '\\' => buf.extend_from_slice(b"\\\\"),
+            '\u{08}' => buf.extend_from_slice(b"\\b"),
+            '\u{09}' => buf.extend_from_slice(b"\\t"),
+            '\u{0A}' => buf.extend_from_slice(b"\\n"),
+            '\u{0C}' => buf.extend_from_slice(b"\\f"),
+            '\u{0D}' => buf.extend_from_slice(b"\\r"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7F => {
+                buf.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes())
+            }
+            _ => {
+                let mut tmp = [0u8; 4];
+                buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+            }
+        }
+    }
+}
+
 /// Java: RemotingCommand#encode —— 完整帧（int32 总长 + 帧体）。
 ///
 /// ```text
@@ -189,8 +301,17 @@ fn mark_protocol_type(source: usize, serialize_type: SerializeType) -> [u8; 4] {
 /// header[headerLen]
 /// body[bodyLen]
 /// ```
+///
+/// header 按 `serializeTypeCurrentRPC` 二选一（Java `headerEncode`）：
+/// ROCKETMQ → `encode`（`rocketMQProtocolEncode`），JSON → `json_header_encode`
+///（`RemotingSerializable#encode`，fastjson）。Java 默认 serializeType 即 JSON
+///（无配置时线上走 JSON 头）；解码侧两分支完整支持（`decode_stripped`），
+/// 保证与默认配置的 Java 服务端互操作。
 pub fn encode_frame(cmd: &RemotingCommand) -> Vec<u8> {
-    let header = encode(cmd);
+    let header = match cmd.serialize_type_current_rpc {
+        SerializeType::RocketMq => encode(cmd),
+        SerializeType::Json => json_header_encode(cmd),
+    };
     let body = cmd.body.as_deref().unwrap_or(&[]);
     // Java: 1> length = 4（header length 区自身）; 2> += headerData.length;
     //      3> += body.length
@@ -198,14 +319,8 @@ pub fn encode_frame(cmd: &RemotingCommand) -> Vec<u8> {
     let mut frame = Vec::with_capacity(4 + length);
     // length
     put_i32(&mut frame, length as i32);
-    // Java: serializeTypeCurrentRPC = this.serializeTypeCurrentRPC
-    // （RemotingCommand 构造时取 RemotingCommand 配置的 serializeType）。
-    // 本 std-only 版写出侧固定 ROCKETMQ 分支（Java 客户端 SDK 实际同样
-    // 固定 ROCKETMQ：RemotingCommand.createRequestCommand 内部
-    // serializeTypeRPC 取 SerializeType.ROCKETMQ）；JSON 头在解码侧
-    // 完整支持（json_header_decode），保证与默认 serializeType=JSON
-    // 的 Java 服务端互操作。
-    frame.extend_from_slice(&mark_protocol_type(header.len(), SerializeType::RocketMq));
+    // Java: markProtocolType(headerData.length, serializeTypeCurrentRPC)
+    frame.extend_from_slice(&mark_protocol_type(header.len(), cmd.serialize_type_current_rpc));
     // header data
     frame.extend_from_slice(&header);
     // body data
@@ -338,6 +453,10 @@ pub fn decode(bytes: &[u8]) -> io::Result<RemotingCommand> {
         remark,
         ext_fields,
         body: None,
+        // Java: headerDecode(ROCKETMQ) 后 setSerializeTypeCurrentRPC(ROCKETMQ)。
+        // 本函数只解析 ROCKETMQ 二进制头；JSON 头走 json_header_decode，
+        // 两处分别按帧类型回填（Java 同）。
+        serialize_type_current_rpc: SerializeType::RocketMq,
     })
 }
 
@@ -350,7 +469,10 @@ pub fn decode(bytes: &[u8]) -> io::Result<RemotingCommand> {
 ///
 /// Java 侧 fastjson 按字段名装填：code(int) / language(LanguageCode 枚举名)
 /// / version(int) / opaque(int) / flag(int) / remark(String) /
-/// extFields(Map<String,String>)。缺字段保持默认值（int=0、引用=null）。
+/// extFields(Map<String,String>) / serializeTypeCurrentRPC(枚举名，
+/// 装填后被 headerDecode 按帧类型覆盖，此处忽略）。
+/// 缺字段保持默认值（int=0、引用=null；但 language 缺键时保持字段初值 JAVA，
+/// 真机实证；仅显式 null 才置 null，见下）。
 ///
 /// 手写解析只覆盖 JSON 文法子集：对象 + 字符串/整数键值 +
 /// 字符串键值映射。字符串支持 fastjson 转义（\" \\ \/ \b \f \n \r \t
@@ -360,13 +482,19 @@ fn json_header_decode(bytes: &[u8]) -> io::Result<RemotingCommand> {
     let mut p = JsonParser { buf: bytes, pos: 0 };
     let mut cmd = RemotingCommand {
         code: 0,
-        language: LanguageCode::Java, // Java fastjson 对缺省 language 装填 null → encode 落 OTHER
+        // Java: 缺省 language 键保持字段初值 JAVA（fastjson 只装填出现的键；
+        // 真机实证 NOLANG.language=JAVA。仅显式 "language":null 才置 null，
+        // 此处按无效帧拒绝——Java 置 null 后续 ROCKETMQ 编码 NPE，同样形不成有效帧；
+        // 且 Java 写出侧从不产生 null language（null 字段被 fastjson 省略），无互操作影响）。
+        language: LanguageCode::Java,
         version: 0,
         opaque: 0,
         flag: 0,
         remark: None,
         ext_fields: HashMap::new(),
         body: None,
+        // Java: headerDecode(JSON) 后 setSerializeTypeCurrentRPC(JSON)。
+        serialize_type_current_rpc: SerializeType::Json,
     };
     let mut language_name: Option<String> = None;
 
@@ -390,6 +518,10 @@ fn json_header_decode(bytes: &[u8]) -> io::Result<RemotingCommand> {
                 "remark" => cmd.remark = Some(p.parse_string()?),
                 "language" => language_name = Some(p.parse_string()?),
                 "extFields" => cmd.ext_fields = p.parse_string_map()?,
+                // Java: RemotingSerializable.decode 会装填 serializeTypeCurrentRPC，
+                // 但 headerDecode 随后按帧类型覆盖（setSerializeTypeCurrentRPC(type)）——
+                // 此处同样忽略，以帧 mark 的类型为准（见 decode_stripped）。
+                "serializeTypeCurrentRPC" => p.skip_value()?,
                 // fastjson 忽略未知字段；body 字段在头里不出现（帧尾另挂）
                 _ => p.skip_value()?,
             }
@@ -737,6 +869,8 @@ mod tests {
             remark: Some("ok".to_string()),
             ext_fields: ext,
             body: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            // 本用例覆盖 ROCKETMQ 二进制分支（黄金字节只属于该分支）
+            serialize_type_current_rpc: SerializeType::RocketMq,
         };
 
         // header 段逐字节断言
@@ -808,6 +942,8 @@ mod tests {
             remark: None,
             ext_fields: HashMap::new(),
             body: None,
+            // 本用例覆盖 ROCKETMQ 二进制分支（黄金字节只属于该分支）
+            serialize_type_current_rpc: SerializeType::RocketMq,
         };
         assert_eq!(
             encode_frame(&cmd),
@@ -850,6 +986,11 @@ mod tests {
         let cmd = decode_frame(&frame).expect("JSON 头必须可解（Java 默认 serializeType）");
         assert_eq!(cmd.code, 34);
         assert_eq!(cmd.language, LanguageCode::Java);
+        assert_eq!(
+            cmd.serialize_type_current_rpc,
+            SerializeType::Json,
+            "JSON 帧须回填 serializeTypeCurrentRPC（Java headerDecode）"
+        );
         assert_eq!(cmd.opaque, 7);
         assert_eq!(cmd.flag, 0);
         assert_eq!(cmd.remark.as_deref(), Some("hi"));
@@ -890,6 +1031,11 @@ mod tests {
         assert_eq!(cmd.code, 10);
         assert_eq!(cmd.opaque, 0);
         assert_eq!(cmd.flag, 0);
+        assert_eq!(
+            cmd.serialize_type_current_rpc,
+            SerializeType::Json,
+            "缺字段亦须按帧类型回填（Java headerDecode 无条件 set）"
+        );
         assert!(cmd.remark.is_none());
         assert!(cmd.ext_fields.is_empty());
         assert!(cmd.body.is_none());
@@ -897,8 +1043,7 @@ mod tests {
 
     /// JSON 字符串转义（fastjson 语义：\" \\ \n \uXXXX 等）
     #[test]
-    fn json_header_string_escapes() {
-        // remark 内嵌 \" \\ \n 与 中（即 "中"）四种转义形式
+    fn json_header_string_escapes() {        // remark 内嵌 \" \\ \n 与 中（即 "中"）四种转义形式
         let json = "{\"code\":0,\"remark\":\"a\\\"b\\\\c\\nd\\u4E2D\",\"extFields\":{\"k\":\"v\\tw\"}}"
             .to_string()
             .into_bytes();
@@ -909,6 +1054,155 @@ mod tests {
         let cmd = decode_frame(&frame).unwrap();
         assert_eq!(cmd.remark.as_deref(), Some("a\"b\\c\nd中"));
         assert_eq!(cmd.get_ext_field("k"), Some("v\tw"));
+    }
+
+    /// `json_header_encode` 黄金字节 —— 逐字节对齐 fastjson
+    /// `JSON.toJSONString(cmd, false)` 的真机输出（见 FULL 探针）：
+    /// 字母键序 + null 省略 + serializeTypeCurrentRPC 恒在。
+    #[test]
+    fn json_header_golden_bytes() {
+        let mut ext = HashMap::new();
+        ext.insert("queueId".to_string(), "0".to_string());
+        ext.insert("topic".to_string(), "T".to_string());
+        let cmd = RemotingCommand {
+            code: 10,
+            language: LanguageCode::Java,
+            version: 200,
+            opaque: 1,
+            flag: 0,
+            remark: Some("ok".to_string()),
+            ext_fields: ext,
+            body: None,
+            serialize_type_current_rpc: SerializeType::Json,
+        };
+        assert_eq!(
+            String::from_utf8(json_header_encode(&cmd)).unwrap(),
+            r#"{"code":10,"extFields":{"queueId":"0","topic":"T"},"flag":0,"language":"JAVA","opaque":1,"remark":"ok","serializeTypeCurrentRPC":"JSON","version":200}"#,
+        );
+    }
+
+    /// `json_header_encode` 转义黄金字节 —— 对齐 fastjson 真机输出
+    ///（见 ESC/ESC2 探针）：`\"` `\\` 短形式 `\b \t \n \f \r`、
+    /// 其余控制符 `\u00xx` 小写、`/ ` 与非 ASCII 原字节。
+    #[test]
+    fn json_header_escape_golden_bytes() {
+        let cmd = RemotingCommand {
+            code: 10,
+            language: LanguageCode::Java,
+            version: 0,
+            opaque: 7,
+            flag: 0,
+            remark: Some("a\"b\\c/d\u{1}\u{2}eéf".to_string()),
+            ext_fields: HashMap::new(),
+            body: None,
+            serialize_type_current_rpc: SerializeType::Json,
+        };
+        let mut ext = HashMap::new();
+        ext.insert("k".to_string(), "v\u{1}w".to_string());
+        let cmd = RemotingCommand { ext_fields: ext, ..cmd };
+        assert_eq!(
+            String::from_utf8(json_header_encode(&cmd)).unwrap(),
+            "{\"code\":10,\"extFields\":{\"k\":\"v\\u0001w\"},\"flag\":0,\"language\":\"JAVA\",\"opaque\":7,\"remark\":\"a\\\"b\\\\c/d\\u0001\\u0002eéf\",\"serializeTypeCurrentRPC\":\"JSON\",\"version\":0}",
+        );
+
+        // 短形式全覆盖 + 0x7F → \u007f（见 ESC2 探针）
+        let cmd2 = RemotingCommand {
+            code: 10,
+            language: LanguageCode::Java,
+            version: 0,
+            opaque: 9,
+            flag: 0,
+            remark: Some("\u{8}\u{c}\n\r\t\u{7f}\u{1f}".to_string()),
+            ext_fields: HashMap::new(),
+            body: None,
+            serialize_type_current_rpc: SerializeType::Json,
+        };
+        assert_eq!(
+            String::from_utf8(json_header_encode(&cmd2)).unwrap(),
+            "{\"code\":10,\"flag\":0,\"language\":\"JAVA\",\"opaque\":9,\"remark\":\"\\b\\f\\n\\r\\t\\u007f\\u001f\",\"serializeTypeCurrentRPC\":\"JSON\",\"version\":0}",
+        );
+    }
+
+    /// JSON 分支空值策略（fastjson 实证 BARE/EMPTY 探针）：
+    /// remark=None 与 extFields 空 → 键省略；显式空串 remark → `"remark":""`
+    ///（二进制分支空串落 null，此处不同，两边皆对齐 Java 各自的分支出）。
+    #[test]
+    fn json_header_null_and_empty_fields() {
+        let bare = RemotingCommand {
+            code: 103,
+            language: LanguageCode::Java,
+            version: 0,
+            opaque: 0,
+            flag: 0,
+            remark: None,
+            ext_fields: HashMap::new(),
+            body: None,
+            serialize_type_current_rpc: SerializeType::Json,
+        };
+        assert_eq!(
+            String::from_utf8(json_header_encode(&bare)).unwrap(),
+            r#"{"code":103,"flag":0,"language":"JAVA","opaque":0,"serializeTypeCurrentRPC":"JSON","version":0}"#,
+        );
+
+        let empty_remark = RemotingCommand {
+            remark: Some(String::new()),
+            ..bare
+        };
+        let json = String::from_utf8(json_header_encode(&empty_remark)).unwrap();
+        assert!(
+            json.contains(r#""remark":"""#),
+            "JSON 分支空串 remark 须原样写出（fastjson 实证），得: {}",
+            json
+        );
+        let back = decode_frame(&encode_frame(&empty_remark)).unwrap();
+        assert_eq!(back.remark.as_deref(), Some(""));
+    }
+
+    /// JSON 头写出 → 完整帧 → 解回：mark 首字节 0、头为 JSON 文本、
+    /// 类型按帧回填 Json、body 挂帧尾（Java `RemotingCommand#decode`
+    /// bodyLength = length - 4 - headerLength 语义）。
+    #[test]
+    fn json_frame_roundtrip_stamps_type() {
+        let mut cmd = RemotingCommand::create_request(RequestCode::SendMessage);
+        assert_eq!(
+            cmd.serialize_type_current_rpc,
+            SerializeType::Json,
+            "默认配置下构造即 JSON（Java serializeTypeConfigInThisServer 默认）"
+        );
+        cmd.set_ext_field("topic", "TopicTest");
+        cmd.body = Some(b"hello".to_vec());
+        let frame = encode_frame(&cmd);
+        assert_eq!(frame[4], 0, "JSON 帧 mark 首字节须为 0");
+        assert_eq!(
+            &frame[8..9],
+            b"{",
+            "JSON 帧头须为 fastjson 文本（非二进制）"
+        );
+        let decoded = decode_frame(&frame).unwrap();
+        assert_eq!(decoded.serialize_type_current_rpc, SerializeType::Json);
+        assert_eq!(decoded.code, RequestCode::SendMessage as i32);
+        assert_eq!(decoded.opaque, cmd.opaque);
+        assert_eq!(decoded.get_ext_field("topic"), Some("TopicTest"));
+        assert_eq!(decoded.body.as_deref(), Some(&b"hello"[..]));
+    }
+
+    /// Java 发来的 JSON 头自带 `serializeTypeCurrentRPC` 键（恒在）——
+    /// 解码须容忍，且以帧 mark 类型为准（Java headerDecode 覆盖语义）。
+    #[test]
+    fn json_decode_ignores_serialize_type_field() {
+        // Java 侧 ROCKETMQ 枚举名出现在 JSON 头里，但帧 mark 声明 JSON
+        let json = br#"{"code":10,"language":"JAVA","opaque":3,"serializeTypeCurrentRPC":"ROCKETMQ"}"#;
+        let mut frame = Vec::new();
+        put_i32(&mut frame, (4 + json.len()) as i32);
+        frame.extend_from_slice(&mark_protocol_type(json.len(), SerializeType::Json));
+        frame.extend_from_slice(json);
+        let cmd = decode_frame(&frame).unwrap();
+        assert_eq!(cmd.opaque, 3);
+        assert_eq!(
+            cmd.serialize_type_current_rpc,
+            SerializeType::Json,
+            "帧 mark 类型优先于头内自带值（Java headerDecode 覆盖）"
+        );
     }
 
     /// 未知 serializeType（Java: SerializeType.valueOf → null → headerDecode
@@ -925,6 +1219,8 @@ mod tests {
     #[test]
     fn encode_decode_roundtrip() {
         let mut cmd = RemotingCommand::create_request(RequestCode::SendMessage);
+        // 本用例覆盖 ROCKETMQ 二进制分支（默认 serializeType=JSON，走 JSON 分支见下）
+        cmd.serialize_type_current_rpc = SerializeType::RocketMq;
         cmd.set_ext_field("topic", "TopicTest");
         cmd.set_ext_field("queueId", "0");
         cmd.remark = Some("demo".to_string());
@@ -950,6 +1246,11 @@ mod tests {
         let decoded = decode_frame(&frame).unwrap();
         assert_eq!(decoded.code, RequestCode::SendMessage as i32);
         assert!(!decoded.is_response());
+        assert_eq!(
+            decoded.serialize_type_current_rpc,
+            SerializeType::RocketMq,
+            "ROCKETMQ 帧须回填 serializeTypeCurrentRPC（Java headerDecode）"
+        );
         assert_eq!(decoded.opaque, cmd.opaque);
         assert_eq!(decoded.remark.as_deref(), Some("demo"));
         assert_eq!(decoded.get_ext_field("topic"), Some("TopicTest"));
@@ -970,6 +1271,9 @@ mod tests {
     }
 
     /// write_frame / read_frame 走流式分帧（Java: NettyEncoder / NettyDecoder）。
+    ///
+    /// create_request 默认 serializeType=JSON（Java 默认配置），本用例即覆盖
+    /// JSON 头写出 → mark 首字节 0 → `json_header_decode` 的端到端路径。
     #[test]
     fn read_write_frame_stream_roundtrip() {
         let mut cmd = RemotingCommand::create_request(RequestCode::HeartBeat);
@@ -977,9 +1281,16 @@ mod tests {
         cmd.body = Some(vec![1, 2, 3]);
         let mut buf = Vec::new();
         write_frame(&mut buf, &cmd).unwrap();
+        // 默认分支：mark 首字节 0=JSON（Java serializeTypeConfigInThisServer 默认）
+        assert_eq!(buf[4], 0, "默认 serializeType 须为 JSON(0)");
 
         let decoded = read_frame(&mut Cursor::new(buf)).unwrap();
         assert_eq!(decoded.code, RequestCode::HeartBeat as i32);
+        assert_eq!(
+            decoded.serialize_type_current_rpc,
+            SerializeType::Json,
+            "JSON 帧须回填 serializeTypeCurrentRPC（Java headerDecode）"
+        );
         assert_eq!(decoded.opaque, cmd.opaque);
         assert_eq!(decoded.get_ext_field("clientIP"), Some("127.0.0.1"));
         assert_eq!(decoded.body.as_deref(), Some(&[1u8, 2, 3][..]));
@@ -1021,9 +1332,12 @@ mod tests {
     }
 
     /// Java: remark 空串与 null 同编码（length() > 0 才写正文）→ 解码回 None。
+    /// —— 仅 ROCKETMQ 二进制分支；JSON 分支空串原样写出（fastjson 实证），见
+    /// `json_header_null_and_empty_fields`。
     #[test]
     fn empty_remark_encodes_as_null() {
         let mut cmd = RemotingCommand::create_request(RequestCode::HeartBeat);
+        cmd.serialize_type_current_rpc = SerializeType::RocketMq;
         cmd.remark = Some(String::new());
         let frame = encode_frame(&cmd);
         // remarkLen 位于: 总长(4) + mark(4) + code(2) + language(1) + version(2)

@@ -7,7 +7,10 @@
 //! | `net`         | `NettyRemotingServer` / `NettyRemotingClient`（processRequestCommand 等） |
 //!
 //! RocketMQ 私有协议帧布局（Java `RemotingCommand#encode` 组帧 +
-//! `RocketMQSerializable#rocketMQProtocolEncode` 编 header，serializeType=ROCKETMQ）：
+//! `headerEncode` 按 serializeTypeCurrentRPC 二选一：默认 JSON 头
+//!（`RemotingSerializable#encode`，fastjson 文本，见 `json_header_encode`；
+//! Java serializeTypeConfigInThisServer 默认即 JSON）；
+//! ROCKETMQ 分支为 `RocketMQSerializable#rocketMQProtocolEncode` 二进制头）：
 //!
 //! ```text
 //! [4B 总长 = 4 + headerLen + bodyLen（不含本字段自身，整帧 = 总长 + 4）]
