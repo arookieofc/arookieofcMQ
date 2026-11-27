@@ -1232,10 +1232,15 @@ impl CommitLog {
             message_sys_flag::get_transaction_value(inner.message_ext.sys_flag);
         // Java: 事务半消息改写。Java 原生链路是 SendMessageProcessor 按
         // `TRAN_MSG` 属性路由 → `prepareMessage` → bridge 内显式
-        // `parseHalfMessageInner`；CommitLog 本体不做改写。此处为直接
-        // `put_message` 的事务消息保留同一语义：`TRAN_MSG=true` 且尚未进
-        // half topic 即改写（half-topic 守卫保证 bridge 已改写过的幂等，
-        // 不会覆盖 REAL_TOPIC/REAL_QID）。
+        // `parseHalfMessageInner`；CommitLog 本体不做改写（CommitLog.java:590-623，
+        // tag 42df791 仅 delay 改写，无 TRAN_MSG 属性检查）。此处为直接
+        // `put_message` 的事务消息保留同一语义：`TRAN_MSG=true` + sysFlag
+        // PREPARED 位且尚未进 half topic 即改写（half-topic 守卫保证 bridge
+        // 已改写过的幂等，不会覆盖 REAL_TOPIC/REAL_QID）。
+        // REPLY-01（ReplyMessageProcessor.java:133-150，tag 42df791 直接
+        // putMessage、无 TRAN_MSG 分支）：324/325 带 TRAN_MSG 属性但 sysFlag
+        // 干净时须普通存储，故此处须同时校验 PREPARED 位（属性单触发不改写，
+        // 与 Java CommitLog 无属性改写一致）。
         // 不变量：commit 终态消息由调用方清除 TRAN_MSG（EndTransaction
         // 136 行），故此处不会误伤 COMMIT 消息。
         let is_trans_half = inner
@@ -1245,6 +1250,7 @@ impl CommitLog {
             .get(message_const::PROPERTY_TRANSACTION_PREPARED)
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
+            && tran_type == message_sys_flag::TRANSACTION_PREPARED_TYPE
             && inner.message_ext.message.topic
                 != super::transaction::build_half_topic();
         if is_trans_half {

@@ -10,11 +10,14 @@ pub mod admin_processor;
 pub mod broker2client;
 pub mod check_service;
 pub mod client_manager;
+pub mod controller;
+pub mod hooks;
 pub mod in_process;
 pub mod outer_api;
 pub mod processor;
 pub mod query_processor;
 pub mod slave_sync;
+pub mod startup;
 
 pub use broker2client::*;
 pub use check_service::*;

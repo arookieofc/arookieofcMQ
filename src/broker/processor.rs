@@ -33,6 +33,7 @@ use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::broker::hooks;
 use crate::common::message::{
     message_const, message_sys_flag, MessageDecoder, MessageExt, MessageExtBrokerInner,
 };
@@ -153,6 +154,20 @@ static START_ACCEPT_SEND_REQUEST_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
 /// `this.random.nextInt(writeQueueNums)`；std-only 用 xorshift64* 自举，
 /// 值域分布等价、字节序列不必与 JDK Random 一致，见 deviations）。
 static SEND_RANDOM_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+/// 对齐 `BrokerConfig#commercialBaseCount`（BrokerConfig.java:109-112 行，
+/// 默认 1）—— send（SendMessageProcessor.java:551、563 行）/ pull
+///（PullMessageProcessor.java:339 行）commercial 配额的 `* base` 乘子。
+static COMMERCIAL_BASE_COUNT: AtomicI32 = AtomicI32::new(1);
+/// 对齐 `BrokerConfig#traceOn`（默认 true）—— `preSend`
+///（SendMessageProcessor.java:688-689 行）`PROPERTY_TRACE_SWITCH` 置位源。
+static TRACE_ON: AtomicBool = AtomicBool::new(true);
+
+/// `getBrokerAddr()`（BrokerController.java:848-850 行
+/// `brokerIP1 + ":" + listenPort`）的发送侧 stand-in：本文件无
+/// BrokerController，按 `store_host_v4` 同源取值（127.0.0.1:10911）。
+fn broker_addr() -> String {
+    store_host_v4().to_string()
+}
 
 /// 回执推送钩子 —— Java `ReplyMessageProcessor#requestReplyMessage` 落盘成功后，
 /// 按 `PROPERTY_REPLY_TO_CLIENT` 找 producer channel、经 326
@@ -825,7 +840,14 @@ fn pre_send(
         message_const::PROPERTY_MSG_REGION,
         mix_all::DEFAULT_TRACE_REGION_ID,
     );
-    response.set_ext_field(message_const::PROPERTY_TRACE_SWITCH, "true");
+    response.set_ext_field(
+        message_const::PROPERTY_TRACE_SWITCH,
+        if TRACE_ON.load(Ordering::Relaxed) {
+            "true"
+        } else {
+            "false"
+        },
+    );
     let start_timestamp = START_ACCEPT_SEND_REQUEST_TIMESTAMP.load(Ordering::Relaxed);
     if crate::common::message::now_millis() < start_timestamp {
         response.code = ResponseCode::SystemError as i32;
@@ -964,15 +986,52 @@ pub fn send_message_processor(
     if request.code == RequestCode::ConsumerSendMsgBack as i32 {
         return consumer_send_msg_back(ctx, request);
     }
-    let header = parse_send_header(request);
+    let mut header = parse_send_header(request);
+    // Java: asyncProcessRequest 99-100 行 —— `buildMsgContext` +
+    // `executeSendMessageHookBefore` 在 preSend/队列分配之前（单/批共享同一
+    // context；无钩子时 build 返回 null，此处 `None` 等价）。回写后的属性串
+    // 即后续落盘解析源（`requestHeader.setProperties(...)`）。
+    let mqtrace = if hooks::has_send_message_hooks() {
+        let injected = hooks::inject_trace_region(
+            &header.properties,
+            mix_all::DEFAULT_TRACE_REGION_ID,
+            TRACE_ON.load(Ordering::Relaxed),
+        );
+        let body_len = request.body.as_ref().map(Vec::len).unwrap_or(0);
+        let addr = broker_addr();
+        let mut context = hooks::build_send_message_context(
+            &header.producer_group,
+            &header.topic,
+            &injected,
+            header.born_timestamp,
+            &addr,
+            "",
+            mix_all::DEFAULT_TRACE_REGION_ID,
+        );
+        header.properties = hooks::execute_send_message_hook_before(
+            &mut context,
+            &header.producer_group,
+            &header.topic,
+            header.queue_id,
+            body_len,
+            &injected,
+            "",
+            &addr,
+        );
+        Some(context)
+    } else {
+        None
+    };
     let (response, topic_config) = pre_send(request, &header);
     let Some(topic_config) = topic_config else {
         return response;
     };
     if header.is_batch || request.code == RequestCode::SendBatchMessage as i32 {
-        return send_batch_message(ctx, request, &header, response, topic_config);
+        let (resp, _) = send_batch_message(ctx, request, &header, response, topic_config, mqtrace);
+        return resp;
     }
-    let response = send_single_message(ctx, request, &header, response, topic_config);
+    let (response, mqtrace) =
+        send_single_message(ctx, request, &header, response, topic_config, mqtrace);
     // 324/325 落盘成功后经 326 推回请求方（Java: ReplyMessageProcessor#
     // requestReplyMessage 的后半段；此处 channel-less，经钩子交付）。
     if (request.code == RequestCode::SendReplyMessage as i32
@@ -980,6 +1039,25 @@ pub fn send_message_processor(
         && response.code == ResponseCode::Success as i32
     {
         push_reply_message(request, &header, &response);
+        // QUIRK（4.9.2 唯一 After 分发点：ReplyMessageProcessor.java:71）——
+        // 普通发送只填充 commercial（`handlePutMessageResultFuture`），After
+        // 仅 reply 路径分发。
+        if let Some(mut context) = mqtrace {
+            let queue_id = response
+                .get_ext_field("queueId")
+                .and_then(|s| s.parse::<i32>().ok());
+            let queue_offset = response
+                .get_ext_field("queueOffset")
+                .and_then(|s| s.parse::<i64>().ok());
+            hooks::execute_send_message_hook_after(
+                &mut context,
+                response.get_ext_field("msgId"),
+                queue_id,
+                queue_offset,
+                response.code,
+                response.remark.as_deref(),
+            );
+        }
     }
     response
 }
@@ -1023,26 +1101,82 @@ fn push_reply_message(
     hook(push);
 }
 
-/// 对齐 asyncSendMessage（SendMessageProcessor.java:265-328 行）：
+/// commercial 填充（SendMessageProcessor.java:545-571 行
+/// `handlePutMessageResultFuture` 的 `hasSendMessageHook` 两分支）——成功
+/// `ceil(wroteBytes/64K)*base` SEND_SUCCESS（:551-556），失败
+/// `ceil(body/64K)` SEND_FAILURE（:563-568，无 `* base`）；owner 取请求
+/// `Owner` 扩展字段（:525）。单/批（含事务 prepare）共享同一填充，
+/// 与 Java 共用 `handlePutMessageResultFuture` 同构。
+fn fill_mqtrace_commercial(
+    request: &RemotingCommand,
+    response: &RemotingCommand,
+    wrote_bytes: Option<i32>,
+    mqtrace: &mut Option<hooks::SendMessageContext>,
+) {
+    let Some(context) = mqtrace else {
+        return;
+    };
+    let owner = request.get_ext_field(hooks::COMMERCIAL_OWNER);
+    if response.code == ResponseCode::Success as i32 {
+        hooks::fill_send_success_commercial(
+            context,
+            wrote_bytes.unwrap_or(0),
+            COMMERCIAL_BASE_COUNT.load(Ordering::Relaxed),
+            owner,
+        );
+    } else {
+        hooks::fill_send_failure_commercial(
+            context,
+            request.body.as_ref().map(Vec::len).unwrap_or(0),
+            owner,
+        );
+    }
+}
+
+/// 对齐 asyncSendMessage（SendMessageProcessor.java:265-328 行，tag 42df791）：
 /// queueId<0 随机分配（:277-283）→ handleRetryAndDLQ（:290）→ WAIT 剔除
 /// （:292-300，省 ~9 字节落盘）→ TRAN_MSG 走事务 prepare（:312-324）→
 /// putMessage + handlePutMessageResult。
+/// REPLY-01 例外（ReplyMessageProcessor.java:124-153 processReplyMessageRequest，
+/// tag 42df791）：324/325 直接 build + push + 条件存储（:133-150），全程无
+/// handleRetryAndDLQ、无 TRAN_MSG 事务分支（对比 SendMessageProcessor.java:290 / :312-324）。
+/// 故 324/325 在此跳过重试/DLQ 改写与事务 prepare，直存原 topic。
+/// `mqtrace` 为分发层 Before 产物（`None` = 无钩子时 Java null）；落盘后就地
+/// commercial 填充并随响应返回（reply 路径由分发层取走做 After 分发）。
 fn send_single_message(
     ctx: &BrokerRequestContext,
     request: &RemotingCommand,
     header: &SendMessageHeader,
     mut response: RemotingCommand,
     topic_config: TopicConfig,
-) -> RemotingCommand {
+    mut mqtrace: Option<hooks::SendMessageContext>,
+) -> (RemotingCommand, Option<hooks::SendMessageContext>) {
     let mut queue_id = header.queue_id;
     if queue_id < 0 {
         // Java: `queueId = randomQueueId(topicConfig.getWriteQueueNums())`（:281）。
         // 偏差：writeQueueNums=0 时 Java 抛 ArithmeticException，此处落 0 队列。
         queue_id = random_queue_id(topic_config.write_queue_nums.max(1));
     }
-    let Some(target) = handle_retry_and_dlq(header, &mut response, topic_config, queue_id)
-    else {
-        return response;
+    // REPLY-01（ReplyMessageProcessor.java:133-150，tag 42df791 无
+    // handleRetryAndDLQ、无 TRAN_MSG 分支）：324/325 跳过重试/DLQ 改写，
+    // 直存原 topic（sysFlag 仅 MultiTag OR，与 :133-150 的直接 build 同构）。
+    let is_reply = request.code == RequestCode::SendReplyMessage as i32
+        || request.code == RequestCode::SendReplyMessageV2 as i32;
+    let Some(target) = (if is_reply {
+        let mut sys_flag = header.sys_flag;
+        if topic_config.filter_type == TopicFilterType::MultiTag {
+            sys_flag |= message_sys_flag::MULTI_TAGS_FLAG;
+        }
+        Some(RetryDlqTarget {
+            topic: header.topic.clone(),
+            queue_id,
+            delay_level: None,
+            sys_flag,
+        })
+    } else {
+        handle_retry_and_dlq(header, &mut response, topic_config, queue_id)
+    }) else {
+        return (response, mqtrace);
     };
 
     // Java: origProps 解析（MessageDecoder.string2messageProperties）+ CLUSTER
@@ -1091,7 +1225,9 @@ fn send_single_message(
         .get(message_const::PROPERTY_TRANSACTION_PREPARED)
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    if is_transaction {
+    // REPLY-01：324/325 无 TRAN_MSG 分支（ReplyMessageProcessor.java:133-150
+    // 直接 putMessage），TRAN_MSG 属性 + 干净 sysFlag 也按普通消息直存。
+    if is_transaction && !is_reply {
         if ctx.reject_transaction_message {
             // Java 316-322 行原文 remark。
             response.code = ResponseCode::NoPermission as i32;
@@ -1099,7 +1235,7 @@ fn send_single_message(
                 "the broker[{}] sending transaction message is forbidden",
                 broker_name()
             ));
-            return response;
+            return (response, mqtrace);
         }
         // Java: `getTransactionalMessageService().asyncPrepareMessage`（:324）。
         let svc = TransactionalMessageService::new(ctx.message_store.clone(), broker_name());
@@ -1107,7 +1243,8 @@ fn send_single_message(
         let msg_id =
             MessageDecoder::create_message_id(&SocketAddr::V4(store_host_v4()), result.wrote_offset);
         apply_put_message_result(&mut response, &result, target.queue_id, &msg_id, result.queue_offset);
-        return response;
+        fill_mqtrace_commercial(request, &response, Some(result.wrote_bytes), &mut mqtrace);
+        return (response, mqtrace);
     }
     // Java: `this.brokerController.getMessageStore().putMessage(msgInner)`（:326）。
     let result = ctx.message_store.put_message(&mut inner);
@@ -1120,7 +1257,8 @@ fn send_single_message(
     let msg_id =
         MessageDecoder::create_message_id(&SocketAddr::V4(store_host_v4()), result.wrote_offset);
     apply_put_message_result(&mut response, &result, target.queue_id, &msg_id, result.queue_offset);
-    response
+    fill_mqtrace_commercial(request, &response, Some(result.wrote_bytes), &mut mqtrace);
+    (response, mqtrace)
 }
 
 /// 对齐 asyncConsumerSendMsgBack（SendMessageProcessor.java:115-262 行）：
@@ -1136,6 +1274,29 @@ fn consumer_send_msg_back(
 ) -> RemotingCommand {
     let mut response = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
     let group = request.get_ext_field("group").unwrap_or("").to_string();
+    // Java: SendMessageProcessor.java:121-123 —— sendBack consume-after 位于
+    // 订阅组查找之前：`hasConsumeMessageHook() && !isBlank(originMsgId)` 时按
+    // `originTopic` 组装 `SEND_BACK × 1` 上下文（668-679 行）并分发 After。
+    // 偏差：本机此前未解析 `originTopic` 扩展字段，此处补齐（缺省 ""）。
+    let origin_topic = request
+        .get_ext_field("originTopic")
+        .unwrap_or("")
+        .to_string();
+    if hooks::has_consume_message_hooks()
+        && !request
+            .get_ext_field("originMsgId")
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+    {
+        let mut back_context = hooks::build_sendback_consume_context(
+            &hooks::get_namespace_from_resource(&group),
+            &group,
+            &origin_topic,
+            request.get_ext_field(hooks::COMMERCIAL_OWNER),
+        );
+        hooks::execute_consume_message_hook_after(&mut back_context);
+    }
     let offset: i64 = request
         .get_ext_field("offset")
         .and_then(|s| s.parse().ok())
@@ -1332,10 +1493,14 @@ fn split_batch_body(body: &[u8]) -> Result<Vec<ClientBatchItem>, ()> {
     Ok(items)
 }
 
-/// 对齐 asyncSendBatchMessage（SendMessageProcessor.java:575-620 行）：
-/// topic 超长（:581-585）→ 事务/delay/TRAN_MSG 拒绝（:588-604，
-/// 对应 asyncPutMessages 738-743 行的 MESSAGE_ILLEGAL）→ 解帧经
-/// `put_messages` 原子落盘（Java 同批一次 put，失败整批丢弃；
+/// 对齐 asyncSendBatchMessage（SendMessageProcessor.java:575-620 行，tag
+/// 42df791）：仅 topic 超长拒收（:593-596）；Java 批量路径无任何基于属性的
+/// 事务/delay 拒绝，拒绝只在 store 层 CommitLog.java:736-742（tranType !=
+/// NOT_TYPE → MESSAGE_ILLEGAL :738-739；delayTimeLevel FIELD > 0 →
+/// MESSAGE_ILLEGAL :741-742）。broker 自建批 delayTimeLevel 恒 0，故
+/// sysFlag=0 批即使带 DELAY/TRAN_MSG 头属性也照常存储 —— 此处不做处理器层
+/// 预检，完全交由 `put_messages`（CommitLog 对齐层）判定。
+/// 解帧经 `put_messages` 原子落盘（Java 同批一次 put，失败整批丢弃；
 /// CommitLog.java:730-846）→ handlePutMessageResult。
 /// 逐条 FLAG/属性由客户端批体透传（`item_flags`/`item_properties`；
 /// 对齐 `MessageExtEncoder#encode(batch)` 1608-1609/1615-1618 行读、
@@ -1346,7 +1511,8 @@ fn send_batch_message(
     header: &SendMessageHeader,
     mut response: RemotingCommand,
     topic_config: TopicConfig,
-) -> RemotingCommand {
+    mut mqtrace: Option<hooks::SendMessageContext>,
+) -> (RemotingCommand, Option<hooks::SendMessageContext>) {
     let mut queue_id = header.queue_id;
     if queue_id < 0 {
         queue_id = random_queue_id(topic_config.write_queue_nums.max(1));
@@ -1357,34 +1523,22 @@ fn send_batch_message(
             "message topic length too long {}",
             header.topic.encode_utf16().count()
         ));
-        return response;
+        return (response, mqtrace);
     }
     let batch_props: HashMap<String, String> =
         parse_property_string(&header.properties).into_iter().collect();
-    let transaction_value = message_sys_flag::get_transaction_value(header.sys_flag);
-    let delay_level: i32 = batch_props
-        .get(message_const::PROPERTY_DELAY_TIME_LEVEL)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let has_trans_prop = batch_props
-        .get(message_const::PROPERTY_TRANSACTION_PREPARED)
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if transaction_value != message_sys_flag::TRANSACTION_NOT_TYPE
-        || delay_level > 0
-        || has_trans_prop
-    {
-        response.code = ResponseCode::MessageIllegal as i32;
-        response.remark = Some(PUT_MESSAGE_ILLEGAL_REMARK.to_string());
-        return response;
-    }
+    // BATCH-01（tag 42df791）：Java asyncSendBatchMessage 无处理器层
+    // 事务/delay 预检（仅 :593-596 topic 超长分支），拒绝语义归
+    // CommitLog.asyncPutMessages :736-742（sysFlag tranType + FIELD
+    // delayTimeLevel；本机 `put_messages` 已同构实现）。故此处不按头属性
+    // DELAY/TRAN_MSG 拒收；sysFlag 非 NOT_TYPE 批仍由 store 层判 MESSAGE_ILLEGAL。
     let body = request.body.clone().unwrap_or_default();
     let items = match split_batch_body(&body) {
         Ok(items) if !items.is_empty() => items,
         _ => {
             response.code = ResponseCode::MessageIllegal as i32;
             response.remark = Some("batch message body is illegal".to_string());
-            return response;
+            return (response, mqtrace);
         }
     };
     let mut sys_flag = header.sys_flag;
@@ -1421,17 +1575,23 @@ fn send_batch_message(
     };
     let result = ctx.message_store.put_messages(&mut batch);
     ctx.message_store.dispatch_commit_log();
+    // Java: 批路径同样经 `handlePutMessageResultFuture`（575-620 行尾）——
+    // commercial 填充与单条同分支，After 永不分发（批无 reply 形态）。
     if result.status != PutMessageStatus::Ok {
         let queue_offset = result.queue_offset;
+        let wrote = result.wrote_bytes;
         apply_put_message_result(&mut response, &result, queue_id, "", queue_offset);
-        return response;
+        fill_mqtrace_commercial(request, &response, Some(wrote), &mut mqtrace);
+        return (response, mqtrace);
     }
     let msg_id = result.msg_id.clone();
     let queue_offset = result.queue_offset;
+    let wrote = result.wrote_bytes;
     apply_put_message_result(&mut response, &result, queue_id, &msg_id, queue_offset);
+    fill_mqtrace_commercial(request, &response, Some(wrote), &mut mqtrace);
     // B1c：新消息到达唤醒长轮询（PullRequestHoldService#notifyMessageArriving）。
     notify_message_arriving(ctx, &header.topic, queue_id);
-    response
+    (response, mqtrace)
 }
 
 /// handlePutMessageResult 的 MESSAGE_ILLEGAL 通用 remark
@@ -1471,6 +1631,13 @@ fn put_message_status_name(status: &PutMessageStatus) -> &'static str {
 /// full, ... diskUtil ..."）→ OS_PAGECACHE_BUSY（:553-562，SYSTEM_ERROR +
 /// "[PC_SYNCHRONIZED]broker busy, start flow control for a while"）→
 /// UNKNOWN_ERROR（:563-572，SYSTEM_ERROR + "UNKNOWN_ERROR"）。
+/// 响应头字段核对（含 `transactionId` 验证）：`SendMessageResponseHeader`
+/// 声明 `transactionId`（`SendMessageResponseHeader.java:34`，getter/setter
+/// 64-69 行），但 4.9.2 发送路径仅回填三字段（SendMessageProcessor.java:540-542
+/// `setMsgId/setQueueId/setQueueOffset`；reply 路径 289-291 行同）；全仓唯一
+/// `setTransactionId` 在 broker 侧是 `EndTransactionProcessor.java:206`
+///（回查/结束事务，与发送响应无关）。故此处不写 `transactionId` 扩展字段，
+/// 与 tag 行为一致（客户端 `MQClientAPIImpl.java:694` 读到 null 即 4.9.2 原貌）。
 fn apply_put_message_result(
     response: &mut RemotingCommand,
     result: &PutMessageResult,
@@ -1550,6 +1717,9 @@ fn reset_send_state_for_test() {
     AUTO_CREATE_SUBSCRIPTION_GROUP.store(true, Ordering::Relaxed);
     START_ACCEPT_SEND_REQUEST_TIMESTAMP.store(0, Ordering::Relaxed);
     SEND_RANDOM_STATE.store(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    COMMERCIAL_BASE_COUNT.store(1, Ordering::Relaxed);
+    TRACE_ON.store(true, Ordering::Relaxed);
+    hooks::clear_hooks_for_test();
     *REPLY_PUSH_HOOK.lock().unwrap() = None;
     // 拉取守卫任务新增态（BrokerRole / slave 读开关 / slave 纠偏检查开关）。
     BROKER_ROLE.store(BrokerRole::AsyncMaster as i32, Ordering::Relaxed);
@@ -1645,6 +1815,18 @@ fn set_short_polling_for_test(v: i64) {
 #[cfg(test)]
 fn set_hold_timer_enabled_for_test(v: bool) {
     HOLD_TIMER_ENABLED.store(v, Ordering::Relaxed);
+}
+
+/// C6：commercial 配额乘子覆写（`BrokerConfig#commercialBaseCount` stand-in）。
+#[cfg(test)]
+fn set_commercial_base_count_for_test(v: i32) {
+    COMMERCIAL_BASE_COUNT.store(v, Ordering::Relaxed);
+}
+
+/// C6：trace 开关覆写（`BrokerConfig#traceOn` stand-in）。
+#[cfg(test)]
+fn set_trace_on_for_test(v: bool) {
+    TRACE_ON.store(v, Ordering::Relaxed);
 }
 
 /// B1c：注册服务端消费订阅快照（无订阅标志路径 174-220 行的
@@ -2160,6 +2342,25 @@ fn pull_message_processor_with_suspend(
                 result.min_offset,
                 pull_remote_addr_for_log(request)
             );
+        }
+    }
+
+    // Java 329-368 行：拉取 consume-hook（方法虽名 Before，实位于 getMessage
+    // 之后、code 映射之后：`hasConsumeMessageHook` → 按响应码填 commercial
+    //（335-361 行：SUCCESS→RCV_SUCCESS，NOT_FOUND 非挂起重查→RCV_EPOLLS，
+    // RETRY_IMMEDIATELY/OFFSET_MOVED→RCV_EPOLLS）→ 分发 Before）。
+    if hooks::has_consume_message_hooks() {
+        if let Some(mut pull_context) = hooks::build_pull_consume_context(
+            consumer_group,
+            topic,
+            queue_id,
+            request.get_ext_field(hooks::COMMERCIAL_OWNER),
+            resp.code,
+            result.buffer_total_size,
+            COMMERCIAL_BASE_COUNT.load(Ordering::Relaxed),
+            broker_allow_suspend,
+        ) {
+            hooks::execute_consume_message_hook_before(&mut pull_context);
         }
     }
 
@@ -3432,6 +3633,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// REPLY-01 回归（ReplyMessageProcessor.java:124-153 无 handleRetryAndDLQ，
+    /// tag 42df791）：324 + %RETRY% topic + reconsumeTimes>=max → 原样存回
+    /// retry topic，不转 DLQ（对比 SendMessageProcessor.java:343-386）。
+    #[test]
+    fn reply_retry_topic_skips_dlq_reroute() {
+        let (ctx, dir) = ctx("reply_retry_nodlq");
+        let mut req = send_request_with_code(RequestCode::SendReplyMessage, "%RETRY%RG", 0, b"retry-reply");
+        req.set_ext_field("reconsumeTimes", "16");
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        let got = ctx.message_store.get_message("%RETRY%RG", 0, 0, 10).expect("store readable in test");
+        assert_eq!(got.msg_found_list.len(), 1);
+        assert_eq!(got.msg_found_list[0].message.body, b"retry-reply");
+        let dlq = ctx.message_store.get_message("%DLQ%RG", 0, 0, 10).expect("store readable in test");
+        assert_eq!(dlq.msg_found_list.len(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// REPLY-01 回归（ReplyMessageProcessor.java:133-150 直接 putMessage，
+    /// tag 42df791 无 TRAN_MSG 事务分支）：324 + TRAN_MSG 属性 + 干净 sysFlag →
+    /// 普通存储（原 topic），不进 half topic / 不走事务 prepare。
+    #[test]
+    fn reply_trans_prop_with_clean_sysflag_stores_ordinary() {
+        let (ctx, dir) = ctx("reply_txn_plain");
+        let mut req = send_request_with_code(RequestCode::SendReplyMessage, "ReplyTxnT", 0, b"reply-txn");
+        req.set_ext_field("properties", "TRAN_MSG\u{1}true");
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        let got = ctx.message_store.get_message("ReplyTxnT", 0, 0, 10).expect("store readable in test");
+        assert_eq!(got.msg_found_list.len(), 1);
+        assert_eq!(got.msg_found_list[0].message.body, b"reply-txn");
+        let half = ctx.message_store.get_message("RMQ_SYS_TRANS_HALF_TOPIC", 0, 0, 10).expect("store readable in test");
+        assert_eq!(half.msg_found_list.len(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// V2 短字段头归一化（SendMessageRequestHeaderV2 57-72 行 a→…→m）。
     #[test]
     fn send_v2_short_fields_normalized() {
@@ -3714,26 +3951,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// 批量拒绝事务/delay（asyncPutMessages 738-743 行 → MESSAGE_ILLEGAL）。
+    /// 批量拒绝语义（CommitLog.asyncPutMessages :736-742，tag 42df791）：
+    /// 仅 sysFlag tranType（FIELD）由 store 层判 MESSAGE_ILLEGAL；头属性
+    /// DELAY/TRAN_MSG 在 sysFlag=0 时不拒收（Java asyncSendBatchMessage
+    /// :575-620 无处理器层预检，broker 自建批 delayTimeLevel 恒 0）。
     #[test]
     fn batch_transaction_and_delay_rejected() {
+        use crate::common::message::message_sys_flag;
         let (ctx, dir) = ctx("batch_reject");
         let illegal = "the message is illegal, maybe msg body or properties length not matched. msg body length limit 128k, msg properties length limit 32k.";
-        let mut trans =
-            send_request_with_code(RequestCode::SendBatchMessage, "BatchT", 0, b"\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
-        trans.set_ext_field("properties", "TRAN_MSG\u{1}true");
+        // sysFlag PREPARED 位 → store 层 :738-739 拒收（即使无 TRAN_MSG 属性）。
+        let mut trans = send_request_with_code(RequestCode::SendBatchMessage, "BatchT", 0, &encode_client_batch_item(0, b"x", ""));
+        trans.set_ext_field(
+            "sysFlag",
+            &message_sys_flag::TRANSACTION_PREPARED_TYPE.to_string(),
+        );
         let r1 = send_message_processor(&ctx, &trans);
         assert_eq!(r1.code, ResponseCode::MessageIllegal as i32);
         assert_eq!(r1.remark.as_deref(), Some(illegal));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        let mut delay = send_request_with_code(RequestCode::SendBatchMessage, "BatchT", 0, b"");
-        delay.set_ext_field("properties", "DELAY\u{1}3");
-        // 空 body 先触发解帧分支同样为 MESSAGE_ILLEGAL；补一条合法帧再验 delay 分支
-        let frame = encode_client_batch_item(0, b"x", "");
-        delay.body = Some(frame);
-        let r2 = send_message_processor(&ctx, &delay);
-        assert_eq!(r2.code, ResponseCode::MessageIllegal as i32);
-        assert_eq!(r2.remark.as_deref(), Some(illegal));
+    /// BATCH-01 回归（SendMessageProcessor.java:575-620 + CommitLog.java:736-742，
+    /// tag 42df791）：sysFlag=0 批带 DELAY 头属性 + 合法体 → SUCCESS 且落盘
+    /// （处理器层不按属性预检；批 delayTimeLevel FIELD 恒 0，store 不拒收）。
+    #[test]
+    fn batch_delay_property_with_clean_sysflag_accepted() {
+        let (ctx, dir) = ctx("batch_delay_ok");
+        let mut body = encode_client_batch_item(0, b"b1", "");
+        body.extend_from_slice(&encode_client_batch_item(0, b"b2", ""));
+        let mut req = send_request_with_code(RequestCode::SendBatchMessage, "BatchT", 0, &body);
+        req.set_ext_field("properties", "DELAY\u{1}3");
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        let got = ctx.message_store.get_message("BatchT", 0, 0, 10).expect("store readable in test");
+        assert_eq!(got.msg_found_list.len(), 2);
+        assert_eq!(got.msg_found_list[0].message.body, b"b1");
+        assert_eq!(got.msg_found_list[1].message.body, b"b2");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// BATCH-01 回归：sysFlag=0 批带 TRAN_MSG 头属性 → 同样 SUCCESS 且落盘
+    /// （Java 批量路径无 TRAN_MSG 事务分支；store 只看 sysFlag tranType）。
+    #[test]
+    fn batch_trans_prop_with_clean_sysflag_accepted() {
+        let (ctx, dir) = ctx("batch_trans_ok");
+        let body = encode_client_batch_item(0, b"tx", "");
+        let mut req = send_request_with_code(RequestCode::SendBatchMessage, "BatchT", 0, &body);
+        req.set_ext_field("properties", "TRAN_MSG\u{1}true");
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        let got = ctx.message_store.get_message("BatchT", 0, 0, 10).expect("store readable in test");
+        assert_eq!(got.msg_found_list.len(), 1);
+        assert_eq!(got.msg_found_list[0].message.body, b"tx");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4511,6 +4781,287 @@ mod tests {
         let other = RemotingCommand::create_request(RequestCode::SendMessage);
         let resp = query_message_processor(&ctx, &other);
         assert_eq!(resp.code, ResponseCode::RequestCodeNotSupported as i32);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- C6：hook 接线（send Before/After + sendback/pull consume + commercial）----
+
+    struct C6SendHook {
+        before: Arc<Mutex<Vec<hooks::SendMessageContext>>>,
+        after: Arc<Mutex<Vec<hooks::SendMessageContext>>>,
+        rewrite_props: Option<String>,
+    }
+
+    impl hooks::SendMessageHook for C6SendHook {
+        fn hook_name(&self) -> &str {
+            "c6-recording-send"
+        }
+        fn send_message_before(&self, context: &mut hooks::SendMessageContext) {
+            if self.rewrite_props.is_some() {
+                // 钩子改写即回写源（Java `requestHeader.setProperties(...)`）：
+                // 此处追加而非覆盖，保留 build 阶段注入的 MSG_REGION/TRACE_SWITCH。
+                context.msg_props = format!("{}\u{0002}HOOKED\u{0001}1", context.msg_props);
+            }
+            self.before.lock().unwrap().push(context.clone());
+        }
+        fn send_message_after(&self, context: &mut hooks::SendMessageContext) {
+            self.after.lock().unwrap().push(context.clone());
+        }
+    }
+
+    struct C6ConsumeHook {
+        before: Arc<Mutex<Vec<hooks::ConsumeMessageContext>>>,
+        after: Arc<Mutex<Vec<hooks::ConsumeMessageContext>>>,
+    }
+
+    impl hooks::ConsumeMessageHook for C6ConsumeHook {
+        fn hook_name(&self) -> &str {
+            "c6-recording-consume"
+        }
+        fn consume_message_before(&self, context: &mut hooks::ConsumeMessageContext) {
+            self.before.lock().unwrap().push(context.clone());
+        }
+        fn consume_message_after(&self, context: &mut hooks::ConsumeMessageContext) {
+            self.after.lock().unwrap().push(context.clone());
+        }
+    }
+
+    /// 单条 Before（asyncProcessRequest 99-100 行）：字段刷新 + 属性回写落盘；
+    /// 普通路径 After 永不分发（ReplyMessageProcessor:71 唯一调用点 quirk）。
+    #[test]
+    fn send_before_hook_fires_and_rewrites_props_no_after_on_plain_path() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("c6_before");
+        let before = Arc::new(Mutex::new(Vec::new()));
+        let after = Arc::new(Mutex::new(Vec::new()));
+        hooks::register_send_message_hook(Arc::new(C6SendHook {
+            before: Arc::clone(&before),
+            after: Arc::clone(&after),
+            rewrite_props: Some(format!("HOOKED\u{0001}1")),
+        }));
+        let resp = send_message_processor(&ctx, &send_request("HookT", 0, b"hook-body"));
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        let seen = before.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].producer_group, "PG_TEST");
+        assert_eq!(seen[0].topic, "HookT");
+        assert_eq!(seen[0].queue_id, Some(0));
+        assert_eq!(seen[0].body_length, "hook-body".len() as i32);
+        assert!(seen[0].msg_props.contains("MSG_REGION"));
+        // 回写属性随落盘（requestHeader.setProperties 等价）。
+        let got = ctx
+            .message_store
+            .get_message("HookT", 0, 0, 10)
+            .expect("store readable in test");
+        assert_eq!(
+            got.msg_found_list[0].message.properties.get("HOOKED"),
+            Some(&"1".to_string())
+        );
+        // 普通路径无 After。
+        assert!(after.lock().unwrap().is_empty());
+        // 响应无 transactionId（SendMessageProcessor 全文件仅三处 set*，
+        // 540-542 行 msgId/queueId/queueOffset；header 声明 64-69 行 getter
+        // 仅供客户端侧读取，broker 发送路径永不回填）。
+        assert!(resp.get_ext_field("transactionId").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 324 回执路径 After 分发（ReplyMessageProcessor.java:71）+ 成功 commercial
+    ///（SendMessageProcessor.java:551-556：ceil(wrote/64K)*base，SEND_SUCCESS）。
+    #[test]
+    fn send_reply_path_dispatches_after_with_success_commercial() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("c6_after");
+        set_commercial_base_count_for_test(2);
+        let before = Arc::new(Mutex::new(Vec::new()));
+        let after = Arc::new(Mutex::new(Vec::new()));
+        hooks::register_send_message_hook(Arc::new(C6SendHook {
+            before: Arc::clone(&before),
+            after: Arc::clone(&after),
+            rewrite_props: None,
+        }));
+        let req = send_request_with_code(RequestCode::SendReplyMessage, "ReplyHookT", 0, b"rh");
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        assert_eq!(before.lock().unwrap().len(), 1);
+        let done = after.lock().unwrap();
+        assert_eq!(done.len(), 1);
+        let msg_id = resp.get_ext_field("msgId").expect("msgId 回填");
+        assert_eq!(done[0].msg_id, msg_id);
+        assert_eq!(done[0].code, ResponseCode::Success as i32);
+        assert_eq!(
+            done[0].commercial_send_stats,
+            Some(hooks::CommercialSendStats::SendSuccess)
+        );
+        // 小消息 wrote<64K → ceil=1 × base 2。
+        assert_eq!(done[0].commercial_send_times, 2);
+        assert!(done[0].commercial_send_size > 0);
+        assert_eq!(done[0].commercial_owner, "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 批量 Before 与单条同位（asyncProcessRequest 99-100 行共享 context；
+    /// 批经 handlePutMessageResultFuture 同分支填充，After 永不分发）。
+    #[test]
+    fn send_batch_before_hook_parity_no_after() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("c6_batch_hook");
+        let before = Arc::new(Mutex::new(Vec::new()));
+        let after = Arc::new(Mutex::new(Vec::new()));
+        hooks::register_send_message_hook(Arc::new(C6SendHook {
+            before: Arc::clone(&before),
+            after: Arc::clone(&after),
+            rewrite_props: None,
+        }));
+        let mut body = encode_client_batch_item(0, b"cb1", "TAGS\u{1}TagA");
+        body.extend_from_slice(&encode_client_batch_item(0, b"cb2", "TAGS\u{1}TagA"));
+        let req = send_request_with_code(RequestCode::SendBatchMessage, "BatchHookT", 0, &body);
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        assert_eq!(before.lock().unwrap().len(), 1);
+        assert_eq!(before.lock().unwrap()[0].topic, "BatchHookT");
+        assert!(after.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// sendBack consume-after（SendMessageProcessor.java:121-123 + 668-679：
+    /// originMsgId 非空 + 有钩子 → SEND_BACK × 1 上下文，分发 After）。
+    #[test]
+    fn sendback_consume_after_fires_with_origin_msg_id() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("c6_sendback_hook");
+        register_subscription_group_for_test("GH", 1, 16);
+        assert_eq!(
+            send_message_processor(&ctx, &send_request("BackHookT", 0, b"sb")).code,
+            ResponseCode::Success as i32
+        );
+        let stored = ctx
+            .message_store
+            .get_message("BackHookT", 0, 0, 10)
+            .expect("store readable in test");
+        let offset = stored.msg_found_list[0].commit_log_offset;
+        let before = Arc::new(Mutex::new(Vec::new()));
+        let after = Arc::new(Mutex::new(Vec::new()));
+        hooks::register_consume_message_hook(Arc::new(C6ConsumeHook {
+            before: Arc::clone(&before),
+            after: Arc::clone(&after),
+        }));
+        let mut req = RemotingCommand::create_request(RequestCode::ConsumerSendMsgBack);
+        req.set_ext_field("group", "GH");
+        req.set_ext_field("offset", &offset.to_string());
+        req.set_ext_field("delayLevel", "0");
+        req.set_ext_field("originMsgId", "orig-1");
+        req.set_ext_field("originTopic", "BackHookT");
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        assert!(before.lock().unwrap().is_empty());
+        let done = after.lock().unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].consumer_group, "GH");
+        assert_eq!(done[0].topic, "BackHookT");
+        assert_eq!(
+            done[0].commercial_rcv_stats,
+            Some(hooks::CommercialRcvStats::SendBack)
+        );
+        assert_eq!(done[0].commercial_rcv_times, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// originMsgId 为空 → sendBack consume-after 不分发（121-122 行门控）。
+    #[test]
+    fn sendback_consume_after_skipped_without_origin_msg_id() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("c6_sendback_nohook");
+        register_subscription_group_for_test("GN", 1, 16);
+        assert_eq!(
+            send_message_processor(&ctx, &send_request("BackNoHookT", 0, b"sb")).code,
+            ResponseCode::Success as i32
+        );
+        let stored = ctx
+            .message_store
+            .get_message("BackNoHookT", 0, 0, 10)
+            .expect("store readable in test");
+        let offset = stored.msg_found_list[0].commit_log_offset;
+        let after = Arc::new(Mutex::new(Vec::new()));
+        hooks::register_consume_message_hook(Arc::new(C6ConsumeHook {
+            before: Arc::new(Mutex::new(Vec::new())),
+            after: Arc::clone(&after),
+        }));
+        let resp = send_message_processor(&ctx, &send_back_request("GN", offset, 0));
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        assert!(after.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 拉取 consume-before（PullMessageProcessor.java:329-368：取数后/code
+    /// 映射后分发；SUCCESS → RCV_SUCCESS × msgCount4Commercial）。
+    #[test]
+    fn pull_consume_before_fires_with_rcv_success() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("c6_pull_hook");
+        assert_eq!(
+            send_message_processor(&ctx, &send_request("PullHookT", 0, b"ph")).code,
+            ResponseCode::Success as i32
+        );
+        let before = Arc::new(Mutex::new(Vec::new()));
+        hooks::register_consume_message_hook(Arc::new(C6ConsumeHook {
+            before: Arc::clone(&before),
+            after: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let resp = pull_message_processor(&ctx, &pull_request("GPH", "PullHookT", 0, 0));
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        let seen = before.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].consumer_group, "GPH");
+        assert_eq!(seen[0].topic, "PullHookT");
+        assert_eq!(seen[0].queue_id, Some(0));
+        assert_eq!(
+            seen[0].commercial_rcv_stats,
+            Some(hooks::CommercialRcvStats::RcvSuccess)
+        );
+        assert_eq!(seen[0].commercial_rcv_times, 1);
+        assert!(seen[0].commercial_rcv_size > 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 拉取 NOT_FOUND + 首查（brokerAllowSuspend=true）→ commercial 留空仍分发
+    ///（PullMessageProcessor.java:344-348：`!brokerAllowSuspend` 门控跳过）；
+    /// 唤醒重查（allow=false）→ RCV_EPOLLS × 1。
+    #[test]
+    fn pull_consume_before_not_found_commercial_guard() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("c6_pull_epolls");
+        // 空队列：delay 消息落 SCHEDULE，原 topic 存在但空（沿既有口径）。
+        let mut dreq = send_request("EmptyHookT", 0, b"delayed");
+        dreq.set_ext_field("properties", "DELAY\u{0001}2");
+        assert_eq!(send_message_processor(&ctx, &dreq).code, ResponseCode::Success as i32);
+        let before = Arc::new(Mutex::new(Vec::new()));
+        hooks::register_consume_message_hook(Arc::new(C6ConsumeHook {
+            before: Arc::clone(&before),
+            after: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let resp = pull_message_processor(&ctx, &pull_request("GPE", "EmptyHookT", 0, 0));
+        assert_eq!(resp.code, ResponseCode::PullNotFound as i32);
+        {
+            let seen = before.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].commercial_rcv_stats, None);
+            assert_eq!(seen[0].commercial_rcv_times, 0);
+        }
+        // 唤醒重查路径（executeRequestWhenWakeup 经 with_suspend(..., false)）。
+        let resp2 = pull_message_processor_with_suspend(
+            &ctx,
+            &pull_request("GPE", "EmptyHookT", 0, 0),
+            false,
+        );
+        assert_eq!(resp2.code, ResponseCode::PullNotFound as i32);
+        let seen = before.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[1].commercial_rcv_stats,
+            Some(hooks::CommercialRcvStats::RcvEpolls)
+        );
+        assert_eq!(seen[1].commercial_rcv_times, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
