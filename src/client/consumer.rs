@@ -403,7 +403,7 @@ use std::time::{Duration, Instant};
 use crate::client::process_queue::{ProcessQueue, PULL_MAX_IDLE_TIME_MILLIS};
 use crate::client::rebalance::{
     AllocateAveragely, ConsumeFromWhere, DelayedPullRequest, MessageModel, MessageQueue,
-    PullRequest, PULL_TIME_DELAY_MILLS_WHEN_EXCEPTION,
+    PullRequest, SubscriptionData, PULL_TIME_DELAY_MILLS_WHEN_EXCEPTION,
     PULL_TIME_DELAY_MILLS_WHEN_FLOW_CONTROL,
 };
 
@@ -2722,5 +2722,1626 @@ mod consumer_runtime_tests {
         c.subscribe_with_type("T", "a > 5", "SQL92");
         assert!(c.subscription_for_pull("%RETRY%G-retry").is_none());
         assert!(c.subscription_for_pull("T").is_some());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave B7: DefaultMQPullConsumer —— 对齐
+// `org.apache.rocketmq.client.consumer.DefaultMQPullConsumer` /
+// `org.apache.rocketmq.client.impl.consumer.DefaultMQPullConsumerImpl` /
+// `org.apache.rocketmq.client.impl.consumer.PullAPIWrapper`
+// （canonical 4.9.2 tag；行号见各方法注释）。
+//
+// 4.9.2 拉面无 Pop/Lite（`DefaultLitePullConsumer` 系 5.x 产物，禁入）。
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.client.consumer.MessageSelector`
+/// （`client/.../consumer/MessageSelector.java`：`bySql`/`byTag`
+/// + `getExpressionType`/`getExpression`）。
+#[derive(Debug, Clone)]
+pub struct MessageSelector {
+    expression_type: String,
+    expression: String,
+}
+
+impl MessageSelector {
+    /// Java: `MessageSelector.bySql`（`ExpressionType.SQL92`）。
+    pub fn by_sql(sql: &str) -> Self {
+        Self {
+            expression_type: "SQL92".to_string(),
+            expression: sql.to_string(),
+        }
+    }
+
+    /// Java: `MessageSelector.byTag`（`ExpressionType.TAG`）。
+    pub fn by_tag(tag: &str) -> Self {
+        Self {
+            expression_type: "TAG".to_string(),
+            expression: tag.to_string(),
+        }
+    }
+
+    /// Java: `getExpressionType`。
+    pub fn expression_type(&self) -> &str {
+        &self.expression_type
+    }
+
+    /// Java: `getExpression`。
+    pub fn expression(&self) -> &str {
+        &self.expression
+    }
+}
+
+/// Java: `org.apache.rocketmq.client.impl.consumer.PullResultExt`
+/// （`client/.../impl/consumer/PullResultExt.java` 全文：`PullResult` +
+/// `suggestWhichBrokerId` + `messageBinary`）。
+///
+/// 偏差：本树拉取已是解码形态（`MQClientAPIImpl::pull_message` 复用解码，
+/// 不得另造第二套），故无 `messageBinary` 字段；`from_pull_result` 即
+/// Java `new PullResultExt(status, next, min, max, list, suggest, body)` 的
+/// 去二进制形态（`processPullResult` 末尾 `setMessageBinary(null)` 之后等价）。
+#[derive(Debug, Clone)]
+pub struct PullResultExt {
+    /// Java: 父类 `PullResult` 部分。
+    pub pull_result: PullResult,
+    /// Java: `suggestWhichBrokerId`（`pullFromWhichNodeTable` 更新源）。
+    pub suggest_which_broker_id: i64,
+}
+
+impl PullResultExt {
+    /// Java: `new PullResultExt(...)`（`brokerId = MixAll.MASTER_ID`
+    /// 为单机默认值，见 `MixAll.java`）。
+    pub fn from_pull_result(pull_result: PullResult, suggest_which_broker_id: i64) -> Self {
+        Self {
+            pull_result,
+            suggest_which_broker_id,
+        }
+    }
+
+    /// Java: `PullResult#getPullStatus`。
+    pub fn pull_status(&self) -> PullStatus {
+        self.pull_result.pull_status
+    }
+
+    /// Java: `PullResult#getNextBeginOffset`。
+    pub fn next_begin_offset(&self) -> i64 {
+        self.pull_result.next_begin_offset
+    }
+
+    /// Java: `PullResult#getMinOffset`。
+    pub fn min_offset(&self) -> i64 {
+        self.pull_result.min_offset
+    }
+
+    /// Java: `PullResult#getMaxOffset`。
+    pub fn max_offset(&self) -> i64 {
+        self.pull_result.max_offset
+    }
+
+    /// Java: `PullResult#getMsgFoundList`。
+    pub fn msg_found_list(&self) -> &[MessageExt] {
+        &self.pull_result.msg_found_list
+    }
+}
+
+/// Java: `org.apache.rocketmq.client.consumer.PullCallback`
+/// （`client/.../consumer/PullCallback.java`：`onSuccess`/`onException`）。
+///
+/// 先例：`SendCallback`（`mq_client_api.rs:1398-1402`）；错误通道收敛为
+/// `String`（与 `SendCallback::on_exception(String)` 同形）。
+pub trait PullCallback: Send + Sync {
+    /// Java: `onSuccess(PullResult)`。
+    fn on_success(&self, pull_result: PullResult);
+    /// Java: `onException(Throwable)`。
+    fn on_exception(&self, err: String);
+}
+
+/// Java: `org.apache.rocketmq.client.consumer.MessageQueueListener`
+/// （`client/.../consumer/MessageQueueListener.java`：
+/// `messageQueueChanged(topic, mqAll, mqDivided)`；`Set` 收敛为 `BTreeSet`）。
+pub type MessageQueueListener =
+    Arc<dyn Fn(&str, &BTreeSet<MessageQueue>, &BTreeSet<MessageQueue>) + Send + Sync>;
+
+// 偏差注记：`TopicMessageQueueChangeListener`（`client/.../consumer/
+// TopicMessageQueueChangeListener.java:onChanged`）在 4.9.2 tag 内仅被
+// LitePull 面引用（`DefaultLitePullConsumer.java` / `LitePullConsumer.java` /
+// `DefaultLitePullConsumerImpl.java`），`DefaultMQPullConsumer` 面无此监听器，
+// 故不接线。
+
+/// Java: `FilterAPI.buildSubscriptionData(topic, subExpression)`
+/// （`org.apache.rocketmq.common.filter.FilterAPI`；空/`"*"` 归一为全订阅）。
+pub fn build_subscription_data(topic: &str, sub_expression: &str) -> SubscriptionData {
+    let sub = {
+        let t = sub_expression.trim();
+        if t.is_empty() {
+            "*"
+        } else {
+            t
+        }
+    };
+    SubscriptionData {
+        topic: topic.to_string(),
+        sub_string: sub.to_string(),
+        expression_type: "TAG".to_string(),
+        sub_version: crate::client::process_queue::now_millis(),
+    }
+}
+
+/// Java: `DefaultMQPullConsumerImpl#getSubscriptionData(mq, MessageSelector)`
+/// （`DefaultMQPullConsumerImpl.java:214-227`）经
+/// `FilterAPI.build(topic, expression, expressionType)`。
+///
+/// 空表达式退化为全订阅 `"*"`/`TAG`（Java 空 SQL92 抛解析异常；进程内形态按
+/// 全订阅处理，见偏差注记）。
+pub fn build_subscription_data_with_selector(
+    topic: &str,
+    selector: &MessageSelector,
+) -> SubscriptionData {
+    if selector.expression.trim().is_empty() {
+        return build_subscription_data(topic, "*");
+    }
+    SubscriptionData {
+        topic: topic.to_string(),
+        sub_string: selector.expression.clone(),
+        expression_type: selector.expression_type.clone(),
+        sub_version: crate::client::process_queue::now_millis(),
+    }
+}
+
+/// Java: `SubscriptionData` → store `MessageFilter`（TAG 按 `||` 切分；
+/// SQL92 透传 broker，本树已有 `pull_sql92` 语义——服务端求值见
+/// `processor.rs`，store 层占位全过见 `MessageFilter::calc_bitmap_list_match`）。
+fn message_filter_for(
+    sub: &crate::client::rebalance::SubscriptionData,
+) -> Option<crate::store::default_message_store::MessageFilter> {
+    use crate::store::default_message_store::MessageFilter;
+    if sub.expression_type == "SQL92" {
+        if sub.sub_string.trim().is_empty() {
+            return None;
+        }
+        return Some(MessageFilter::sql92(&sub.sub_string));
+    }
+    if sub.sub_string.trim().is_empty() || sub.sub_string.trim() == "*" {
+        return None;
+    }
+    let tags: Vec<&str> = sub
+        .sub_string
+        .split("||")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tags.is_empty() {
+        return None;
+    }
+    Some(MessageFilter::tag(&sub.sub_string, &tags))
+}
+
+// ---------------------------------------------------------------------------
+// PullAPIWrapper —— 对齐 `org.apache.rocketmq.client.impl.consumer.PullAPIWrapper`
+// （`client/.../impl/consumer/PullAPIWrapper.java`）
+// ---------------------------------------------------------------------------
+
+/// Java: `PullAPIWrapper`（`PullAPIWrapper.java:52-68` 字段 + 构造）。
+pub struct PullAPIWrapper {
+    /// Java: `consumerGroup`。
+    consumer_group: String,
+    /// Java: `unitMode`。
+    unit_mode: AtomicBool,
+    /// Java: `pullFromWhichNodeTable`（`MessageQueue → brokerId`）。
+    pull_from_which_node_table: Mutex<HashMap<(String, i32), i64>>,
+    /// Java: `connectBrokerByUser`。
+    connect_broker_by_user: AtomicBool,
+    /// Java: `defaultBrokerId`（初值 `MixAll.MASTER_ID`）。
+    default_broker_id: AtomicI64,
+}
+
+impl PullAPIWrapper {
+    /// Java: `PullAPIWrapper(mQClientFactory, consumerGroup, unitMode)`
+    /// （`PullAPIWrapper.java:64-68`；`mQClientFactory` 为网络句柄，
+    /// std-only 内核经 `PullKernelFn` 注入，此处仅保留消费侧状态）。
+    pub fn new(consumer_group: &str, unit_mode: bool) -> Self {
+        Self {
+            consumer_group: consumer_group.to_string(),
+            unit_mode: AtomicBool::new(unit_mode),
+            pull_from_which_node_table: Mutex::new(HashMap::new()),
+            connect_broker_by_user: AtomicBool::new(false),
+            default_broker_id: AtomicI64::new(crate::common::mix_all::MASTER_ID),
+        }
+    }
+
+    /// Java: `getConsumerGroup`（隐式经各请求头使用；此处显式暴露）。
+    pub fn consumer_group(&self) -> &str {
+        &self.consumer_group
+    }
+
+    /// Java: `isUnitMode` / setter（`DefaultMQPullConsumer#isUnitMode` 侧同步）。
+    pub fn is_unit_mode(&self) -> bool {
+        self.unit_mode.load(Ordering::SeqCst)
+    }
+
+    pub fn set_unit_mode(&self, unit_mode: bool) {
+        self.unit_mode.store(unit_mode, Ordering::SeqCst);
+    }
+
+    /// Java: `updatePullFromWhichNode`（`PullAPIWrapper.java:118-126`）。
+    pub fn update_pull_from_which_node(&self, mq: &MessageQueue, broker_id: i64) {
+        self.pull_from_which_node_table
+            .lock()
+            .unwrap()
+            .insert((mq.topic.clone(), mq.queue_id), broker_id);
+    }
+
+    /// Java: `recalculatePullFromWhichNode`（`PullAPIWrapper.java:213-224`）。
+    pub fn recalculate_pull_from_which_node(&self, mq: &MessageQueue) -> i64 {
+        if self.is_connect_broker_by_user() {
+            return self.default_broker_id.load(Ordering::SeqCst);
+        }
+        self.pull_from_which_node_table
+            .lock()
+            .unwrap()
+            .get(&(mq.topic.clone(), mq.queue_id))
+            .copied()
+            .unwrap_or(crate::common::mix_all::MASTER_ID)
+    }
+
+    /// Java: `isConnectBrokerByUser` / `setConnectBrokerByUser`。
+    pub fn is_connect_broker_by_user(&self) -> bool {
+        self.connect_broker_by_user.load(Ordering::SeqCst)
+    }
+
+    pub fn set_connect_broker_by_user(&self, connect: bool) {
+        self.connect_broker_by_user.store(connect, Ordering::SeqCst);
+    }
+
+    /// Java: `getDefaultBrokerId` / `setDefaultBrokerId`。
+    pub fn get_default_broker_id(&self) -> i64 {
+        self.default_broker_id.load(Ordering::SeqCst)
+    }
+
+    pub fn set_default_broker_id(&self, broker_id: i64) {
+        self.default_broker_id.store(broker_id, Ordering::SeqCst);
+    }
+
+    /// Java: `processPullResult(mq, pullResult, subscriptionData)`（`PullAPIWrapper.java:70-116`）。
+    ///
+    /// - `updatePullFromWhichNode(suggestWhichBrokerId)`（Ext 形态入口
+    ///   `process_pull_result_ext`；裸 `PullResult` 无 suggest 字段，不更新表）；
+    /// - FOUND → TAG 二次过滤（`!tagsSet.isEmpty && !isClassFilterMode`；
+    ///   本树无 classFilter 模式，恒走 tag 分支）+ `brokerName`/MIN/MAX
+    ///   回填（`MessageConst.PROPERTY_MIN/MAX_OFFSET`）；
+    /// - NOT_FOUND（NO_NEW_MSG）/ NO_MATCHED_MSG → `correctTagsOffset`
+    ///   纠偏（恒等钩子，见 `correct_tags_offset`）；
+    /// - OFFSET_ILLEGAL → 状态保留、`nextBeginOffset` 纠偏到 `minOffset`
+    ///  （push 面 `removeDirtyOffset → min` 语义；Java pull 原文直返 broker
+    ///   位点，调用方自理——此处纠偏属本树 pull 面约定，见偏差注记）。
+    pub fn process_pull_result(
+        &self,
+        mq: &MessageQueue,
+        result: PullResult,
+        sub: &crate::client::rebalance::SubscriptionData,
+    ) -> PullResult {
+        let mut out = result;
+        match out.pull_status {
+            PullStatus::Found => {
+                if sub.expression_type == "TAG"
+                    && !sub.sub_string.trim().is_empty()
+                    && sub.sub_string.trim() != "*"
+                {
+                    let allowed: HashSet<String> = sub
+                        .sub_string
+                        .split("||")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    out.msg_found_list.retain(|m| {
+                        m.message
+                            .get_tags()
+                            .map(|t| allowed.contains(t))
+                            .unwrap_or(false)
+                    });
+                }
+                for m in &mut out.msg_found_list {
+                    m.broker_name = Some(mq.broker_name.clone());
+                    m.message.put_property(
+                        crate::common::message::message_const::PROPERTY_MIN_OFFSET,
+                        &out.min_offset.to_string(),
+                    );
+                    m.message.put_property(
+                        crate::common::message::message_const::PROPERTY_MAX_OFFSET,
+                        &out.max_offset.to_string(),
+                    );
+                }
+                out
+            }
+            PullStatus::NoNewMsg | PullStatus::NoMatchedMsg => {
+                out.next_begin_offset = correct_tags_offset(out.next_begin_offset);
+                out
+            }
+            PullStatus::OffsetIllegal => {
+                out.next_begin_offset = out.min_offset;
+                out
+            }
+        }
+    }
+
+    /// Java: `processPullResult` 的 Ext 形态（`PullResultExt` 强转入口，
+    /// `PullAPIWrapper.java:72`）：先按 `suggestWhichBrokerId` 更新选路表，
+    /// 再走同一处理体（`setMessageBinary(null)` 等价于本树无二进制字段）。
+    pub fn process_pull_result_ext(
+        &self,
+        mq: &MessageQueue,
+        ext: PullResultExt,
+        sub: &crate::client::rebalance::SubscriptionData,
+    ) -> PullResult {
+        self.update_pull_from_which_node(mq, ext.suggest_which_broker_id);
+        self.process_pull_result(mq, ext.pull_result, sub)
+    }
+}
+
+/// 拉取内核可替换点（`Producer` 发送内核 seam 先例，见 `producer.rs:509-546`）。
+///
+/// - 默认：`in_process_pull_kernel`（进程内直连 `InProcessBroker`）；
+/// - 网络：`network_pull_kernel`（`MQClientAPIImpl::pull_message` 裸调用，
+///   `mq_client_api.rs:332`——复用其回码映射，不另造第二套 pull 解码）。
+///
+/// 偏差：裸调用不携带 Java `PullMessageRequestHeader`
+/// （`pullKernelImpl.java:182-194` 的 subString/expressionType/subVersion/
+/// sysFlag/commitOffset/suspendTimeout；`PullSysFlag.buildSysFlag(false, block,
+/// true, false)` 的 BLOCK 位仅体现为本树长轮询循环）；TAG 二次过滤由
+/// `PullAPIWrapper::process_pull_result` 在客户端完成，SQL92 服务端过滤
+/// 需 header 携带形态（本树网络裸调用不支持，下发见 `processor.rs` pull_sql92）。
+pub type PullKernelFn = Arc<
+    dyn for<'a> Fn(
+            &str,
+            &str,
+            i32,
+            i64,
+            i32,
+            Option<&'a crate::store::default_message_store::MessageFilter>,
+        ) -> Result<PullResult, String>
+        + Send
+        + Sync,
+>;
+
+/// 默认内核：进程内 `InProcessBroker::get_message_filtered`。
+pub fn in_process_pull_kernel(
+    broker: &Arc<crate::broker::in_process::InProcessBroker>,
+) -> PullKernelFn {
+    let b = Arc::clone(broker);
+    Arc::new(
+        move |group: &str,
+              topic: &str,
+              queue_id: i32,
+              offset: i64,
+              max_nums: i32,
+              filter: Option<&crate::store::default_message_store::MessageFilter>| {
+            Ok(b.get_message_filtered(group, topic, queue_id, offset, max_nums, filter))
+        },
+    )
+}
+
+/// 网络内核：`MQClientAPIImpl::pull_message`（`mq_client_api.rs:332` 复用）。
+pub fn network_pull_kernel(api: &Arc<MQClientAPIImpl>) -> PullKernelFn {
+    let a = Arc::clone(api);
+    Arc::new(
+        move |group: &str,
+              topic: &str,
+              queue_id: i32,
+              offset: i64,
+              max_nums: i32,
+              _filter: Option<&crate::store::default_message_store::MessageFilter>| {
+            a.pull_message(group, topic, queue_id, offset, max_nums)
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// DefaultMQPullConsumer —— 对齐 `org.apache.rocketmq.client.consumer.DefaultMQPullConsumer`
+// （`client/.../consumer/DefaultMQPullConsumer.java`）+
+// `DefaultMQPullConsumerImpl`（`client/.../impl/consumer/DefaultMQPullConsumerImpl.java`）
+// ---------------------------------------------------------------------------
+
+/// Java: `DefaultMQPullConsumer`（`DefaultMQPullConsumer.java:43-87` 字段区）。
+///
+/// - `brokerSuspendMaxTimeMillis = 20s`（51-53 行）、
+///   `consumerTimeoutMillisWhenSuspend = 30s`（57-59 行）、
+///   `consumerPullTimeoutMillis = 10s`（62-63 行）；
+/// - `messageModel = CLUSTERING`（66 行）、`registerTopics`（79 行）、
+///   `allocateMessageQueueStrategy = Averagely`（83 行）、`unitMode = false`
+///   （86 行）；`maxReconsumeTimes` 归属 `sendMessageBack`（本面无该方法，
+///   不建字段，见偏差）。
+/// - 路由形态照 `client/rebalance` 现状：`topicSubscribeInfoTable` 收敛为
+///   `topic_subscribe_info`（`MQAdminImpl` 直连无，`fetchSubscribe` 仅读内存表，
+///   无路由时 `Err`——与 push 面 `fetch_subscribe_message_queues` 同约定）。
+pub struct DefaultMQPullConsumer {
+    /// Java: `consumerGroup`（`DefaultMQPullConsumer.java:50`）。
+    pub consumer_group: String,
+    broker: Arc<crate::broker::in_process::InProcessBroker>,
+    /// Java: `mQClientFactory.getMQClientAPIImpl()` 的 broker 进度/网络拉取口
+    /// （`None` = 纯进程内形态；`bind_broker_api` 后启用网络内核 + broker
+    /// 进度双道）。
+    broker_api: Mutex<Option<Arc<MQClientAPIImpl>>>,
+    /// 拉取内核（默认进程内；测试/传输替换 seam）。
+    pull_kernel: Mutex<PullKernelFn>,
+    /// Java: `pullAPIWrapper`（`DefaultMQPullConsumerImpl.java:83`；`Arc`
+    /// 共享使异步回调走同一选路表，interior mutability 已在 wrapper 内）。
+    pull_wrapper: Arc<PullAPIWrapper>,
+    /// Java: `offsetStore`（内存形态；远端形态经 `broker_api` 直写，见
+    /// `update_consume_offset_to_broker`）。
+    offset_store: OffsetStore,
+    /// Java: `RebalanceImpl#topicSubscribeInfoTable`（本消费者的路由快照）。
+    topic_subscribe_info: Mutex<HashMap<String, Vec<MessageQueue>>>,
+    /// Java: `RebalanceImpl#subscriptionInner`（`subscriptionAutomatically` /
+    /// `copySubscription` 写入）。
+    subscription_table: Mutex<HashMap<String, SubscriptionData>>,
+    /// Java: `registerTopics`（`DefaultMQPullConsumer.java:79`）。
+    register_topics: Mutex<HashSet<String>>,
+    /// Java: `messageQueueListener`（`DefaultMQPullConsumer.java:70`）。
+    message_queue_listener: Mutex<Option<MessageQueueListener>>,
+    /// Java: `brokerSuspendMaxTimeMillis`（`DefaultMQPullConsumer.java:53`）。
+    broker_suspend_max_time_millis: AtomicI64,
+    /// Java: `consumerTimeoutMillisWhenSuspend`（57-59 行）。
+    consumer_timeout_millis_when_suspend: AtomicI64,
+    /// Java: `consumerPullTimeoutMillis`（62-63 行）。
+    consumer_pull_timeout_millis: AtomicI64,
+    /// Java: `unitMode`（86 行；同步透传 `pull_wrapper`）。
+    unit_mode: AtomicBool,
+    /// Java: `messageModel`（66 行；`CLUSTERING` 初值）。
+    message_model_clustering: AtomicBool,
+    /// Java: `ServiceState`（`start/shutdown` 状态机）。
+    service_state: Mutex<ServiceState>,
+}
+
+impl DefaultMQPullConsumer {
+    /// Java: `DefaultMQPullConsumer(namespace, consumerGroup, rpcHook)` 构造
+    /// （`DefaultMQPullConsumer.java:116-120`；`namespace`/`rpcHook` 为网络
+    /// 形态，本树无命名空间/remoting hook，收敛为 group + broker）。
+    pub fn new(
+        consumer_group: &str,
+        broker: Arc<crate::broker::in_process::InProcessBroker>,
+    ) -> Self {
+        let kernel = in_process_pull_kernel(&broker);
+        Self {
+            consumer_group: consumer_group.to_string(),
+            broker,
+            broker_api: Mutex::new(None),
+            pull_kernel: Mutex::new(kernel),
+            pull_wrapper: Arc::new(PullAPIWrapper::new(consumer_group, false)),
+            offset_store: OffsetStore::new(),
+            topic_subscribe_info: Mutex::new(HashMap::new()),
+            subscription_table: Mutex::new(HashMap::new()),
+            register_topics: Mutex::new(HashSet::new()),
+            message_queue_listener: Mutex::new(None),
+            broker_suspend_max_time_millis: AtomicI64::new(20_000),
+            consumer_timeout_millis_when_suspend: AtomicI64::new(30_000),
+            consumer_pull_timeout_millis: AtomicI64::new(10_000),
+            unit_mode: AtomicBool::new(false),
+            message_model_clustering: AtomicBool::new(true),
+            service_state: Mutex::new(ServiceState::CreateJust),
+        }
+    }
+
+    /// 绑定网络通道：存下 `MQClientAPIImpl`（broker 进度双道用）并把拉取内核
+    /// 切为 `network_pull_kernel`（`pull_message` 裸调用复用）。
+    pub fn bind_broker_api(&self, api: Arc<MQClientAPIImpl>) {
+        *self.broker_api.lock().unwrap() = Some(Arc::clone(&api));
+        *self.pull_kernel.lock().unwrap() = network_pull_kernel(&api);
+    }
+
+    /// 设置拉取内核（测试/传输替换 seam；`producer.rs:509-546` 先例）。
+    pub fn set_pull_kernel(&self, kernel: PullKernelFn) {
+        *self.pull_kernel.lock().unwrap() = kernel;
+    }
+
+    /// Java: `getDefaultMQPullConsumerImpl#getPullAPIWrapper`。
+    pub fn pull_wrapper(&self) -> &PullAPIWrapper {
+        &self.pull_wrapper
+    }
+
+    /// 进程内 broker（默认拉取内核的直连目标）。
+    pub fn broker(&self) -> &Arc<crate::broker::in_process::InProcessBroker> {
+        &self.broker
+    }
+
+    /// 当前服务状态。
+    pub fn service_state(&self) -> ServiceState {
+        *self.service_state.lock().unwrap()
+    }
+
+    /// Java: `getBrokerSuspendMaxTimeMillis` / setter。
+    pub fn broker_suspend_max_time_millis(&self) -> i64 {
+        self.broker_suspend_max_time_millis.load(Ordering::SeqCst)
+    }
+
+    pub fn set_broker_suspend_max_time_millis(&self, v: i64) {
+        self.broker_suspend_max_time_millis.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getConsumerTimeoutMillisWhenSuspend` / setter。
+    pub fn consumer_timeout_millis_when_suspend(&self) -> i64 {
+        self.consumer_timeout_millis_when_suspend
+            .load(Ordering::SeqCst)
+    }
+
+    pub fn set_consumer_timeout_millis_when_suspend(&self, v: i64) {
+        self.consumer_timeout_millis_when_suspend
+            .store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `getConsumerPullTimeoutMillis` / setter。
+    pub fn consumer_pull_timeout_millis(&self) -> i64 {
+        self.consumer_pull_timeout_millis.load(Ordering::SeqCst)
+    }
+
+    pub fn set_consumer_pull_timeout_millis(&self, v: i64) {
+        self.consumer_pull_timeout_millis.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `isUnitMode` / `setUnitMode`（同步透传 `pull_wrapper`）。
+    pub fn is_unit_mode(&self) -> bool {
+        self.unit_mode.load(Ordering::SeqCst)
+    }
+
+    pub fn set_unit_mode(&self, unit_mode: bool) {
+        self.unit_mode.store(unit_mode, Ordering::SeqCst);
+        self.pull_wrapper.set_unit_mode(unit_mode);
+    }
+
+    /// Java: `getMessageModel`（集群/广播；`AtomicBool` 以支持 `&self` 切换）。
+    pub fn is_clustering(&self) -> bool {
+        self.message_model_clustering.load(Ordering::SeqCst)
+    }
+
+    /// Java: `setMessageModel`。
+    pub fn set_message_model_clustering(&self, clustering: bool) {
+        self.message_model_clustering
+            .store(clustering, Ordering::SeqCst);
+    }
+
+    /// Java: `isRunning`（`DefaultMQPullConsumerImpl.java:106-113`）——
+    /// 非 RUNNING 即 `Err`（Java 抛 `MQClientException` + `FAQUrl`）。
+    fn ensure_running(&self) -> Result<(), String> {
+        if *self.service_state.lock().unwrap() != ServiceState::Running {
+            return Err(format!(
+                "The consumer is not in running status, {:?}",
+                self.service_state()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Java: `checkConfig`（`DefaultMQPullConsumerImpl.java:691-736`）。
+    ///
+    /// - `consumerGroup` 非空 + 不得为 `DEFAULT_CONSUMER`；
+    /// - `consumerTimeoutMillisWhenSuspend >= brokerSuspendMaxTimeMillis`；
+    /// - `messageModel`/`allocateMessageQueueStrategy`：Rust 类型级恒存在
+    ///  （`bool` + 内置 Averagely 语义），无 Java null 校验。
+    pub fn check_config(&self) -> Result<(), String> {
+        if self.consumer_group.is_empty() {
+            return Err("consumerGroup is null".to_string());
+        }
+        if self.consumer_group == crate::common::mix_all::DEFAULT_CONSUMER_GROUP {
+            return Err(format!(
+                "consumerGroup can not equal {}, please specify another one.",
+                crate::common::mix_all::DEFAULT_CONSUMER_GROUP
+            ));
+        }
+        if self.consumer_timeout_millis_when_suspend.load(Ordering::SeqCst)
+            < self.broker_suspend_max_time_millis.load(Ordering::SeqCst)
+        {
+            return Err("Long polling mode, the consumer consumerTimeoutMillisWhenSuspend must greater than brokerSuspendMaxTimeMillis".to_string());
+        }
+        Ok(())
+    }
+
+    /// Java: `start()`（`DefaultMQPullConsumer.java:294-297` →
+    /// `DefaultMQPullConsumerImpl#start`，`DefaultMQPullConsumerImpl.java:622-689`）：
+    /// `checkConfig` + `copySubscription`（`registerTopics → subscriptionInner`）
+    /// + 状态机推进。重复 start 即 `Err`（Java 抛 `MQClientException`）。
+    ///
+    /// 偏差：无 `MQClientInstance` 网络 wiring（`registerConsumer`/`start` 收敛为
+    /// 状态推进，见 push 面 `start_checked` 注释）；集群 `changeInstanceNameToPID`
+    /// 无进程语义，省略。
+    pub fn start_checked(&self) -> Result<(), String> {
+        let mut state = self.service_state.lock().unwrap();
+        if *state != ServiceState::CreateJust {
+            return Err(format!(
+                "The PullConsumer service state not OK, maybe started once, {:?}",
+                *state
+            ));
+        }
+        self.check_config()?;
+        self.copy_subscription()?;
+        *state = ServiceState::Running;
+        Ok(())
+    }
+
+    /// Java: `start()` 门面（失败置 `StartFailed`；push 面 `start` 同惯例）。
+    pub fn start(&self) {
+        if self.start_checked().is_err() {
+            *self.service_state.lock().unwrap() = ServiceState::StartFailed;
+        }
+    }
+
+    /// Java: `shutdown()`（`DefaultMQPullConsumer.java:299-302` →
+    /// `DefaultMQPullConsumerImpl#shutdown`，`DefaultMQPullConsumerImpl.java:604-620`）：
+    /// CREATE_JUST 空转；RUNNING 落位点 + 关闭 → SHUTDOWN_ALREADY。
+    ///
+    /// 偏差：内存位点无 broker 落盘（`persistConsumerOffset` 空操作）；
+    /// 无 `unregisterConsumer` 网络通道。
+    pub fn shutdown(&self) {
+        let mut state = self.service_state.lock().unwrap();
+        match *state {
+            ServiceState::CreateJust | ServiceState::ShutdownAlready => {}
+            ServiceState::Running | ServiceState::StartFailed => {
+                *state = ServiceState::ShutdownAlready;
+            }
+        }
+    }
+
+    /// Java: `copySubscription`（`DefaultMQPullConsumerImpl.java:738-750`）：
+    /// `registerTopics` 全量复制为 `"*"`/`TAG` 订阅。
+    fn copy_subscription(&self) -> Result<(), String> {
+        let topics: Vec<String> = self.register_topics.lock().unwrap().iter().cloned().collect();
+        for topic in &topics {
+            self.subscription_table
+                .lock()
+                .unwrap()
+                .insert(topic.clone(), build_subscription_data(topic, "*"));
+        }
+        Ok(())
+    }
+
+    /// Java: `subscriptionAutomatically(topic)`（`DefaultMQPullConsumerImpl.java:300-308`）：
+    /// 拉取前确保订阅表有该 topic（缺失即补 `"*"`/`TAG`）。
+    pub fn subscription_automatically(&self, topic: &str) {
+        self.subscription_table
+            .lock()
+            .unwrap()
+            .entry(topic.to_string())
+            .or_insert_with(|| build_subscription_data(topic, "*"));
+    }
+
+    /// 已订阅表快照（`registerTopics`，`DefaultMQPullConsumer.java:256-262`）。
+    pub fn register_topics(&self) -> Vec<String> {
+        self.register_topics.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// 当前订阅（`subscriptionInner.get(topic)`）。
+    pub fn get_subscription(&self, topic: &str) -> Option<SubscriptionData> {
+        self.subscription_table.lock().unwrap().get(topic).cloned()
+    }
+
+    /// Java: `fetchSubscribeMessageQueues(topic)`（`DefaultMQPullConsumer.java:289-291` →
+    /// `DefaultMQPullConsumerImpl#fetchSubscribeMessageQueues`，`DefaultMQPullConsumerImpl.java:142-151`）：
+    /// 内存路由命中即返，否则 `Err`（Java 回退 `MQAdminImpl` 拉路由；本树路由形态
+    /// 照 `client/rebalance` 现状，仅读内存表——与 push 面同约定）。
+    pub fn fetch_subscribe_message_queues(
+        &self,
+        topic: &str,
+    ) -> Result<Vec<MessageQueue>, String> {
+        self.ensure_running()?;
+        self.topic_subscribe_info
+            .lock()
+            .unwrap()
+            .get(topic)
+            .cloned()
+            .filter(|mqs| !mqs.is_empty())
+            .ok_or_else(|| format!("NO_ROUTE for topic {}", topic))
+    }
+
+    /// Java: `updateTopicSubscribeInfoWhenSubscriptionChanged`（路由快照写入）。
+    pub fn update_topic_subscribe_info(&self, topic: &str, mqs: Vec<MessageQueue>) {
+        self.topic_subscribe_info
+            .lock()
+            .unwrap()
+            .insert(topic.to_string(), mqs);
+    }
+
+    /// Java: `registerMessageQueueListener(topic, listener)`
+    /// （`DefaultMQPullConsumer.java:305-312`）：topic 入 `registerTopics`，
+    /// 非空 listener 覆盖 `messageQueueListener`。
+    pub fn register_message_queue_listener(&self, topic: &str, listener: MessageQueueListener) {
+        self.register_topics
+            .lock()
+            .unwrap()
+            .insert(topic.to_string());
+        *self.message_queue_listener.lock().unwrap() = Some(listener);
+    }
+
+    /// 当前 `MessageQueueListener`（`DefaultMQPullConsumer.java:248-254` getter）。
+    pub fn message_queue_listener(&self) -> Option<MessageQueueListener> {
+        self.message_queue_listener.lock().unwrap().clone()
+    }
+
+    /// Java: `pull(mq, subExpression, offset, maxNums)`（`DefaultMQPullConsumer.java:315-318` →
+    /// `DefaultMQPullConsumerImpl#pull`，`DefaultMQPullConsumerImpl.java:178-181`）：
+    /// 默认 `consumerPullTimeoutMillis` 超时。
+    pub fn pull(
+        &self,
+        mq: &MessageQueue,
+        sub_expression: &str,
+        offset: i64,
+        max_nums: i32,
+    ) -> Result<PullResult, String> {
+        let timeout = self.consumer_pull_timeout_millis.load(Ordering::SeqCst);
+        let sub = build_subscription_data(&mq.topic, sub_expression);
+        self.pull_sync_impl(mq, &sub, offset, max_nums, false, timeout)
+    }
+
+    /// Java: `pull(mq, subExpression, offset, maxNums, timeout)`
+    /// （`DefaultMQPullConsumer.java:321-324` → `DefaultMQPullConsumerImpl.java:183-187`）。
+    pub fn pull_with_timeout(
+        &self,
+        mq: &MessageQueue,
+        sub_expression: &str,
+        offset: i64,
+        max_nums: i32,
+        timeout: i64,
+    ) -> Result<PullResult, String> {
+        let sub = build_subscription_data(&mq.topic, sub_expression);
+        self.pull_sync_impl(mq, &sub, offset, max_nums, false, timeout)
+    }
+
+    /// Java: `pull(mq, MessageSelector, offset, maxNums)`（`DefaultMQPullConsumer.java:327-330` →
+    /// `DefaultMQPullConsumerImpl.java:189-192`；selector 透传 broker SQL92）。
+    pub fn pull_with_selector(
+        &self,
+        mq: &MessageQueue,
+        selector: &MessageSelector,
+        offset: i64,
+        max_nums: i32,
+    ) -> Result<PullResult, String> {
+        let timeout = self.consumer_pull_timeout_millis.load(Ordering::SeqCst);
+        let sub = build_subscription_data_with_selector(&mq.topic, selector);
+        self.pull_sync_impl(mq, &sub, offset, max_nums, false, timeout)
+    }
+
+    /// Java: `pull(mq, MessageSelector, offset, maxNums, timeout)`
+    /// （`DefaultMQPullConsumer.java:333-336` → `DefaultMQPullConsumerImpl.java:194-198`）。
+    pub fn pull_with_selector_timeout(
+        &self,
+        mq: &MessageQueue,
+        selector: &MessageSelector,
+        offset: i64,
+        max_nums: i32,
+        timeout: i64,
+    ) -> Result<PullResult, String> {
+        let sub = build_subscription_data_with_selector(&mq.topic, selector);
+        self.pull_sync_impl(mq, &sub, offset, max_nums, false, timeout)
+    }
+
+    /// Java: `pullSyncImpl`（`DefaultMQPullConsumerImpl.java:229-284`）：
+    /// `isRunning` + `mq/offset/maxNums` 校验 + `subscriptionAutomatically` +
+    /// `sysFlag` 组装 + `pullKernelImpl` + `processPullResult`。
+    ///
+    /// 偏差：`resetTopic`（命名空间剥离，本树无命名空间，空操作）与消费 hook
+    /// （`consumeMessageHookList`，push 面未建制）省略。
+    fn pull_sync_impl(
+        &self,
+        mq: &MessageQueue,
+        sub: &SubscriptionData,
+        offset: i64,
+        max_nums: i32,
+        block: bool,
+        timeout: i64,
+    ) -> Result<PullResult, String> {
+        self.ensure_running()?;
+        if offset < 0 {
+            return Err("offset < 0".to_string());
+        }
+        if max_nums <= 0 {
+            return Err("maxNums <= 0".to_string());
+        }
+        self.subscription_automatically(&mq.topic);
+        // Java: sysFlag = PullSysFlag.buildSysFlag(false, block, true, false) +
+        // timeout = block ? consumerTimeoutMillisWhenSuspend : timeout
+        // （裸调用不带 header，BLOCK 体现为下方长轮询；见内核偏差注记）。
+        let timeout_millis = if block {
+            self.consumer_timeout_millis_when_suspend.load(Ordering::SeqCst)
+        } else {
+            timeout
+        };
+        let filter = message_filter_for(sub);
+        let kernel = self.pull_kernel.lock().unwrap().clone();
+        if !block {
+            let raw = kernel(
+                &self.consumer_group,
+                &mq.topic,
+                mq.queue_id,
+                offset,
+                max_nums,
+                filter.as_ref(),
+            )?;
+            return Ok(self.pull_wrapper.process_pull_result(mq, raw, sub));
+        }
+        // BLOCK 长轮询（Java suspend 语义的进程内等价）：FOUND 即返，否则沿用
+        // 同一位点重拉至 `consumerTimeoutMillisWhenSuspend` 到期。
+        let deadline =
+            crate::client::process_queue::now_millis() + timeout_millis.max(0);
+        loop {
+            let raw = kernel(
+                &self.consumer_group,
+                &mq.topic,
+                mq.queue_id,
+                offset,
+                max_nums,
+                filter.as_ref(),
+            )?;
+            let processed = self.pull_wrapper.process_pull_result(mq, raw, sub);
+            if processed.pull_status == PullStatus::Found {
+                return Ok(processed);
+            }
+            if crate::client::process_queue::now_millis() >= deadline {
+                return Ok(processed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Java: `pull(mq, subExpression, offset, maxNums, PullCallback)`
+    /// （`DefaultMQPullConsumer.java:339-342` →
+    /// `DefaultMQPullConsumerImpl#pull`，`DefaultMQPullConsumerImpl.java:438-441`）。
+    ///
+    /// 偏差：Java `void`（回调线程由 remoting 层驱动）；std-only 返回
+    /// `JoinHandle` 供调用方 join（可测性）。
+    pub fn pull_async(
+        &self,
+        mq: MessageQueue,
+        sub_expression: String,
+        offset: i64,
+        max_nums: i32,
+        callback: Arc<dyn PullCallback>,
+    ) -> Result<std::thread::JoinHandle<()>, String> {
+        let timeout = self.consumer_pull_timeout_millis.load(Ordering::SeqCst);
+        let sub = build_subscription_data(&mq.topic, &sub_expression);
+        self.pull_async_impl(mq, sub, offset, max_nums, callback, false, timeout)
+    }
+
+    /// Java: `pull(mq, subExpression, offset, maxNums, PullCallback, timeout)`
+    /// （`DefaultMQPullConsumer.java:345-349` → `DefaultMQPullConsumerImpl.java:443-448`）。
+    pub fn pull_async_with_timeout(
+        &self,
+        mq: MessageQueue,
+        sub_expression: String,
+        offset: i64,
+        max_nums: i32,
+        callback: Arc<dyn PullCallback>,
+        timeout: i64,
+    ) -> Result<std::thread::JoinHandle<()>, String> {
+        let sub = build_subscription_data(&mq.topic, &sub_expression);
+        self.pull_async_impl(mq, sub, offset, max_nums, callback, false, timeout)
+    }
+
+    /// Java: `pull(mq, MessageSelector, offset, maxNums, PullCallback)`
+    /// （`DefaultMQPullConsumer.java:352-356` → `DefaultMQPullConsumerImpl.java:450-454`）。
+    pub fn pull_async_with_selector(
+        &self,
+        mq: MessageQueue,
+        selector: MessageSelector,
+        offset: i64,
+        max_nums: i32,
+        callback: Arc<dyn PullCallback>,
+    ) -> Result<std::thread::JoinHandle<()>, String> {
+        let timeout = self.consumer_pull_timeout_millis.load(Ordering::SeqCst);
+        let sub = build_subscription_data_with_selector(&mq.topic, &selector);
+        self.pull_async_impl(mq, sub, offset, max_nums, callback, false, timeout)
+    }
+
+    /// Java: `pull(mq, MessageSelector, offset, maxNums, PullCallback, timeout)`
+    /// （`DefaultMQPullConsumer.java:358-363` → `DefaultMQPullConsumerImpl.java:456-462`）。
+    pub fn pull_async_with_selector_timeout(
+        &self,
+        mq: MessageQueue,
+        selector: MessageSelector,
+        offset: i64,
+        max_nums: i32,
+        callback: Arc<dyn PullCallback>,
+        timeout: i64,
+    ) -> Result<std::thread::JoinHandle<()>, String> {
+        let sub = build_subscription_data_with_selector(&mq.topic, &selector);
+        self.pull_async_impl(mq, sub, offset, max_nums, callback, false, timeout)
+    }
+
+    /// Java: `pullAsyncImpl`（`DefaultMQPullConsumerImpl.java:464-527`）：
+    /// 同步校验（`mq/offset/maxNums/pullCallback` 空；Java
+    /// `MQClientException(mq/pullCallback is null)`）后起线程执行，
+    /// `onSuccess(processPullResult + resetTopic)` / `onException` 回调。
+    fn pull_async_impl(
+        &self,
+        mq: MessageQueue,
+        sub: SubscriptionData,
+        offset: i64,
+        max_nums: i32,
+        callback: Arc<dyn PullCallback>,
+        block: bool,
+        timeout: i64,
+    ) -> Result<std::thread::JoinHandle<()>, String> {
+        self.ensure_running()?;
+        if offset < 0 {
+            return Err("offset < 0".to_string());
+        }
+        if max_nums <= 0 {
+            return Err("maxNums <= 0".to_string());
+        }
+        self.subscription_automatically(&mq.topic);
+        let group = self.consumer_group.clone();
+        let kernel = self.pull_kernel.lock().unwrap().clone();
+        // Java `pullAPIWrapper` 共享实例语义：`Arc` 克隆进线程，选路表跨调用。
+        let wrapper = Arc::clone(&self.pull_wrapper);
+        let timeout_millis = if block {
+            self.consumer_timeout_millis_when_suspend.load(Ordering::SeqCst)
+        } else {
+            timeout
+        };
+        let filter = message_filter_for(&sub);
+        Ok(std::thread::spawn(move || {
+            let run_once = || -> Result<PullResult, String> {
+                let raw = kernel(&group, &mq.topic, mq.queue_id, offset, max_nums, filter.as_ref())?;
+                Ok(wrapper.process_pull_result(&mq, raw, &sub))
+            };
+            if !block {
+                match run_once() {
+                    Ok(processed) => callback.on_success(processed),
+                    Err(e) => callback.on_exception(e),
+                }
+                return;
+            }
+            let deadline =
+                crate::client::process_queue::now_millis() + timeout_millis.max(0);
+            loop {
+                match run_once() {
+                    Ok(processed) => {
+                        if processed.pull_status == PullStatus::Found
+                            || crate::client::process_queue::now_millis() >= deadline
+                        {
+                            callback.on_success(processed);
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        callback.on_exception(e);
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }))
+    }
+
+    /// Java: `pullBlockIfNotFound(mq, subExpression, offset, maxNums)`
+    /// （`DefaultMQPullConsumer.java:366-369` →
+    /// `DefaultMQPullConsumerImpl#pullBlockIfNotFound`，`DefaultMQPullConsumerImpl.java:529-533`）：
+    /// `pullSyncImpl(..., block=true, consumerPullTimeoutMillis)`（timeout 位
+    /// 实为 `consumerTimeoutMillisWhenSuspend`，见 `pullSyncImpl` 分支）。
+    pub fn pull_block_if_not_found(
+        &self,
+        mq: &MessageQueue,
+        sub_expression: &str,
+        offset: i64,
+        max_nums: i32,
+    ) -> Result<PullResult, String> {
+        let timeout = self.consumer_pull_timeout_millis.load(Ordering::SeqCst);
+        let sub = build_subscription_data(&mq.topic, sub_expression);
+        self.pull_sync_impl(mq, &sub, offset, max_nums, true, timeout)
+    }
+
+    /// Java: `pullBlockIfNotFound(mq, subExpression, offset, maxNums, PullCallback)`
+    /// （`DefaultMQPullConsumer.java:372-376` → `DefaultMQPullConsumerImpl.java:539-545`）。
+    pub fn pull_block_if_not_found_async(
+        &self,
+        mq: MessageQueue,
+        sub_expression: String,
+        offset: i64,
+        max_nums: i32,
+        callback: Arc<dyn PullCallback>,
+    ) -> Result<std::thread::JoinHandle<()>, String> {
+        let timeout = self.consumer_pull_timeout_millis.load(Ordering::SeqCst);
+        let sub = build_subscription_data(&mq.topic, &sub_expression);
+        self.pull_async_impl(mq, sub, offset, max_nums, callback, true, timeout)
+    }
+
+    /// Java: `updateConsumeOffset(mq, offset)`（`DefaultMQPullConsumer.java:379-381` →
+    /// `DefaultMQPullConsumerImpl#updateConsumeOffset`，`DefaultMQPullConsumerImpl.java:752-755`）：
+    /// `offsetStore.updateOffset(mq, offset, false)`（直接覆盖）。
+    pub fn update_consume_offset(&self, mq: &MessageQueue, offset: i64) -> Result<(), String> {
+        self.ensure_running()?;
+        self.offset_store
+            .update_offset(&self.consumer_group, &mq.topic, mq.queue_id, offset);
+        Ok(())
+    }
+
+    /// Java: `updateConsumeOffsetToBroker(mq, offset, isOneway)`
+    /// （`DefaultMQPullConsumerImpl.java:569-572` →
+    /// `offsetStore.updateConsumeOffsetToBroker`）：
+    /// `isOneway` 双道——`false` 走同步 `update_consumer_offset`
+    /// （`mq_client_api.rs:426`），`true` 走 `invokeOneway`
+    /// （`update_consumer_offset_oneway`，`mq_client_api.rs:733`，发后即返）。
+    ///
+    /// 偏差：纯进程内形态（未 `bind_broker_api`）无 broker 进度通道，回退
+    /// 内存覆盖（`isOneway` 无区分）。
+    pub fn update_consume_offset_to_broker(
+        &self,
+        mq: &MessageQueue,
+        offset: i64,
+        is_oneway: bool,
+    ) -> Result<(), String> {
+        self.ensure_running()?;
+        if let Some(api) = self.broker_api.lock().unwrap().clone() {
+            if is_oneway {
+                api.update_consumer_offset_oneway(&self.consumer_group, &mq.topic, mq.queue_id, offset)
+            } else {
+                api.update_consumer_offset(&self.consumer_group, &mq.topic, mq.queue_id, offset)
+            }
+        } else {
+            self.offset_store.update_offset(
+                &self.consumer_group,
+                &mq.topic,
+                mq.queue_id,
+                offset,
+            );
+            Ok(())
+        }
+    }
+
+    /// Java: `fetchConsumeOffset(mq, fromStore)`（`DefaultMQPullConsumer.java:384-386` →
+    /// `DefaultMQPullConsumerImpl#fetchConsumeOffset`，`DefaultMQPullConsumerImpl.java:115-118`）：
+    /// `offsetStore.readOffset(mq, fromStore ? READ_FROM_STORE : MEMORY_FIRST_THEN_STORE)`。
+    ///
+    /// 映射 `RemoteBrokerOffsetStore#readOffset`（`consumer.rs:149-187`）：
+    /// broker 无记录 → `-1`；broker 异常 → `-2`（日志后回退）；未绑 api 读内存。
+    pub fn fetch_consume_offset(&self, mq: &MessageQueue, from_store: bool) -> Result<i64, String> {
+        self.ensure_running()?;
+        let mem = self
+            .offset_store
+            .read_offset(&self.consumer_group, &mq.topic, mq.queue_id);
+        if !from_store && mem >= 0 {
+            return Ok(mem);
+        }
+        match self.broker_api.lock().unwrap().clone() {
+            Some(api) => match api.query_consumer_offset(&self.consumer_group, &mq.topic, mq.queue_id) {
+                Ok(Some(broker_offset)) => {
+                    self.offset_store.update_offset(
+                        &self.consumer_group,
+                        &mq.topic,
+                        mq.queue_id,
+                        broker_offset,
+                    );
+                    Ok(broker_offset)
+                }
+                Ok(None) => Ok(-1),
+                Err(e) => {
+                    eprintln!(
+                        "fetchConsumeOffsetFromBroker exception, {}/{}: {}",
+                        mq.topic, mq.queue_id, e
+                    );
+                    Ok(-2)
+                }
+            },
+            None => Ok(mem),
+        }
+    }
+}
+
+#[cfg(test)]
+mod pull_consumer_tests {
+    use super::*;
+    use crate::common::message::Message;
+    use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
+    use crate::remoting::net::RemotingServer;
+    use crate::store::commit_log::MessageStoreConfig;
+
+    fn pull_test_broker(suffix: &str) -> Arc<crate::broker::in_process::InProcessBroker> {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rmq-pullb7-{}-{}", std::process::id(), suffix));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 1024,
+            mapped_file_size_consume_queue: 32,
+            max_message_size: 1024 * 1024 * 4,
+            file_reserved_time: 72,
+            store_path_root_dir: dir,
+            ..Default::default()
+        };
+        Arc::new(crate::broker::in_process::InProcessBroker::new(config, 4))
+    }
+
+    fn pull_mq(topic: &str, queue_id: i32) -> MessageQueue {
+        MessageQueue {
+            topic: topic.to_string(),
+            broker_name: "broker-a".to_string(),
+            queue_id,
+        }
+    }
+
+    fn started_pull_consumer(
+        group: &str,
+        broker: Arc<crate::broker::in_process::InProcessBroker>,
+    ) -> DefaultMQPullConsumer {
+        let c = DefaultMQPullConsumer::new(group, broker);
+        assert!(Arc::ptr_eq(c.broker(), c.broker()));
+        c.update_topic_subscribe_info("T", vec![pull_mq("T", 0)]);
+        c.start();
+        assert_eq!(c.service_state(), ServiceState::Running);
+        c
+    }
+
+    fn put_tagged(
+        broker: &Arc<crate::broker::in_process::InProcessBroker>,
+        topic: &str,
+        queue_id: i32,
+        tags: Option<&str>,
+        body: &[u8],
+    ) {
+        let mut m = Message::new(topic, tags, None, body.to_vec());
+        broker.put_message(&mut m, queue_id).unwrap();
+    }
+
+    #[test]
+    fn pull_sync_overloads_cover_all_sync_forms() {
+        // Java DefaultMQPullConsumer.java:315-336 四同步重载。
+        let broker = pull_test_broker("sync");
+        put_tagged(&broker, "T", 0, Some("TagA"), b"a1");
+        put_tagged(&broker, "T", 0, Some("TagB"), b"b1");
+        put_tagged(&broker, "T", 0, Some("TagA"), b"a2");
+        let c = started_pull_consumer("G-sync", Arc::clone(&broker));
+        let mq = pull_mq("T", 0);
+
+        // pull(mq, sub, offset, maxNums)：默认 consumerPullTimeoutMillis。
+        let r = c.pull(&mq, "*", 0, 32).expect("pull * must succeed");
+        assert_eq!(r.pull_status, PullStatus::Found);
+        assert_eq!(r.msg_found_list.len(), 3);
+        assert_eq!(r.next_begin_offset, 3);
+
+        // pull(mq, sub, offset, maxNums, timeout)。
+        let r = c
+            .pull_with_timeout(&mq, "TagA", 0, 32, 3000)
+            .expect("pull TagA must succeed");
+        assert_eq!(r.pull_status, PullStatus::Found);
+        assert_eq!(r.msg_found_list.len(), 2);
+        assert!(r
+            .msg_found_list
+            .iter()
+            .all(|m| m.message.get_tags() == Some(&"TagA".to_string())));
+        // 回填：brokerName + MIN/MAX 位点属性（PullAPIWrapper.java:103-107）。
+        assert_eq!(r.msg_found_list[0].broker_name.as_deref(), Some("broker-a"));
+        assert_eq!(
+            r.msg_found_list[0]
+                .message
+                .get_property(crate::common::message::message_const::PROPERTY_MIN_OFFSET)
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // pull(mq, MessageSelector.byTag, ...) / bySql 透传（store 占位全过）。
+        let r = c
+            .pull_with_selector(&mq, &MessageSelector::by_tag("TagB"), 0, 32)
+            .expect("selector TagB must succeed");
+        assert_eq!(r.pull_status, PullStatus::Found);
+        assert_eq!(r.msg_found_list.len(), 1);
+        let r = c
+            .pull_with_selector_timeout(&mq, &MessageSelector::by_sql("a > 1"), 0, 32, 3000)
+            .expect("selector SQL92 must succeed");
+        assert_eq!(r.pull_status, PullStatus::Found);
+        assert_eq!(r.msg_found_list.len(), 3, "SQL92 占位全过");
+
+        // 空队列（max == 0 → NO_MESSAGE_IN_QUEUE）为 NO_NEW_MSG；
+        // offset == max 落 OFFSET_OVERFLOW_ONE → OFFSET_ILLEGAL（store.java:593-616 判定序）。
+        let empty_mq = pull_mq("T", 1);
+        let r = c
+            .pull(&empty_mq, "*", 0, 32)
+            .expect("pull on empty must succeed");
+        assert_eq!(r.pull_status, PullStatus::NoNewMsg);
+        assert_eq!(r.next_begin_offset, correct_tags_offset(0));
+        let r = c.pull(&mq, "*", 9999, 32).expect("illegal offset must map");
+        assert_eq!(r.pull_status, PullStatus::OffsetIllegal);
+        assert_eq!(r.next_begin_offset, r.min_offset, "OFFSET_ILLEGAL 纠偏到 min");
+    }
+
+    #[test]
+    fn pull_validation_rejects_bad_args_and_stopped_consumer() {
+        // Java pullSyncImpl.java:232-244 / pullAsyncImpl.java:473-488 校验。
+        let broker = pull_test_broker("valid");
+        let c = DefaultMQPullConsumer::new("G-valid", Arc::clone(&broker));
+        let mq = pull_mq("T", 0);
+        // 未启动即拉 → Err（Java isRunning）。
+        assert!(c.pull(&mq, "*", 0, 32).is_err());
+        assert!(c.fetch_subscribe_message_queues("T").is_err());
+        c.update_topic_subscribe_info("T", vec![pull_mq("T", 0)]);
+        c.start();
+        assert!(c.pull(&mq, "*", -1, 32).is_err(), "offset < 0");
+        assert!(c.pull(&mq, "*", 0, 0).is_err(), "maxNums <= 0");
+        assert!(c
+            .pull_async(
+                mq.clone(),
+                "*".to_string(),
+                -1,
+                32,
+                Arc::new(NullCallback::default())
+            )
+            .is_err());
+    }
+
+    #[derive(Default)]
+    struct NullCallback {
+        ok: Mutex<Vec<PullResult>>,
+        err: Mutex<Vec<String>>,
+    }
+
+    impl PullCallback for NullCallback {
+        fn on_success(&self, pull_result: PullResult) {
+            self.ok.lock().unwrap().push(pull_result);
+        }
+
+        fn on_exception(&self, err: String) {
+            self.err.lock().unwrap().push(err);
+        }
+    }
+
+    #[test]
+    fn pull_async_callback_reports_success_and_failure() {
+        // Java pullAsyncImpl.java:510-523 onSuccess/onException 分支。
+        let broker = pull_test_broker("async");
+        put_tagged(&broker, "T", 0, Some("TagA"), b"hi");
+        let c = started_pull_consumer("G-async", Arc::clone(&broker));
+        let mq = pull_mq("T", 0);
+
+        let cb = Arc::new(NullCallback::default());
+        let h = c
+            .pull_async(mq.clone(), "*".to_string(), 0, 32, Arc::clone(&cb) as Arc<dyn PullCallback>)
+            .expect("async dispatch must succeed");
+        h.join().expect("async thread must finish");
+        assert_eq!(cb.ok.lock().unwrap().len(), 1);
+        assert_eq!(cb.ok.lock().unwrap()[0].pull_status, PullStatus::Found);
+        assert!(cb.err.lock().unwrap().is_empty());
+
+        // 内核 Err → onException（Java catch → pullCallback.onException）。
+        c.set_pull_kernel(Arc::new(|_, _, _, _, _, _| Err("boom".to_string())));
+        let cb2 = Arc::new(NullCallback::default());
+        let h = c
+            .pull_async_with_timeout(
+                mq.clone(),
+                "*".to_string(),
+                0,
+                32,
+                Arc::clone(&cb2) as Arc<dyn PullCallback>,
+                1000,
+            )
+            .expect("async dispatch must succeed");
+        h.join().expect("async thread must finish");
+        assert!(cb2.ok.lock().unwrap().is_empty());
+        assert_eq!(cb2.err.lock().unwrap().as_slice(), ["boom".to_string()]);
+
+        // selector 异步重载同样走回调。
+        c.set_pull_kernel(in_process_pull_kernel(c.broker()));
+        let cb3 = Arc::new(NullCallback::default());
+        let h = c
+            .pull_async_with_selector(
+                mq.clone(),
+                MessageSelector::by_tag("TagA"),
+                0,
+                32,
+                Arc::clone(&cb3) as Arc<dyn PullCallback>,
+            )
+            .expect("selector async must dispatch");
+        h.join().expect("async thread must finish");
+        assert_eq!(cb3.ok.lock().unwrap()[0].msg_found_list.len(), 1);
+        let cb4 = Arc::new(NullCallback::default());
+        let h = c
+            .pull_async_with_selector_timeout(
+                mq,
+                MessageSelector::by_tag("TagA"),
+                0,
+                32,
+                Arc::clone(&cb4) as Arc<dyn PullCallback>,
+                1000,
+            )
+            .expect("selector+timeout async must dispatch");
+        h.join().expect("async thread must finish");
+        assert_eq!(cb4.ok.lock().unwrap()[0].pull_status, PullStatus::Found);
+    }
+
+    #[test]
+    fn pull_block_if_not_found_found_and_timeout_branches() {
+        // Java pullBlockIfNotFound.java:529-545 BLOCK 语义。
+        let broker = pull_test_broker("block");
+        put_tagged(&broker, "T", 0, Some("TagA"), b"ready");
+        let c = started_pull_consumer("G-block", Arc::clone(&broker));
+        let mq = pull_mq("T", 0);
+
+        // 有消息 → 立即 FOUND。
+        let r = c
+            .pull_block_if_not_found(&mq, "*", 0, 32)
+            .expect("block pull must succeed");
+        assert_eq!(r.pull_status, PullStatus::Found);
+
+        // 空队列 → 长轮询到期后 NO_NEW_MSG（suspend 超时收敛为 60ms）。
+        c.set_consumer_timeout_millis_when_suspend(60);
+        let r = c
+            .pull_block_if_not_found(&pull_mq("T", 1), "*", 0, 32)
+            .expect("block pull on empty must return");
+        assert_eq!(r.pull_status, PullStatus::NoNewMsg);
+
+        // 异步 BLOCK：FOUND 经 onSuccess。
+        let cb = Arc::new(NullCallback::default());
+        let h = c
+            .pull_block_if_not_found_async(
+                mq,
+                "*".to_string(),
+                0,
+                32,
+                Arc::clone(&cb) as Arc<dyn PullCallback>,
+            )
+            .expect("block async must dispatch");
+        h.join().expect("block async must finish");
+        assert_eq!(cb.ok.lock().unwrap()[0].pull_status, PullStatus::Found);
+    }
+
+    /// 起 fake broker：UPDATE_CONSUMER_OFFSET 捕获 + SUCCESS；PULL_MESSAGE 按
+    /// queueOffset 选回码（0 FOUND / 1 NOT_FOUND / 2 RETRY_IMMEDIATELY /
+    /// 3 OFFSET_MOVED / 4 SYSTEM_ERROR），回包带 next/min/max。
+    fn spawn_pull_status_broker(
+        captured_offsets: Arc<Mutex<Vec<RemotingCommand>>>,
+    ) -> String {
+        let captured = Arc::clone(&captured_offsets);
+        let server = Arc::new(RemotingServer::bind("127.0.0.1:0").unwrap());
+        let addr = server.local_addr().unwrap().to_string();
+        server.register_processor(
+            RequestCode::UpdateConsumerOffset,
+            Arc::new(move |cmd: &RemotingCommand| {
+                captured.lock().unwrap().push(cmd.clone());
+                RemotingCommand::create_response(ResponseCode::Success, cmd.opaque)
+            }),
+        );
+        server.register_processor(
+            RequestCode::PullMessage,
+            Arc::new(move |cmd: &RemotingCommand| {
+                let offset: i64 = cmd
+                    .get_ext_field("queueOffset")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(-1);
+                let code = match offset {
+                    0 => ResponseCode::Success,
+                    1 => ResponseCode::PullNotFound,
+                    2 => ResponseCode::PullRetryImmediately,
+                    3 => ResponseCode::PullOffsetMoved,
+                    _ => ResponseCode::SystemError,
+                };
+                let mut resp = RemotingCommand::create_response(code, cmd.opaque);
+                resp.set_ext_field("nextBeginOffset", "7");
+                resp.set_ext_field("minOffset", "2");
+                resp.set_ext_field("maxOffset", "9");
+                resp
+            }),
+        );
+        std::thread::spawn(move || {
+            server.run();
+        });
+        addr
+    }
+
+    #[test]
+    fn update_consume_offset_to_broker_oneway_and_sync_dual() {
+        // Java DefaultMQPullConsumerImpl.java:569-572 isOneway 双道。
+        let broker = pull_test_broker("dual");
+        let captured: Arc<Mutex<Vec<RemotingCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_pull_status_broker(Arc::clone(&captured));
+        let api = Arc::new(MQClientAPIImpl::new(&addr).expect("connect must succeed"));
+        let c = started_pull_consumer("G-dual", Arc::clone(&broker));
+        c.bind_broker_api(api);
+        let mq = pull_mq("T", 0);
+
+        // 内存更新 + 读回（Java updateConsumeOffset 直覆语义）。
+        c.update_consume_offset(&mq, 41).expect("memory update");
+        assert_eq!(c.fetch_consume_offset(&mq, false).expect("read back"), 41);
+
+        // sync 道：SUCCESS 回包门禁 + 帧字段齐。
+        c.update_consume_offset_to_broker(&mq, 42, false)
+            .expect("sync update must succeed");
+        // oneway 道：发后即返（服务端处理延迟，轮询等第二帧）。
+        c.update_consume_offset_to_broker(&mq, 43, true)
+            .expect("oneway update must succeed");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while captured.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let got = captured.lock().unwrap();
+        assert_eq!(got.len(), 2, "sync + oneway 各一帧");
+        for cmd in got.iter() {
+            assert_eq!(cmd.code, RequestCode::UpdateConsumerOffset as i32);
+            assert_eq!(cmd.get_ext_field("consumerGroup"), Some("G-dual"));
+            assert_eq!(cmd.get_ext_field("topic"), Some("T"));
+            assert_eq!(cmd.get_ext_field("queueId"), Some("0"));
+        }
+        assert_eq!(got[0].get_ext_field("commitOffset"), Some("42"));
+        assert_eq!(got[1].get_ext_field("commitOffset"), Some("43"));
+    }
+
+    #[test]
+    fn process_pull_response_status_mapping_all_branches() {
+        // Java processPullResponse 回码映射（mq_client_api.rs:352-372）+
+        // PullAPIWrapper 回调语义/纠偏：FOUND / NOT_FOUND→NO_NEW /
+        // RETRY_IMMEDIATELY→NO_MATCHED / OFFSET_MOVED→OFFSET_ILLEGAL(+min 纠偏)。
+        let broker = pull_test_broker("mapping");
+        let captured: Arc<Mutex<Vec<RemotingCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_pull_status_broker(captured);
+        let api = Arc::new(MQClientAPIImpl::new(&addr).expect("connect must succeed"));
+        let c = started_pull_consumer("G-map", Arc::clone(&broker));
+        c.bind_broker_api(api);
+        let mq = pull_mq("T", 0);
+
+        let r = c.pull(&mq, "*", 0, 32).expect("FOUND");
+        assert_eq!(r.pull_status, PullStatus::Found);
+        assert_eq!(r.next_begin_offset, 7);
+        assert!(r.msg_found_list.is_empty(), "空体 FOUND 无消息");
+
+        let r = c.pull(&mq, "*", 1, 32).expect("NO_NEW");
+        assert_eq!(r.pull_status, PullStatus::NoNewMsg);
+        assert_eq!(r.next_begin_offset, correct_tags_offset(7));
+
+        let r = c.pull(&mq, "*", 2, 32).expect("NO_MATCHED");
+        assert_eq!(r.pull_status, PullStatus::NoMatchedMsg);
+        assert_eq!(r.next_begin_offset, correct_tags_offset(7));
+
+        let r = c.pull(&mq, "*", 3, 32).expect("OFFSET_ILLEGAL");
+        assert_eq!(r.pull_status, PullStatus::OffsetIllegal);
+        assert_eq!(r.next_begin_offset, 2, "OFFSET_ILLEGAL 纠偏到 min");
+        assert_eq!(r.min_offset, 2);
+        assert_eq!(r.max_offset, 9);
+
+        // 未知码 → Err（Java throw MQBrokerException）。
+        assert!(c.pull(&mq, "*", 4, 32).is_err());
+    }
+
+    #[test]
+    fn fetch_subscribe_listener_lifecycle_check_config() {
+        // Java DefaultMQPullConsumer.java:289-312 + start/shutdown + checkConfig。
+        let broker = pull_test_broker("life");
+        let c = DefaultMQPullConsumer::new("G-life", Arc::clone(&broker));
+        assert_eq!(c.service_state(), ServiceState::CreateJust);
+        c.update_topic_subscribe_info("T", vec![pull_mq("T", 0), pull_mq("T", 1)]);
+        // 未启动 fetch 即 Err（Java isRunning）。
+        assert!(c.fetch_subscribe_message_queues("T").is_err());
+        c.start();
+        assert_eq!(c.service_state(), ServiceState::Running);
+        let mqs = c
+            .fetch_subscribe_message_queues("T")
+            .expect("routing hit");
+        assert_eq!(mqs.len(), 2);
+        assert!(c.fetch_subscribe_message_queues("NOPE").is_err(), "无路由 Err");
+        assert!(c
+            .fetch_subscribe_message_queues("EMPTY")
+            .is_err());
+
+        // registerMessageQueueListener：topic 入 registerTopics + listener 生效。
+        let fired = Arc::new(AtomicI64::new(0));
+        let fired2 = Arc::clone(&fired);
+        let listener: MessageQueueListener = Arc::new(move |topic, all, divided| {
+            assert_eq!(topic, "T");
+            fired2.fetch_add((all.len() + divided.len()) as i64, Ordering::SeqCst);
+        });
+        c.register_message_queue_listener("T", Arc::clone(&listener));
+        assert!(c.register_topics().contains(&"T".to_string()));
+        let l = c.message_queue_listener().expect("listener stored");
+        let (all, divided) = (
+            [pull_mq("T", 0)].into_iter().collect(),
+            [pull_mq("T", 1)].into_iter().collect(),
+        );
+        l("T", &all, &divided);
+        assert_eq!(fired.load(Ordering::SeqCst), 2);
+        // copySubscription：start 时 registerTopics 已复制为 "*" 订阅。
+        let c2 = DefaultMQPullConsumer::new("G-copy", Arc::clone(&broker));
+        c2.update_topic_subscribe_info("T", vec![pull_mq("T", 0)]);
+        c2.register_message_queue_listener("T", listener);
+        c2.start();
+        assert_eq!(c2.get_subscription("T").map(|s| s.sub_string), Some("*".to_string()));
+        // 订阅自动补齐（subscriptionAutomatically.java:300-308）。
+        c2.subscription_automatically("NEW");
+        assert!(c2.get_subscription("NEW").is_some());
+
+        // checkConfig：DEFAULT 组拒绝（MixAll.DEFAULT_CONSUMER_GROUP）。
+        let bad = DefaultMQPullConsumer::new("DEFAULT_CONSUMER", Arc::clone(&broker));
+        assert!(bad.start_checked().is_err());
+        assert_eq!(bad.service_state(), ServiceState::CreateJust);
+        // suspend/timeout 倒挂拒绝。
+        let bad2 = DefaultMQPullConsumer::new("G-bad2", Arc::clone(&broker));
+        bad2.set_consumer_timeout_millis_when_suspend(1000);
+        bad2.set_broker_suspend_max_time_millis(2000);
+        assert!(bad2.start_checked().is_err());
+        // 重复 start 拒绝（Java serviceState 非 CREATE_JUST 抛错）。
+        assert!(c.start_checked().is_err());
+        // 超时 accessors + unit/model 开关。
+        assert_eq!(c.broker_suspend_max_time_millis(), 20_000);
+        assert_eq!(c.consumer_timeout_millis_when_suspend(), 30_000);
+        assert_eq!(c.consumer_pull_timeout_millis(), 10_000);
+        c.set_consumer_pull_timeout_millis(5000);
+        assert_eq!(c.consumer_pull_timeout_millis(), 5000);
+        c.set_unit_mode(true);
+        assert!(c.is_unit_mode());
+        assert!(c.pull_wrapper().is_unit_mode());
+        c.set_message_model_clustering(false);
+        assert!(!c.is_clustering());
+        // shutdown 落 SHUTDOWN_ALREADY。
+        c.shutdown();
+        assert_eq!(c.service_state(), ServiceState::ShutdownAlready);
+        assert!(c.pull(&pull_mq("T", 0), "*", 0, 32).is_err());
+    }
+
+    #[test]
+    fn pull_api_wrapper_tag_refilter_and_suggest_table() {
+        // Java PullAPIWrapper.java:70-126 processPullResult + 选路表。
+        let wrapper = PullAPIWrapper::new("G-w", false);
+        assert_eq!(wrapper.consumer_group(), "G-w");
+        let mq = pull_mq("T", 0);
+        // 默认 MASTER_ID（MixAll.MASTER_ID = 0）。
+        assert_eq!(wrapper.recalculate_pull_from_which_node(&mq), 0);
+        assert!(!wrapper.is_connect_broker_by_user());
+        wrapper.set_connect_broker_by_user(true);
+        wrapper.set_default_broker_id(7);
+        assert_eq!(wrapper.get_default_broker_id(), 7);
+        assert_eq!(wrapper.recalculate_pull_from_which_node(&mq), 7);
+        wrapper.set_connect_broker_by_user(false);
+
+        // Ext suggest 更新选路表（updatePullFromWhichNode.java:118-126）。
+        let ext = PullResultExt::from_pull_result(
+            PullResult {
+                pull_status: PullStatus::Found,
+                next_begin_offset: 5,
+                min_offset: 0,
+                max_offset: 9,
+                msg_found_list: vec![],
+            },
+            3,
+        );
+        assert_eq!(ext.pull_status(), PullStatus::Found);
+        assert_eq!(ext.next_begin_offset(), 5);
+        assert_eq!(ext.min_offset(), 0);
+        assert_eq!(ext.max_offset(), 9);
+        assert!(ext.msg_found_list().is_empty());
+        let sub = build_subscription_data("T", "*");
+        let out = wrapper.process_pull_result_ext(&mq, ext, &sub);
+        assert_eq!(out.pull_status, PullStatus::Found);
+        assert_eq!(wrapper.recalculate_pull_from_which_node(&mq), 3);
+
+        // FOUND + TAG 二次过滤（PullAPIWrapper.java:80-89）。
+        let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut keep = MessageExt::new("T", b"k".to_vec(), host);
+        keep.message.set_tags("TagA");
+        let mut drop_ = MessageExt::new("T", b"d".to_vec(), host);
+        drop_.message.set_tags("TagB");
+        let mixed = PullResult {
+            pull_status: PullStatus::Found,
+            next_begin_offset: 2,
+            min_offset: 0,
+            max_offset: 2,
+            msg_found_list: vec![keep, drop_],
+        };
+        let sub_a = build_subscription_data("T", "TagA");
+        let out = wrapper.process_pull_result(&mq, mixed, &sub_a);
+        assert_eq!(out.msg_found_list.len(), 1);
+        assert_eq!(
+            out.msg_found_list[0].message.get_tags().map(String::as_str),
+            Some("TagA")
+        );
+    }
+
+    #[test]
+    fn message_selector_constructors_match_java() {
+        // Java MessageSelector.java: bySql/byTag。
+        let sql = MessageSelector::by_sql("a > 5");
+        assert_eq!(sql.expression_type(), "SQL92");
+        assert_eq!(sql.expression(), "a > 5");
+        let tag = MessageSelector::by_tag("TagA || TagB");
+        assert_eq!(tag.expression_type(), "TAG");
+        assert_eq!(tag.expression(), "TagA || TagB");
+        let sub = build_subscription_data_with_selector("T", &sql);
+        assert_eq!(sub.expression_type, "SQL92");
+        assert_eq!(sub.sub_string, "a > 5");
+        // 空表达式退化为全订阅。
+        let empty = build_subscription_data_with_selector("T", &MessageSelector::by_sql(""));
+        assert_eq!(empty.sub_string, "*");
+        assert_eq!(empty.expression_type, "TAG");
+        let star = build_subscription_data("T", "");
+        assert_eq!(star.sub_string, "*");
     }
 }
