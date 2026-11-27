@@ -386,6 +386,108 @@ impl Message {
             level.to_string(),
         );
     }
+
+    /// Java: `Message#setProperties`（Message.java:191-193，包内可见；
+    /// Rust 侧取 `pub`，整体替换属性表）。
+    /// 偏差上报：Java 直接引用赋值（`this.properties = properties`，与调用方
+    /// 共享同一 map）；Rust 按值接收并整体替换，无别名语义。
+    pub fn set_properties(&mut self, properties: HashMap<String, String>) {
+        self.properties = properties;
+    }
+
+    /// Java: `MessageAccessor#setTransferFlag`（MessageAccessor.java:37-39）。
+    pub fn set_transfer_flag(&mut self, unit: &str) {
+        self.put_property(message_const::PROPERTY_TRANSFER_FLAG, unit);
+    }
+
+    /// Java: `MessageAccessor#getTransferFlag`（MessageAccessor.java:45-47）。
+    pub fn get_transfer_flag(&self) -> Option<&String> {
+        self.get_property(message_const::PROPERTY_TRANSFER_FLAG)
+    }
+
+    /// Java: `MessageAccessor#setCorrectionFlag`（MessageAccessor.java:49-51）。
+    pub fn set_correction_flag(&mut self, unit: &str) {
+        self.put_property(message_const::PROPERTY_CORRECTION_FLAG, unit);
+    }
+
+    /// Java: `MessageAccessor#getCorrectionFlag`（MessageAccessor.java:53-55）。
+    pub fn get_correction_flag(&self) -> Option<&String> {
+        self.get_property(message_const::PROPERTY_CORRECTION_FLAG)
+    }
+
+    /// Java: `MessageAccessor#setOriginMessageId`（MessageAccessor.java:57-59）。
+    pub fn set_origin_message_id(&mut self, origin_message_id: &str) {
+        self.put_property(
+            message_const::PROPERTY_ORIGIN_MESSAGE_ID,
+            origin_message_id,
+        );
+    }
+
+    /// Java: `MessageAccessor#getOriginMessageId`（MessageAccessor.java:61-63）。
+    pub fn get_origin_message_id(&self) -> Option<&String> {
+        self.get_property(message_const::PROPERTY_ORIGIN_MESSAGE_ID)
+    }
+
+    /// Java: `MessageAccessor#setMQ2Flag`（MessageAccessor.java:65-67）。
+    pub fn set_mq2_flag(&mut self, flag: &str) {
+        self.put_property(message_const::PROPERTY_MQ2_FLAG, flag);
+    }
+
+    /// Java: `MessageAccessor#getMQ2Flag`（MessageAccessor.java:69-71）。
+    pub fn get_mq2_flag(&self) -> Option<&String> {
+        self.get_property(message_const::PROPERTY_MQ2_FLAG)
+    }
+
+    /// Java: `MessageAccessor#setReconsumeTime`（MessageAccessor.java:73-75）。
+    pub fn set_reconsume_time(&mut self, reconsume_times: &str) {
+        self.put_property(message_const::PROPERTY_RECONSUME_TIME, reconsume_times);
+    }
+
+    /// Java: `MessageAccessor#getReconsumeTime`（MessageAccessor.java:77-79）。
+    pub fn get_reconsume_time(&self) -> Option<&String> {
+        self.get_property(message_const::PROPERTY_RECONSUME_TIME)
+    }
+
+    /// Java: `MessageAccessor#setMaxReconsumeTimes`（MessageAccessor.java:81-83）。
+    pub fn set_max_reconsume_times(&mut self, max_reconsume_times: &str) {
+        self.put_property(
+            message_const::PROPERTY_MAX_RECONSUME_TIMES,
+            max_reconsume_times,
+        );
+    }
+
+    /// Java: `MessageAccessor#getMaxReconsumeTimes`（MessageAccessor.java:85-87）。
+    pub fn get_max_reconsume_times(&self) -> Option<&String> {
+        self.get_property(message_const::PROPERTY_MAX_RECONSUME_TIMES)
+    }
+
+    /// Java: `MessageAccessor#setConsumeStartTimeStamp`（MessageAccessor.java:89-91）。
+    pub fn set_consume_start_timestamp(&mut self, timestamp: &str) {
+        self.put_property(
+            message_const::PROPERTY_CONSUME_START_TIMESTAMP,
+            timestamp,
+        );
+    }
+
+    /// Java: `MessageAccessor#getConsumeStartTimeStamp`（MessageAccessor.java:93-95）。
+    pub fn get_consume_start_timestamp(&self) -> Option<&String> {
+        self.get_property(message_const::PROPERTY_CONSUME_START_TIMESTAMP)
+    }
+
+    /// Java: `MessageAccessor#cloneMessage`（MessageAccessor.java:117-123）——
+    /// `new Message(topic, body)` + `setFlag` + `setProperties`。
+    /// 偏差上报：Java `setProperties` 为引用赋值（新旧消息共享同一 map）；
+    /// 此处克隆属性表，无别名；`transactionId` 内存字段按原文不复制
+    /// （新 `Message#transactionId` 为 `None`）。
+    pub fn clone_message(&self) -> Message {
+        Message {
+            topic: self.topic.clone(),
+            properties: self.properties.clone(),
+            body: self.body.clone(),
+            flag: self.flag,
+            transaction_id: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +633,135 @@ impl MessageExt {
     /// Java: `MessageExt#setStoreHostAddressV6Flag`（MessageExt.java:196）。
     pub fn set_store_host_address_v6_flag(&mut self) {
         self.sys_flag |= message_sys_flag::STOREHOSTADDRESS_V6_FLAG;
+    }
+
+    /// Java: `MessageExt#getBrokerName`（MessageExt.java:112-114）。
+    pub fn get_broker_name(&self) -> Option<&String> {
+        self.broker_name.as_ref()
+    }
+
+    /// Java: `MessageExt#setBrokerName`（MessageExt.java:116-118）。
+    pub fn set_broker_name(&mut self, broker_name: String) {
+        self.broker_name = Some(broker_name);
+    }
+
+    /// Java: `MessageExt#getQueueId`（MessageExt.java:120-122）。
+    pub fn get_queue_id(&self) -> i32 {
+        self.queue_id
+    }
+
+    /// Java: `MessageExt#setQueueId`（MessageExt.java:124-126）。
+    pub fn set_queue_id(&mut self, queue_id: i32) {
+        self.queue_id = queue_id;
+    }
+
+    /// Java: `MessageExt#getQueueOffset`（对应 setQueueOffset，212-214 行区）。
+    pub fn get_queue_offset(&self) -> i64 {
+        self.queue_offset
+    }
+
+    /// Java: `MessageExt#setQueueOffset`（MessageExt.java:212-214）。
+    pub fn set_queue_offset(&mut self, queue_offset: i64) {
+        self.queue_offset = queue_offset;
+    }
+
+    /// Java: `MessageExt#getCommitLogOffset`（对应 setCommitLogOffset，220-222 行区）。
+    pub fn get_commit_log_offset(&self) -> i64 {
+        self.commit_log_offset
+    }
+
+    /// Java: `MessageExt#setCommitLogOffset`（MessageExt.java:220-222）。
+    pub fn set_commit_log_offset(&mut self, commit_log_offset: i64) {
+        self.commit_log_offset = commit_log_offset;
+    }
+
+    /// Java: `MessageExt#getStoreSize`（对应 setStoreSize，228-230 行区）。
+    pub fn get_store_size(&self) -> i32 {
+        self.store_size
+    }
+
+    /// Java: `MessageExt#setStoreSize`（MessageExt.java:228-230）。
+    pub fn set_store_size(&mut self, store_size: i32) {
+        self.store_size = store_size;
+    }
+
+    /// Java: `MessageExt#getSysFlag`（对应 setSysFlag，188-194 行区）。
+    pub fn get_sys_flag(&self) -> i32 {
+        self.sys_flag
+    }
+
+    /// Java: `MessageExt#setSysFlag`（MessageExt.java:192-194）。
+    pub fn set_sys_flag(&mut self, sys_flag: i32) {
+        self.sys_flag = sys_flag;
+    }
+
+    /// Java: `MessageExt#getBornTimestamp`（MessageExt.java:128-130）。
+    pub fn get_born_timestamp(&self) -> i64 {
+        self.born_timestamp
+    }
+
+    /// Java: `MessageExt#setBornTimestamp`（MessageExt.java:132-134）。
+    pub fn set_born_timestamp(&mut self, born_timestamp: i64) {
+        self.born_timestamp = born_timestamp;
+    }
+
+    /// Java: `MessageExt#getStoreTimestamp`（MessageExt.java:164-166）。
+    pub fn get_store_timestamp(&self) -> i64 {
+        self.store_timestamp
+    }
+
+    /// Java: `MessageExt#setStoreTimestamp`（MessageExt.java:168-170）。
+    pub fn set_store_timestamp(&mut self, store_timestamp: i64) {
+        self.store_timestamp = store_timestamp;
+    }
+
+    /// Java: `MessageExt#getMsgId`（MessageExt.java:180-182）。
+    pub fn get_msg_id(&self) -> &str {
+        &self.msg_id
+    }
+
+    /// Java: `MessageExt#setMsgId`（MessageExt.java:184-186）。
+    pub fn set_msg_id(&mut self, msg_id: String) {
+        self.msg_id = msg_id;
+    }
+
+    /// Java: `MessageExt#getBodyCRC`（MessageExt.java:200-202）。
+    pub fn get_body_crc(&self) -> i32 {
+        self.body_crc
+    }
+
+    /// Java: `MessageExt#setBodyCRC`（MessageExt.java:204-206）。
+    pub fn set_body_crc(&mut self, body_crc: i32) {
+        self.body_crc = body_crc;
+    }
+
+    /// Java: `MessageExt#getReconsumeTimes`（对应 setReconsumeTimes，236-238 行区）。
+    pub fn get_reconsume_times(&self) -> i32 {
+        self.reconsume_times
+    }
+
+    /// Java: `MessageExt#setReconsumeTimes`（MessageExt.java:236-238）。
+    pub fn set_reconsume_times(&mut self, reconsume_times: i32) {
+        self.reconsume_times = reconsume_times;
+    }
+
+    /// Java: `MessageExt#getPreparedTransactionOffset`
+    /// （对应 setPreparedTransactionOffset，244-246 行区）。
+    pub fn get_prepared_transaction_offset(&self) -> i64 {
+        self.prepared_transaction_offset
+    }
+
+    /// Java: `MessageExt#setPreparedTransactionOffset`（MessageExt.java:244-246）。
+    pub fn set_prepared_transaction_offset(&mut self, offset: i64) {
+        self.prepared_transaction_offset = offset;
+    }
+
+    /// Java: `MessageExt#getBornHostString`（MessageExt.java:144-152）——
+    /// bornHost 的 IP 字面量（`InetAddress#getHostAddress`），null-safe 为空串。
+    /// 偏差上报：`getBornHostNameString`（153-161 行，触发反向 DNS 解析主机名）
+    /// std-only 无解析器，刻意不移植。
+    pub fn get_born_host_string(&self) -> String {
+        self.born_socket_addr().ip().to_string()
     }
 
     /// Java: `MessageExt#parseTopicFilterType`（MessageExt.java:63-69）——
@@ -1591,7 +1822,7 @@ fn uniq_fix_string() -> String {
 }
 
 /// Java: `UtilAll#getIP` 成功分支（本机 IPv4；UDP connect 只做路由查询，
-/// 不发送任何报文）+ 失败回退 `createFakeIP`（142-149 行：当前毫秒 BE 后 4 字节）。
+/// 不发送任何报文）+ 失败回退 `createFakeIP`。
 fn local_ipv4_bytes() -> [u8; 4] {
     std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|s| {
@@ -1603,10 +1834,7 @@ fn local_ipv4_bytes() -> [u8; 4] {
             std::net::IpAddr::V4(v4) => Some(v4.octets()),
             _ => None,
         })
-        .unwrap_or_else(|| {
-            let b = now_millis().to_be_bytes();
-            [b[4], b[5], b[6], b[7]]
-        })
+        .unwrap_or_else(create_fake_ip)
 }
 
 /// Java classloader-hash 等价：进程内稳定、进程间任意
@@ -1642,6 +1870,94 @@ pub fn set_uniq_id(msg: &mut Message) {
         let id = create_uniq_id();
         msg.put_property(message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX, &id);
     }
+}
+
+/// Java: `getUniqID`（138-140 行）。
+pub fn get_uniq_id(msg: &Message) -> Option<&String> {
+    msg.get_property(message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+}
+
+/// Java: `createFakeIP`（142-149 行）——当前毫秒 BE 8 字节取后 4 字节。
+/// `local_ipv4_bytes` 的回退路径与此同义（见该函数注）。
+pub fn create_fake_ip() -> [u8; 4] {
+    let b = now_millis().to_be_bytes();
+    [b[4], b[5], b[6], b[7]]
+}
+
+/// Java: `getIPFromID`（100-107 行）——hex 解码后取前 `ipLength` 字节；
+/// 解码后 28 字节（56 hex 字符，IPv6）取 16，否则取 4（IPv4）。
+/// 过短/非法 hex → `Err`（Java 侧抛错）。
+pub fn get_ip_from_id(msg_id: &str) -> Result<Vec<u8>, String> {
+    let bytes = hex_to_bytes(msg_id).map_err(|e| format!("uniqID hex 非法：{}", e))?;
+    let ip_len = if bytes.len() == 28 { 16 } else { 4 };
+    if bytes.len() < ip_len {
+        return Err(format!("uniqID 过短：{} 字节", bytes.len()));
+    }
+    Ok(bytes[..ip_len].to_vec())
+}
+
+/// Java: `getPidFromID`（109-114 行）——`getShort(len-2-4-4-2)` 即 FIX 段内
+/// pid 位置（ip + 2 + 4 之後的可变段之前），`& 0xFFFF` 取无符号值。
+pub fn get_pid_from_id(msg_id: &str) -> Result<u16, String> {
+    let bytes = hex_to_bytes(msg_id).map_err(|e| format!("uniqID hex 非法：{}", e))?;
+    if bytes.len() < 12 {
+        return Err(format!("uniqID 过短：{} 字节", bytes.len()));
+    }
+    let off = bytes.len() - 2 - 4 - 4 - 2;
+    Ok(u16::from_be_bytes([bytes[off], bytes[off + 1]]))
+}
+
+/// Java: `getIPStrFromID`（92-98 行，`ipToIPv4Str`/`ipToIPv6Str`）。
+/// 偏差上报：`UtilAll#ipToIPv6Str` 输出全零填充无压缩形式；
+/// 此处 `Ipv6Addr#to_string` 按 RFC 5952 压缩（`::`），IPv4 点分形式一致。
+pub fn get_ip_str_from_id(msg_id: &str) -> Result<String, String> {
+    let ip = get_ip_from_id(msg_id)?;
+    if ip.len() == 16 {
+        let mut o = [0u8; 16];
+        o.copy_from_slice(&ip);
+        Ok(std::net::Ipv6Addr::from(o).to_string())
+    } else {
+        Ok(std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]).to_string())
+    }
+}
+
+/// Java: `getNearlyTimeFromID`（63-90 行）——可变段前 4 字节（BE u32，
+/// 相对本月1日0点的毫秒偏移）还原出消息创建时间。
+/// 返回毫秒时间戳（Java 返回 `Date`，此处取其 `getTime()` 值）。
+/// 偏差上报：Java `Calendar` 用默认时区，本实现按 UTC 取月初
+/// （与 `create_uniq_id` 同一基准，自洽；跨时区反查差整时区偏移）。
+/// 若 `月初 + span >= now` 则回退一个月（Java 80-84 行分支）。
+pub fn get_nearly_time_from_id(msg_id: &str) -> Result<i64, String> {
+    nearly_time_from_id_at(msg_id, now_millis())
+}
+
+/// `get_nearly_time_from_id` 的纯函数内核（`now_ms` 显式注入，便于单测 pin 住）。
+fn nearly_time_from_id_at(msg_id: &str, now_ms: i64) -> Result<i64, String> {
+    let bytes = hex_to_bytes(msg_id).map_err(|e| format!("uniqID hex 非法：{}", e))?;
+    let ip_len = if bytes.len() == 28 { 16 } else { 4 };
+    if bytes.len() < ip_len + 6 + 4 {
+        return Err(format!("uniqID 过短：{} 字节", bytes.len()));
+    }
+    let off = ip_len + 2 + 4;
+    let span_ms =
+        u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as i64;
+    let mut month_start = month_start_millis_utc(now_ms);
+    if month_start + span_ms >= now_ms {
+        month_start = prev_month_start_millis_utc(month_start);
+    }
+    Ok(month_start + span_ms)
+}
+
+/// 给定某月1日0点（UTC 毫秒），回退到上月1日0点。
+fn prev_month_start_millis_utc(month_start_ms: i64) -> i64 {
+    let (mut y, mut m, _) = civil_from_days(month_start_ms.div_euclid(86_400_000));
+    if m == 1 {
+        m = 12;
+        y -= 1;
+    } else {
+        m -= 1;
+    }
+    days_from_civil(y, m, 1) * 86_400_000
 }
 
 /// UTC 本月1日0点毫秒（Java `setStartTime` 月初归零语义，50-61 行；时区偏差见模块注）。
@@ -2542,5 +2858,187 @@ mod tests {
             MessageDecoder::decode_with_flags(&neg, true, true).is_err(),
             "负声明长度必须 Err"
         );
+    }
+
+    // ---- Wave C2：MessageAccessor / ClientIDSetter 余部 / MessageExt 读面 ----
+
+    /// Java: `MessageAccessor` 全面（MessageAccessor.java:29-123）——
+    /// set/clearProperties + 标志位存取 + cloneMessage。
+    #[test]
+    fn message_accessor_surface_matches_java() {
+        use super::message_const::*;
+        let mut m = super::Message::new("T", Some("TagA"), None, b"b".to_vec());
+        // setProperties 整体替换（Message.java:191；别名偏差见方法注）
+        let mut table = HashMap::new();
+        table.insert("K".to_string(), "V".to_string());
+        m.set_properties(table);
+        assert_eq!(m.get_property("K").map(|s| s.as_str()), Some("V"));
+        assert_eq!(m.get_tags(), None);
+        // clearProperty（Message.java:77；Accessor 29-31 行委托）
+        m.clear_property("K");
+        assert_eq!(m.get_property("K"), None);
+        m.clear_property("ABSENT"); // 空表/缺键静默（Java remove 同义）
+
+        m.set_transfer_flag("1");
+        assert_eq!(m.get_transfer_flag().map(|s| s.as_str()), Some("1"));
+        assert_eq!(m.get_property(PROPERTY_TRANSFER_FLAG).map(|s| s.as_str()), Some("1"));
+        m.set_correction_flag("C");
+        assert_eq!(m.get_correction_flag().map(|s| s.as_str()), Some("C"));
+        m.set_origin_message_id("OID");
+        assert_eq!(m.get_origin_message_id().map(|s| s.as_str()), Some("OID"));
+        m.set_mq2_flag("M");
+        assert_eq!(m.get_mq2_flag().map(|s| s.as_str()), Some("M"));
+        m.set_reconsume_time("3");
+        assert_eq!(m.get_reconsume_time().map(|s| s.as_str()), Some("3"));
+        m.set_max_reconsume_times("16");
+        assert_eq!(
+            m.get_max_reconsume_times().map(|s| s.as_str()),
+            Some("16")
+        );
+        assert_eq!(
+            m.get_property(PROPERTY_MAX_RECONSUME_TIMES).map(|s| s.as_str()),
+            Some("16")
+        );
+        m.set_consume_start_timestamp("1720000000000");
+        assert_eq!(
+            m.get_consume_start_timestamp().map(|s| s.as_str()),
+            Some("1720000000000")
+        );
+
+        // cloneMessage：topic/body/flag/properties 一致，transactionId 不复制
+        m.set_transaction_id("tx-9".to_string());
+        let c = m.clone_message();
+        assert_eq!(c.topic, m.topic);
+        assert_eq!(c.body, m.body);
+        assert_eq!(c.flag, m.flag);
+        assert_eq!(c.properties, m.properties);
+        assert_eq!(c.transaction_id, None);
+    }
+
+    /// Java: `getUniqID`（138-140 行）+ 字节布局三件套
+    /// （`getIPFromID` 100-107 / `getPidFromID` 109-114 / `createFakeIP` 142-149）。
+    #[test]
+    fn uniq_id_parse_matches_java_layout() {
+        use super::message_const::*;
+        let mut m = super::Message::new("T", None, None, b"x".to_vec());
+        assert_eq!(super::get_uniq_id(&m), None);
+        super::set_uniq_id(&mut m);
+        let id = super::get_uniq_id(&m).cloned().unwrap();
+        assert_eq!(id.len(), 32);
+
+        // IP 段 = 本机 IPv4（createUniqID FIX 前 4 字节），pid 段 = 当前进程
+        let ip = super::get_ip_from_id(&id).expect("ip");
+        assert_eq!(ip.len(), 4);
+        let pid = super::get_pid_from_id(&id).expect("pid");
+        assert_eq!(pid, std::process::id() as u16);
+        let ip_str = super::get_ip_str_from_id(&id).expect("ip str");
+        assert_eq!(
+            ip_str,
+            format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+        );
+
+        // 手工 FIX 布局：ip(4) + pid BE(2) + loader(4) + span(4) + seq(2)
+        let mut raw = vec![10u8, 0, 0, 5];
+        raw.extend_from_slice(&0x1234u16.to_be_bytes());
+        raw.extend_from_slice(&0xAABBCCDDu32.to_be_bytes());
+        raw.extend_from_slice(&0x00010203u32.to_be_bytes());
+        raw.extend_from_slice(&0x0042u16.to_be_bytes());
+        let hex: String = raw.iter().map(|b| format!("{:02X}", b)).collect();
+        assert_eq!(super::get_ip_from_id(&hex).unwrap(), vec![10, 0, 0, 5]);
+        assert_eq!(super::get_pid_from_id(&hex).unwrap(), 0x1234);
+        assert_eq!(super::get_ip_str_from_id(&hex).unwrap(), "10.0.0.5");
+
+        // 非法/过短 → Err（Java 侧抛错）
+        assert!(super::get_ip_from_id("ZZ").is_err());
+        assert!(super::get_ip_from_id("AABB").is_err());
+        assert!(super::get_pid_from_id("AABB").is_err());
+
+        // createFakeIP 形状：4 字节（当前毫秒 BE 后 4 字节）
+        let fake = super::create_fake_ip();
+        assert_eq!(fake.len(), 4);
+    }
+
+    /// Java: `getNearlyTimeFromID`（63-90 行）——可变段 span 还原创建时间；
+    /// 月初回退分支 pin 住；UTC 偏差见方法注。
+    #[test]
+    fn nearly_time_from_id_matches_java() {
+        // span = 1_234_567ms 的手工 ID（FIX 任意 10 字节 + span + seq）
+        let mut raw = vec![10u8, 0, 0, 5, 0, 1, 2, 3, 4, 5];
+        raw.extend_from_slice(&1_234_567u32.to_be_bytes());
+        raw.extend_from_slice(&1u16.to_be_bytes());
+        let hex: String = raw.iter().map(|b| format!("{:02X}", b)).collect();
+        // now 取同月月中：月初 + span < now → 直接相加
+        let nov1 = days_from_civil(2026, 11, 1) * 86_400_000;
+        let oct1 = days_from_civil(2026, 10, 1) * 86_400_000;
+        let now = nov1 + 10_000_000;
+        let t = nearly_time_from_id_at(&hex, now).expect("valid test id");
+        assert_eq!(t, nov1 + 1_234_567);
+        // now 取月初（月初 + span >= now）→ 回退上月
+        let early = nov1 + 100;
+        let t2 = nearly_time_from_id_at(&hex, early).expect("valid test id");
+        assert_eq!(t2, oct1 + 1_234_567);
+        // 真实 ID：反查落在 [本月初, now] 内
+        let real = super::create_uniq_id();
+        let rt = super::get_nearly_time_from_id(&real).expect("real id");
+        let now_ms = super::now_millis();
+        assert!(rt <= now_ms);
+        assert!(now_ms - rt < 32 * 86_400_000);
+    }
+
+    /// Java: MessageExt 读面（MessageExt.java:112-246）——getter/setter 对。
+    #[test]
+    fn message_ext_read_face_matches_java() {
+        let born = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 2), 8080);
+        let mut ext = super::MessageExt::new("T", b"b".to_vec(), born);
+        assert_eq!(ext.get_broker_name(), None);
+        ext.set_broker_name("broker-a".to_string());
+        assert_eq!(ext.get_broker_name().map(|s| s.as_str()), Some("broker-a"));
+        ext.set_queue_id(3);
+        assert_eq!(ext.get_queue_id(), 3);
+        ext.set_queue_offset(42);
+        assert_eq!(ext.get_queue_offset(), 42);
+        ext.set_commit_log_offset(1024);
+        assert_eq!(ext.get_commit_log_offset(), 1024);
+        ext.set_store_size(128);
+        assert_eq!(ext.get_store_size(), 128);
+        ext.set_sys_flag(4);
+        assert_eq!(ext.get_sys_flag(), 4);
+        ext.set_born_timestamp(100);
+        assert_eq!(ext.get_born_timestamp(), 100);
+        ext.set_store_timestamp(200);
+        assert_eq!(ext.get_store_timestamp(), 200);
+        ext.set_msg_id("MSGID".to_string());
+        assert_eq!(ext.get_msg_id(), "MSGID");
+        ext.set_body_crc(12345);
+        assert_eq!(ext.get_body_crc(), 12345);
+        ext.set_reconsume_times(2);
+        assert_eq!(ext.get_reconsume_times(), 2);
+        ext.set_prepared_transaction_offset(512);
+        assert_eq!(ext.get_prepared_transaction_offset(), 512);
+        // getBornHostString：IP 字面量
+        assert_eq!(ext.get_born_host_string(), "192.168.1.2");
+    }
+
+    /// Java: `messageProperties2String` 完整语义（MessageDecoder.java:411-447）——
+    /// 已收敛实现的行为 pin 住：null（None）跳过、末尾分隔符删除。
+    /// 注：本实现签名取 `HashMap<String, Option<String>>` 以承载 Java 的 null 值，
+    /// 非 null 路径与 `encode_properties` 逐字节一致（见下断言）。
+    #[test]
+    fn message_properties_to_string_pins_java_semantics() {
+        let mut opt = HashMap::new();
+        opt.insert("A".to_string(), Some("1".to_string()));
+        opt.insert("B".to_string(), None);
+        let s = super::message_properties_to_string(&opt);
+        assert_eq!(s, format!("A{}1", PROPERTY_NAME_VALUE_SEPARATOR));
+        // 非 null 路径与 encode_properties 同构
+        let mut plain = HashMap::new();
+        plain.insert("A".to_string(), "1".to_string());
+        assert_eq!(
+            super::encode_properties(&plain),
+            s.clone().into_bytes()
+        );
+        // 空表 → 空串（Java sb.length()==0 即返回 ""）
+        let empty: HashMap<String, Option<String>> = HashMap::new();
+        assert_eq!(super::message_properties_to_string(&empty), "");
     }
 }
