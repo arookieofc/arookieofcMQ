@@ -210,6 +210,57 @@ pub mod message_const {
 }
 
 // ---------------------------------------------------------------------------
+// MessageType —— 对齐 org.apache.rocketmq.common.message.MessageType
+// (tag 42df791, `common/.../common/message/MessageType.java:1-40`，
+// 枚举体约 29-34 行：Normal_Msg / Trans_Msg_Half / Trans_msg_Commit / Delay_Msg)
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.common.message.MessageType`（见上行号）。
+///
+/// - `SendMessageContext#setMsgType`（`client/hook/SendMessageContext.java:51-55`）
+///   缺省 `Normal_Msg`；半消息/延迟由发送核按属性改写（见 `client::hook` 注记）；
+/// - `TraceBean#setMsgType` 由发送/结束事务 trace 钩子填写，`TraceDataEncoder`
+///   按 `ordinal()` 编解码（见 `client::trace`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MessageType {
+    /// Java: `Normal_Msg`（`MessageType.java:30`）
+    #[default]
+    NormalMsg,
+    /// Java: `Trans_Msg_Half`（`MessageType.java:31`）
+    TransMsgHalf,
+    /// Java: `Trans_msg_Commit`（`MessageType.java:32`，原文大小写如此）
+    TransMsgCommit,
+    /// Java: `Delay_Msg`（`MessageType.java:33`）
+    DelayMsg,
+}
+
+impl MessageType {
+    /// Java: `MessageType.values()[i]`（`TraceDataEncoder.java` 编解码用下标）。
+    pub fn ordinal(self) -> usize {
+        match self {
+            MessageType::NormalMsg => 0,
+            MessageType::TransMsgHalf => 1,
+            MessageType::TransMsgCommit => 2,
+            MessageType::DelayMsg => 3,
+        }
+    }
+
+    /// Java: `MessageType.values()[Integer.parseInt(line[11])]`
+    /// （`TraceDataEncoder.java:decoder` Pub/EndTransaction 分支）。
+    /// 越界返回 `None`（Java 抛 `ArrayIndexOutOfBoundsException`；
+    /// 此处解码侧跳过该记录，见 `client::trace` 偏差注记）。
+    pub fn from_ordinal(i: usize) -> Option<Self> {
+        match i {
+            0 => Some(MessageType::NormalMsg),
+            1 => Some(MessageType::TransMsgHalf),
+            2 => Some(MessageType::TransMsgCommit),
+            3 => Some(MessageType::DelayMsg),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Message —— 对齐 org.apache.rocketmq.common.message.Message
 // ---------------------------------------------------------------------------
 

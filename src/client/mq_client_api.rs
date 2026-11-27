@@ -244,7 +244,8 @@ impl MQClientAPIImpl {
     /// 偏差：
     /// - `SendResult` 无 broker 名槽位（Java `MessageQueue.brokerName`），
     ///   `broker_name` 仅用于错误串与回调归属；
-    /// - `transactionId/regionId/traceOn` 无槽位，略去（Java 691-706 行）；
+    /// - `transactionId` 无槽位，略去（Java 692 行）；`regionId/traceOn/offsetMsgId`
+    ///   已对齐 693-706 行（见 `decode_send_response` 内注）；
     /// - `MessageBatch` 的 uniq 串联无对应概念，略去；
     ///   `msg_id` 取 broker 回传 `msgId`（与本文件既有同步实现一致）。
     pub fn process_send_response(
@@ -1783,9 +1784,25 @@ fn decode_send_response(
     let topic = strip_namespace(msg_topic, namespace);
     // Java: new MessageQueue(topic, brokerName, responseHeader.getQueueId())（681 行）
     // + new SendResult(sendStatus, uniqMsgId, msgId, messageQueue, queueOffset)（691 行）
+    // + regionId/traceOn 回填（693-706 行；`processSendResponse:693-705`）：
+    // region 取应答 `MSG_REGION`，缺/空回落 `MixAll.DEFAULT_TRACE_REGION_ID`；
+    // 仅 `TRACE_SWITCH == "false"` 时 traceOn=false，其余恒 true。
+    let broker_msg_id = response.get_ext_field("msgId").unwrap_or("").to_string();
+    let region = response
+        .get_ext_field(crate::common::message::message_const::PROPERTY_MSG_REGION)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| crate::common::mix_all::DEFAULT_TRACE_REGION_ID.to_string());
+    let trace_on = response
+        .get_ext_field(crate::common::message::message_const::PROPERTY_TRACE_SWITCH)
+        .map(|s| s != "false")
+        .unwrap_or(true);
     Ok(SendResult {
         send_status,
-        msg_id: response.get_ext_field("msgId").unwrap_or("").to_string(),
+        // 偏差：解码器无原消息（Java `getUniqID(msg)` 取 `UNIQ_KEY` 属性），
+        // `msg_id` 沿用既有口径（broker 回传 `msgId`，与本文件同步实现一致）；
+        // `offset_msg_id` 即该值（Java 691 行 `responseHeader.getMsgId()` 槽位）。
+        msg_id: broker_msg_id.clone(),
         message_queue_topic: topic,
         // Java 681 行 `brokerName` 即请求上下文的 broker（调用方传入）。
         message_queue_broker_name: broker_name.to_string(),
@@ -1797,6 +1814,9 @@ fn decode_send_response(
             .get_ext_field("msgLogOffset")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0),
+        region_id: Some(region),
+        trace_on,
+        offset_msg_id: broker_msg_id,
     })
 }
 

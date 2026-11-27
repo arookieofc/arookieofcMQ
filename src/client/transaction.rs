@@ -27,8 +27,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::hook::{EndTransactionContext, EndTransactionHook};
 use super::producer::SendStatus;
 use super::rebalance::MessageQueue;
+use super::trace::{AsyncTraceDispatcher, DispatcherType, EndTransactionTraceHookImpl};
 use crate::broker::broker2client::msg_uniq_id;
 use crate::client::mq_client_api::EndTransactionSender;
 use crate::common::executor::CallerRunsThreadPool;
@@ -154,6 +156,12 @@ struct Inner {
     /// Java: `mQClientFactory.getMQClientAPIImpl()` 的 37 发射口
     /// （`endTransactionOneway` 经此发出；单测注入 Fake）。
     end_sender: Arc<dyn EndTransactionSender>,
+    /// Java: `DefaultMQProducerImpl#endTransactionHookList`（回查面投影；
+    /// 发送面同表位于 `DefaultMQProducer`，见该类型注记）。
+    end_transaction_hooks: Mutex<Vec<Arc<dyn EndTransactionHook>>>,
+    /// Java: `TransactionMQProducer#traceDispatcher`（`enableMsgTrace=true` 时装配；
+    /// 缺省 `None` = trace OFF）。
+    trace_dispatcher: Mutex<Option<Arc<AsyncTraceDispatcher>>>,
 }
 
 /// Java: `TransactionMQProducer` + `DefaultMQProducerImpl` 的事务分支。
@@ -193,7 +201,9 @@ impl TransactionMQProducer {
                     CHECK_REQUEST_HOLD_MAX,
                     &pool_name,
                 ),
-            end_sender,
+                end_sender,
+                end_transaction_hooks: Mutex::new(Vec::new()),
+                trace_dispatcher: Mutex::new(None),
             }),
         }
     }
@@ -214,6 +224,97 @@ impl TransactionMQProducer {
         listener: Arc<dyn TransactionCheckListener>,
     ) {
         *self.inner.deprecated_listener.lock().unwrap() = Some(listener);
+    }
+
+    // Wave D3 —— 回查面 endTransaction 钩子 + trace 门面
+    //
+    // 对齐 `DefaultMQProducerImpl#registerEndTransactionHook /
+    // hasEndTransactionHook / executeEndTransactionHook(:990-1000) /
+    // doExecuteEndTransactionHook(:1002-1015)`（tag 42df791 原文）。
+    // 回查链 `checkTransactionState:410` 以 `fromTransactionCheck=true` 调用；
+    // 发送面 `endTransaction:1368`（`fromCheck=false`）位于
+    // `DefaultMQProducer::end_transaction`，见该方法注记。
+
+    /// Java: `registerEndTransactionHook`
+    pub fn register_end_transaction_hook(&self, hook: Arc<dyn EndTransactionHook>) {
+        self.inner.end_transaction_hooks.lock().unwrap().push(hook);
+    }
+
+    /// Java: `hasEndTransactionHook`
+    pub fn has_end_transaction_hook(&self) -> bool {
+        !self.inner.end_transaction_hooks.lock().unwrap().is_empty()
+    }
+
+    /// Java: `executeEndTransactionHook`（`:990-1000`；逐钩子吞错继续）。
+    pub fn execute_end_transaction_hook(&self, ctx: &EndTransactionContext) {
+        for hook in self.inner.end_transaction_hooks.lock().unwrap().iter() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.end_transaction(ctx);
+            }));
+        }
+    }
+
+    /// Java: `doExecuteEndTransactionHook(msg, msgId, brokerAddr, state, fromCheck)`
+    /// （`:1002-1015`；空表跳过）。回查面 `from_transaction_check=true`，
+    /// `transactionId` 取回查头透传值（Java `:1371` 以外回查链无 `msg.getTransactionId()`，
+    /// `doExecute` 统一读 `msg.getTransactionId()`；`MessageExt` 此处取消息属性
+    /// `__transactionId__`，缺省空串，见偏差注）。
+    pub fn do_execute_end_transaction_hook(
+        &self,
+        msg: &Message,
+        msg_id: &str,
+        broker_addr: &str,
+        state: LocalTransactionState,
+        from_transaction_check: bool,
+    ) {
+        if !self.has_end_transaction_hook() {
+            return;
+        }
+        let ctx = EndTransactionContext {
+            producer_group: self.inner.producer_group.clone(),
+            message: msg.clone(),
+            broker_addr: broker_addr.to_string(),
+            msg_id: msg_id.to_string(),
+            transaction_id: msg
+                .get_property(message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default(),
+            transaction_state: state,
+            from_transaction_check,
+        };
+        self.execute_end_transaction_hook(&ctx);
+    }
+
+    /// Java: `TransactionMQProducer(namespace, group, rpcHook, enableMsgTrace,
+    /// customizedTraceTopic)` 构造块（`TransactionMQProducer.java:54-55` 经
+    /// `super(...)` 复用 `DefaultMQProducer` 同名块）：`AsyncTraceDispatcher(PRODUCE)` +
+    /// `registerEndTransactionHook(new EndTransactionTraceHookImpl(...))`。
+    /// 偏差：发送面 `SendMessageTraceHookImpl` 挂在 `DefaultMQProducer` 表上，
+    /// 此处仅注册回查面可达的 endTransaction 钩子（同进程双表语义见模块头）。
+    pub fn enable_msg_trace(&self, customized_trace_topic: Option<&str>) {
+        let dispatcher = Arc::new(AsyncTraceDispatcher::new(
+            &self.inner.producer_group,
+            DispatcherType::Produce,
+            customized_trace_topic,
+        ));
+        self.register_end_transaction_hook(Arc::new(EndTransactionTraceHookImpl::new(
+            Arc::clone(&dispatcher),
+        )));
+        *self.inner.trace_dispatcher.lock().unwrap() = Some(dispatcher);
+    }
+
+    /// trace dispatcher 投影（`None` = OFF）。
+    pub fn trace_dispatcher(&self) -> Option<Arc<AsyncTraceDispatcher>> {
+        self.inner.trace_dispatcher.lock().unwrap().clone()
+    }
+
+    /// trace 上报排空（`AsyncTraceDispatcher#flush` 调用方驱动口径；OFF 时 no-op）。
+    pub fn flush_trace(&self) -> Result<(), String> {
+        if let Some(d) = self.trace_dispatcher() {
+            return d.flush();
+        }
+        Ok(())
     }
 
     /// Java: `DefaultMQProducerImpl#checkTransactionState(addr, msg, header)`
@@ -292,7 +393,7 @@ impl TransactionMQProducer {
     /// msgId = `UNIQ_CLIENT_MESSAGE_ID_KEYIDX` 缺省回落 `getMsgId`，
     /// 此处 `msg_uniq_id` 同义；transactionId 透传）→ 状态映射
     /// COMMIT→8 / ROLLBACK→12（warn）/ UNKNOW→NOT（warn）→ remark 组装 →
-    /// `doExecuteEndTransactionHook`（无 hook 基础设施，略去）→
+    /// `doExecuteEndTransactionHook(:410, fromTransactionCheck=true)` →
     /// `endTransactionOneway(brokerAddr, header, remark, 3000)`，
     /// 异常 `log.error("endTransactionOneway exception", e)`。
     /// （Java 的 3000ms 超时在 std-only 无对应——`invoke_oneway` 阻塞写出，偏差已注。）
@@ -343,12 +444,55 @@ impl TransactionMQProducer {
             }
         }
         let remark = exception.map(|e| format!("checkLocalTransactionState Exception: {}", e));
+        // Java `:410`（`doExecuteEndTransactionHook(msg, uniqueKey, brokerAddr,
+        // localTransactionState, true)`）——回查面 `fromTransactionCheck=true`。
+        Self::do_execute_on_inner(
+            inner,
+            &message.message,
+            &this_header.msg_id,
+            broker_addr,
+            local_state,
+            true,
+        );
         if let Err(e) =
             inner
                 .end_sender
                 .end_transaction_oneway(broker_addr, &this_header, remark.as_deref())
         {
             eprintln!("endTransactionOneway exception {}", e);
+        }
+    }
+
+    /// `process_transaction_state` 内的 `doExecute`（`&Arc<Inner>` 可达的表操作；
+    /// 公开 `do_execute_end_transaction_hook(&self, ...)` 的内核，见该方法注记）。
+    fn do_execute_on_inner(
+        inner: &Arc<Inner>,
+        msg: &Message,
+        msg_id: &str,
+        broker_addr: &str,
+        state: LocalTransactionState,
+        from_transaction_check: bool,
+    ) {
+        if inner.end_transaction_hooks.lock().unwrap().is_empty() {
+            return;
+        }
+        let ctx = EndTransactionContext {
+            producer_group: inner.producer_group.clone(),
+            message: msg.clone(),
+            broker_addr: broker_addr.to_string(),
+            msg_id: msg_id.to_string(),
+            transaction_id: msg
+                .get_property(message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default(),
+            transaction_state: state,
+            from_transaction_check,
+        };
+        for hook in inner.end_transaction_hooks.lock().unwrap().iter() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.end_transaction(&ctx);
+            }));
         }
     }
 }

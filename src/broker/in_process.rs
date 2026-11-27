@@ -153,6 +153,26 @@ impl InProcessBroker {
                 message_queue_id: queue_id,
                 queue_offset: inner.message_ext.queue_offset,
                 queue_commit_log_offset: result.wrote_offset,
+                // 对齐 `processSendResponse:693-705`（region 回落 `DefaultRegion`；
+                // 仅 `TRACE_SWITCH == "false"` 时 traceOn=false）——进程内形态
+                // 直接读消息属性（远端形态读应答 ext，见 `decode_send_response`）。
+                // 偏差：`offset_msg_id`（Java 为 broker 侧 `brokerAddr+offset`
+                // 编码）进程内无此编码，留空（`TraceDataEncoder` 13 档兼容分支可读）。
+                region_id: Some(
+                    msg.properties
+                        .get(crate::common::message::message_const::PROPERTY_MSG_REGION)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            crate::common::mix_all::DEFAULT_TRACE_REGION_ID.to_string()
+                        }),
+                ),
+                trace_on: msg
+                    .properties
+                    .get(crate::common::message::message_const::PROPERTY_TRACE_SWITCH)
+                    .map(|s| s != "false")
+                    .unwrap_or(true),
+                offset_msg_id: String::new(),
             }),
             crate::store::commit_log::PutMessageStatus::MessageSizeExceeded => {
                 Err("MESSAGE_SIZE_EXCEEDED".to_string())

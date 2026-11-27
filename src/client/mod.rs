@@ -15,16 +15,25 @@
 
 pub mod client_remoting;
 pub mod consumer;
+pub mod hook;
 pub mod mq_client_api;
 pub mod process_queue;
 pub mod producer;
 pub mod rebalance;
+pub mod trace;
 pub mod transaction;
 
 pub use client_remoting::*;
 pub use consumer::*;
+pub use hook::*;
 pub use mq_client_api::*;
 pub use process_queue::*;
 pub use producer::*;
 pub use rebalance::*;
+pub use trace::*;
 pub use transaction::*;
+
+// `hook::*` 与 `mq_client_api::*` 均含 `SendMessageHook` / `SendMessageContext`
+// （后者为异步发送路径的最小 seam，见 `mq_client_api::AsyncSendOptions`）。
+// 扁平导出以 4.9.2 完整版（`hook`）为准，消除 `ambiguous_glob_reexports`。
+pub use hook::{SendMessageContext, SendMessageHook};
