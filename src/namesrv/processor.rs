@@ -10,13 +10,16 @@
 
 use std::sync::Arc;
 
+use super::kvconfig::KVConfigManager;
 use super::route::{RegisterBrokerResult, RouteInfoManager};
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 
 /// 对齐 org.apache.rocketmq.namesrv.processor.DefaultRequestProcessor
-/// 持有的 namesrvController.routeInfoManager
+/// 持有的 namesrvController.routeInfoManager + kvConfigManager
 pub struct NamesrvRequestContext {
     pub route_info_manager: Arc<RouteInfoManager>,
+    /// Java: namesrvController.getKvConfigManager()
+    pub kv_config_manager: Arc<KVConfigManager>,
 }
 
 /// Java: DefaultRequestProcessor#processRequest 的分发（节选两分支）
@@ -25,6 +28,10 @@ pub fn namesrv_request_processor(
     request: &RemotingCommand,
 ) -> RemotingCommand {
     match RequestCode::from_i32(request.code) {
+        Some(RequestCode::PutKvConfig) => put_kv_config(ctx, request),
+        Some(RequestCode::GetKvConfig) => get_kv_config(ctx, request),
+        Some(RequestCode::DeleteKvConfig) => delete_kv_config(ctx, request),
+        Some(RequestCode::GetKvListByNamespace) => get_kv_list_by_namespace(ctx, request),
         Some(RequestCode::RegisterBroker) => register_broker(ctx, request),
         Some(RequestCode::GetTopicRouteInfo) => get_route_info_by_topic(ctx, request),
         Some(RequestCode::UnregisterBroker) => {
@@ -83,6 +90,106 @@ pub fn namesrv_request_processor(
             let mut resp =
                 RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
             resp.remark = Some(format!("request type {} not supported", request.code));
+            resp
+        }
+    }
+}
+
+/// Java: `DefaultRequestProcessor#putKVConfig`（141-161 行）。
+///
+/// PutKVConfigRequestHeader 三字段均为 @CFNotNull（namespace/key/value）；
+/// 方法体内仅校验 namespace/key（147-151 行）→
+/// SYSTEM_ERROR + remark "namespace or key is null"。
+/// value 缺失时 Java 侧经 RemotingCommand decode 留 null（throw 在 try 内、
+/// catch 吞掉，RemotingCommand.java 253-256/281-283），`kvTable.put(key,null)`
+/// 直存；ext 缺字段 = None（Java null），与显式空串严格区分。
+fn put_kv_config(ctx: &NamesrvRequestContext, request: &RemotingCommand) -> RemotingCommand {
+    // Java 147 行：`requestHeader.getNamespace() == null || requestHeader.getKey() == null`
+    // （判 null 而非判空；ext 缺失 = null → 拒绝，显式空串 = 合法值 → 放行）
+    let namespace = request.get_ext_field("namespace");
+    let key = request.get_ext_field("key");
+    if namespace.is_none() || key.is_none() {
+        let mut resp =
+            RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        resp.remark = Some("namespace or key is null".into());
+        return resp;
+    }
+    // Java 152-156 行：value 不校验，None 即 null 直存
+    let value = request.get_ext_field("value");
+    ctx.kv_config_manager
+        .put_kv_config(namespace.unwrap(), key.unwrap(), value);
+    // Java 158-159 行：SUCCESS + remark null（remark 保持 None）
+    RemotingCommand::create_response(ResponseCode::Success, request.opaque)
+}
+
+/// Java: `DefaultRequestProcessor#getKVConfig`（163-185 行）。
+///
+/// GetKVConfigRequestHeader{namespace, key}（@CFNotNull 由框架层
+/// decodeCommandCustomHeader 校验，方法体内无空检查，直查 manager）。
+/// 缺 ext = Java null（decode 留 null，见 put 注释）：`configTable.get(null)`
+/// 缺失 → QUERY_NOT_FOUND；remark 按 Java null 拼接还原为 "null"。
+/// 命中 → GetKVConfigResponseHeader.value（ext 名 "value"，@CFNullable）
+/// + SUCCESS + remark null（175-180 行）；
+/// 未命中（含存值 null）→ QUERY_NOT_FOUND(22) + remark
+/// "No config item, Namespace: {ns} Key: {key}"（182-184 行）。
+fn get_kv_config(ctx: &NamesrvRequestContext, request: &RemotingCommand) -> RemotingCommand {
+    let namespace = request.get_ext_field("namespace");
+    let key = request.get_ext_field("key");
+    match ctx.kv_config_manager.get_kv_config(namespace, key) {
+        Some(value) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+            resp.set_ext_field("value", &value);
+            resp
+        }
+        None => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::QueryNotFound, request.opaque);
+            resp.remark = Some(format!(
+                "No config item, Namespace: {} Key: {}",
+                namespace.unwrap_or("null"),
+                key.unwrap_or("null")
+            ));
+            resp
+        }
+    }
+}
+
+/// Java: `DefaultRequestProcessor#deleteKVConfig`（187-201 行）——
+/// DeleteKVConfigRequestHeader{namespace, key}（@CFNotNull 框架层校验，
+/// 方法体内无空检查，直传 manager，null 照传）；恒 SUCCESS + remark null
+/// （198-199 行；manager 内 persist 照跑，131 行）。
+fn delete_kv_config(ctx: &NamesrvRequestContext, request: &RemotingCommand) -> RemotingCommand {
+    let namespace = request.get_ext_field("namespace");
+    let key = request.get_ext_field("key");
+    ctx.kv_config_manager.delete_kv_config(namespace, key);
+    RemotingCommand::create_response(ResponseCode::Success, request.opaque)
+}
+
+/// Java: `DefaultRequestProcessor#getKVListByNamespace`（451-469 行）——
+/// GetKVListByNamespaceRequestHeader{namespace}；缺 ext = null 直传，
+/// 命中 → body=KVTable.encode() 原始字节（460 行，变量名 jsonValue）+
+/// SUCCESS + remark null；未命中 → QUERY_NOT_FOUND +
+/// remark "No config item, Namespace: {ns}"（466-468 行，null 拼为 "null"）。
+fn get_kv_list_by_namespace(
+    ctx: &NamesrvRequestContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    let namespace = request.get_ext_field("namespace");
+    match ctx.kv_config_manager.get_kv_list_by_namespace(namespace) {
+        Some(json_value) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+            resp.body = Some(json_value);
+            resp
+        }
+        None => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::QueryNotFound, request.opaque);
+            resp.remark = Some(format!(
+                "No config item, Namespace: {}",
+                namespace.unwrap_or("null")
+            ));
             resp
         }
     }
@@ -294,8 +401,21 @@ mod tests {
     use super::*;
 
     fn ctx() -> NamesrvRequestContext {
+        // 每个 ctx 独占落盘文件（put/delete 写后落盘；temp 目录，互不干扰）
+        static CTX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = CTX_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "arookieofcMQ-kvctx-{}-{}.json",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_file(&p);
         NamesrvRequestContext {
             route_info_manager: Arc::new(RouteInfoManager::new()),
+            kv_config_manager: Arc::new(KVConfigManager::new(
+                p.to_string_lossy().into_owned(),
+            )),
         }
     }
 
@@ -493,5 +613,191 @@ mod tests {
         let missing = RemotingCommand::create_request(RequestCode::DeleteTopicInNamesrv);
         let resp3 = namesrv_request_processor(&c, &missing);
         assert_eq!(resp3.code, ResponseCode::SystemError as i32);
+    }
+
+    /// Java: PUT_KV_CONFIG —— 命中 SUCCESS + remark null；
+    /// 缺 namespace/key（@CFNotNull）→ SYSTEM_ERROR + "namespace or key is null"；
+    /// 缺 value 即 null 直存（put 本体仍 SUCCESS）。
+    /// 显式空串 namespace/key 合法（判 null 而非判空）。
+    #[test]
+    fn put_kv_config_over_network() {
+        let c = ctx();
+        let mut req = RemotingCommand::create_request(RequestCode::PutKvConfig);
+        req.set_ext_field("namespace", "NS_ORDER");
+        req.set_ext_field("key", "TopicTest");
+        req.set_ext_field("value", "broker-a:1");
+        let resp = namesrv_request_processor(&c, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert!(resp.remark.is_none(), "Java 原文 setRemark(null)");
+
+        // 缺 namespace → SYSTEM_ERROR
+        let mut bad = RemotingCommand::create_request(RequestCode::PutKvConfig);
+        bad.set_ext_field("key", "k");
+        bad.set_ext_field("value", "v");
+        let resp2 = namesrv_request_processor(&c, &bad);
+        assert_eq!(resp2.code, ResponseCode::SystemError as i32);
+        assert_eq!(resp2.remark.as_deref(), Some("namespace or key is null"));
+
+        // 缺 key → SYSTEM_ERROR
+        let mut bad2 = RemotingCommand::create_request(RequestCode::PutKvConfig);
+        bad2.set_ext_field("namespace", "NS");
+        bad2.set_ext_field("value", "v");
+        let resp3 = namesrv_request_processor(&c, &bad2);
+        assert_eq!(resp3.code, ResponseCode::SystemError as i32);
+        assert_eq!(resp3.remark.as_deref(), Some("namespace or key is null"));
+
+        // 缺 value → null 直存，本体仍 SUCCESS；后续 GET 取到 null → QUERY_NOT_FOUND
+        let mut noval = RemotingCommand::create_request(RequestCode::PutKvConfig);
+        noval.set_ext_field("namespace", "NS_NULL");
+        noval.set_ext_field("key", "k");
+        let resp4 = namesrv_request_processor(&c, &noval);
+        assert_eq!(resp4.code, ResponseCode::Success as i32);
+        assert!(resp4.remark.is_none());
+        let mut getnull = RemotingCommand::create_request(RequestCode::GetKvConfig);
+        getnull.set_ext_field("namespace", "NS_NULL");
+        getnull.set_ext_field("key", "k");
+        let resp5 = namesrv_request_processor(&c, &getnull);
+        assert_eq!(resp5.code, ResponseCode::QueryNotFound as i32);
+
+        // 显式空串 namespace 合法 → SUCCESS（与缺字段 null 严格区分）
+        let mut empty_ns = RemotingCommand::create_request(RequestCode::PutKvConfig);
+        empty_ns.set_ext_field("namespace", "");
+        empty_ns.set_ext_field("key", "k");
+        empty_ns.set_ext_field("value", "v");
+        assert_eq!(
+            namesrv_request_processor(&c, &empty_ns).code,
+            ResponseCode::Success as i32
+        );
+    }
+
+    /// Java: GET_KV_CONFIG —— 命中经 ext `value` 回传 + SUCCESS；
+    /// 未命中 → QUERY_NOT_FOUND(22) + "No config item, Namespace: {ns} Key: {key}"；
+    /// 缺 ext = null，remark 按 Java null 拼接还原为 "null"。
+    #[test]
+    fn get_kv_config_over_network() {
+        let c = ctx();
+        let mut put = RemotingCommand::create_request(RequestCode::PutKvConfig);
+        put.set_ext_field("namespace", "NS_ORDER");
+        put.set_ext_field("key", "TopicTest");
+        put.set_ext_field("value", "broker-a:1");
+        assert_eq!(namesrv_request_processor(&c, &put).code, ResponseCode::Success as i32);
+
+        let mut get = RemotingCommand::create_request(RequestCode::GetKvConfig);
+        get.set_ext_field("namespace", "NS_ORDER");
+        get.set_ext_field("key", "TopicTest");
+        let resp = namesrv_request_processor(&c, &get);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert!(resp.remark.is_none(), "Java 原文 setRemark(null)");
+        assert_eq!(resp.get_ext_field("value"), Some("broker-a:1"));
+
+        // 未命中 → QUERY_NOT_FOUND
+        let mut miss = RemotingCommand::create_request(RequestCode::GetKvConfig);
+        miss.set_ext_field("namespace", "NS_ORDER");
+        miss.set_ext_field("key", "NoSuchKey");
+        let resp2 = namesrv_request_processor(&c, &miss);
+        assert_eq!(resp2.code, ResponseCode::QueryNotFound as i32);
+        assert_eq!(
+            resp2.remark.as_deref(),
+            Some("No config item, Namespace: NS_ORDER Key: NoSuchKey")
+        );
+        assert!(resp2.body.is_none());
+
+        // 缺 namespace/key → null 查不到 → QUERY_NOT_FOUND，remark 拼 "null"
+        let miss2 = RemotingCommand::create_request(RequestCode::GetKvConfig);
+        let resp3 = namesrv_request_processor(&c, &miss2);
+        assert_eq!(resp3.code, ResponseCode::QueryNotFound as i32);
+        assert_eq!(
+            resp3.remark.as_deref(),
+            Some("No config item, Namespace: null Key: null")
+        );
+    }
+
+    /// Java: DELETE_KV_CONFIG —— 无空检查，恒 SUCCESS + remark null；
+    /// 删后 GET 转 QUERY_NOT_FOUND；删不存在的 key 同样 SUCCESS
+    #[test]
+    fn delete_kv_config_over_network() {
+        let c = ctx();
+        let mut put = RemotingCommand::create_request(RequestCode::PutKvConfig);
+        put.set_ext_field("namespace", "NS");
+        put.set_ext_field("key", "k");
+        put.set_ext_field("value", "v");
+        namesrv_request_processor(&c, &put);
+
+        let mut del = RemotingCommand::create_request(RequestCode::DeleteKvConfig);
+        del.set_ext_field("namespace", "NS");
+        del.set_ext_field("key", "k");
+        let resp = namesrv_request_processor(&c, &del);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert!(resp.remark.is_none(), "Java 原文 setRemark(null)");
+
+        // 删后读 → QUERY_NOT_FOUND
+        let mut get = RemotingCommand::create_request(RequestCode::GetKvConfig);
+        get.set_ext_field("namespace", "NS");
+        get.set_ext_field("key", "k");
+        assert_eq!(
+            namesrv_request_processor(&c, &get).code,
+            ResponseCode::QueryNotFound as i32
+        );
+
+        // 删不存在的 key → 仍 SUCCESS（Java 无检查直落 persist）
+        let mut del2 = RemotingCommand::create_request(RequestCode::DeleteKvConfig);
+        del2.set_ext_field("namespace", "NoNS");
+        del2.set_ext_field("key", "nokey");
+        let resp2 = namesrv_request_processor(&c, &del2);
+        assert_eq!(resp2.code, ResponseCode::Success as i32);
+        assert!(resp2.remark.is_none());
+
+        // 缺字段 null 照传 → 恒 SUCCESS + remark null
+        let del3 = RemotingCommand::create_request(RequestCode::DeleteKvConfig);
+        let resp3 = namesrv_request_processor(&c, &del3);
+        assert_eq!(resp3.code, ResponseCode::Success as i32);
+        assert!(resp3.remark.is_none());
+    }
+
+    /// Java: GET_KVLIST_BY_NAMESPACE —— 命中 body=KVTable.encode() + SUCCESS；
+    /// 未命中 → QUERY_NOT_FOUND + "No config item, Namespace: {ns}"；
+    /// 缺 namespace = null → "No config item, Namespace: null"。
+    #[test]
+    fn get_kv_list_by_namespace_over_network() {
+        use crate::namesrv::kvconfig::decode_kv_table;
+
+        let c = ctx();
+        for (k, v) in [("k1", "v1"), ("k2", "v2")] {
+            let mut put = RemotingCommand::create_request(RequestCode::PutKvConfig);
+            put.set_ext_field("namespace", "NS");
+            put.set_ext_field("key", k);
+            put.set_ext_field("value", v);
+            namesrv_request_processor(&c, &put);
+        }
+
+        let mut list = RemotingCommand::create_request(RequestCode::GetKvListByNamespace);
+        list.set_ext_field("namespace", "NS");
+        let resp = namesrv_request_processor(&c, &list);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert!(resp.remark.is_none(), "Java 原文 setRemark(null)");
+        let table = decode_kv_table(&resp.body.expect("命中必须带 body")).unwrap();
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.get("k1").and_then(|v| v.as_deref()), Some("v1"));
+        assert_eq!(table.get("k2").and_then(|v| v.as_deref()), Some("v2"));
+
+        // 未命中 → QUERY_NOT_FOUND
+        let mut miss = RemotingCommand::create_request(RequestCode::GetKvListByNamespace);
+        miss.set_ext_field("namespace", "NoNS");
+        let resp2 = namesrv_request_processor(&c, &miss);
+        assert_eq!(resp2.code, ResponseCode::QueryNotFound as i32);
+        assert_eq!(
+            resp2.remark.as_deref(),
+            Some("No config item, Namespace: NoNS")
+        );
+        assert!(resp2.body.is_none());
+
+        // 缺 namespace = null → QUERY_NOT_FOUND + "Namespace: null"
+        let miss2 = RemotingCommand::create_request(RequestCode::GetKvListByNamespace);
+        let resp3 = namesrv_request_processor(&c, &miss2);
+        assert_eq!(resp3.code, ResponseCode::QueryNotFound as i32);
+        assert_eq!(
+            resp3.remark.as_deref(),
+            Some("No config item, Namespace: null")
+        );
     }
 }

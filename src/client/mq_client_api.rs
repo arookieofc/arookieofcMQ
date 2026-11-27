@@ -360,18 +360,36 @@ impl MQClientAPIImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::namesrv::kvconfig::KVConfigManager;
     use crate::namesrv::processor::{namesrv_request_processor, NamesrvRequestContext};
     use crate::namesrv::route::RouteInfoManager;
     use std::sync::Arc;
+
+    /// 测试 ctx（kv 落盘走独占 temp 文件，互不干扰）。
+    fn test_ctx() -> NamesrvRequestContext {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "arookieofcMQ-kvctx-client-{}-{}.json",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_file(&p);
+        NamesrvRequestContext {
+            route_info_manager: Arc::new(RouteInfoManager::new()),
+            kv_config_manager: Arc::new(KVConfigManager::new(
+                p.to_string_lossy().into_owned(),
+            )),
+        }
+    }
 
     /// 协议契约联测：namesrv 处理器编码的路由 body 能被
     /// MQClientAPIImpl 侧的 TopicRouteData::decode_body 完整还原。
     /// （TCP 双进程链路见 main.rs 三进程演示。）
     #[test]
     fn route_body_encode_decode_contract() {
-        let ctx = NamesrvRequestContext {
-            route_info_manager: Arc::new(RouteInfoManager::new()),
-        };
+        let ctx = test_ctx();
         let mut reg = RemotingCommand::create_request(RequestCode::RegisterBroker);
         reg.set_ext_field("clusterName", "DefaultCluster");
         reg.set_ext_field("brokerName", "broker-a");
@@ -415,9 +433,7 @@ mod tests {
     /// 处理器编码的行格式 body 可被客户端侧对称还原（Java: TopicList.decode）。
     #[test]
     fn topic_list_body_contract() {
-        let ctx = NamesrvRequestContext {
-            route_info_manager: Arc::new(RouteInfoManager::new()),
-        };
+        let ctx = test_ctx();
         let mut reg = RemotingCommand::create_request(RequestCode::RegisterBroker);
         reg.set_ext_field("clusterName", "DefaultCluster");
         reg.set_ext_field("brokerName", "broker-a");

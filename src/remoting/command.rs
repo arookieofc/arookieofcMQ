@@ -124,6 +124,12 @@ pub enum RequestCode {
     GetConsumerListByGroup = 38,
     /// Java: `RequestCode#CHECK_TRANSACTION_STATE` = 39（broker → producer 回查方向）
     CheckTransactionState = 39,
+    /// Java: `RequestCode#PUT_KV_CONFIG` = 100（namesrv KV 配置写）
+    PutKvConfig = 100,
+    /// Java: `RequestCode#GET_KV_CONFIG` = 101（namesrv KV 配置读）
+    GetKvConfig = 101,
+    /// Java: `RequestCode#DELETE_KV_CONFIG` = 102（namesrv KV 配置删）
+    DeleteKvConfig = 102,
     RegisterBroker = 103,
     UnregisterBroker = 104,
     GetTopicRouteInfo = 105,
@@ -133,6 +139,8 @@ pub enum RequestCode {
     DeleteTopicInNamesrv = 216,
     /// Java: GET_TOPICS_BY_CLUSTER —— 按集群查 topic 列表
     GetTopicsByCluster = 224,
+    /// Java: `RequestCode#GET_KVLIST_BY_NAMESPACE` = 219（按 namespace 拉 KV 表）
+    GetKvListByNamespace = 219,
     /// Java: QUERY_DATA_VERSION —— broker 探询 namesrv 侧版本（needRegister）
     QueryDataVersion = 322,
 }
@@ -149,11 +157,15 @@ impl RequestCode {
             37 => Some(RequestCode::EndTransaction),
             38 => Some(RequestCode::GetConsumerListByGroup),
             39 => Some(RequestCode::CheckTransactionState),
+            100 => Some(RequestCode::PutKvConfig),
+            101 => Some(RequestCode::GetKvConfig),
+            102 => Some(RequestCode::DeleteKvConfig),
             103 => Some(RequestCode::RegisterBroker),
             104 => Some(RequestCode::UnregisterBroker),
             105 => Some(RequestCode::GetTopicRouteInfo),
             206 => Some(RequestCode::GetAllTopicList),
             216 => Some(RequestCode::DeleteTopicInNamesrv),
+            219 => Some(RequestCode::GetKvListByNamespace),
             224 => Some(RequestCode::GetTopicsByCluster),
             322 => Some(RequestCode::QueryDataVersion),
             _ => None,
@@ -319,6 +331,16 @@ mod tests {
         assert_eq!(RequestCode::CheckTransactionState as i32, 39);
         assert_eq!(RequestCode::from_i32(37), Some(RequestCode::EndTransaction));
         assert_eq!(RequestCode::from_i32(39), Some(RequestCode::CheckTransactionState));
+        // Java: PUT_KV_CONFIG=100, GET_KV_CONFIG=101, DELETE_KV_CONFIG=102,
+        // GET_KVLIST_BY_NAMESPACE=219（namesrv KVConfig 子系统）
+        assert_eq!(RequestCode::PutKvConfig as i32, 100);
+        assert_eq!(RequestCode::GetKvConfig as i32, 101);
+        assert_eq!(RequestCode::DeleteKvConfig as i32, 102);
+        assert_eq!(RequestCode::GetKvListByNamespace as i32, 219);
+        assert_eq!(RequestCode::from_i32(100), Some(RequestCode::PutKvConfig));
+        assert_eq!(RequestCode::from_i32(101), Some(RequestCode::GetKvConfig));
+        assert_eq!(RequestCode::from_i32(102), Some(RequestCode::DeleteKvConfig));
+        assert_eq!(RequestCode::from_i32(219), Some(RequestCode::GetKvListByNamespace));
         // RemotingSysResponseCode 4.9.2: SUCCESS=0, SYSTEM_ERROR=1, SYSTEM_BUSY=2,
         // REQUEST_CODE_NOT_SUPPORTED=3；RequestCode 4.9.2: END_TRANSACTION=37,
         // CHECK_TRANSACTION_STATE=39（均为事务链路码，数值逐一核对原文）
