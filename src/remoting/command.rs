@@ -4,6 +4,10 @@
 //! （SEND_MESSAGE / PULL_MESSAGE / HEART_BEAT / ...）都编码为它。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::OnceLock;
+
+use super::protocol::SerializeType;
 
 // ---------------------------------------------------------------------------
 // RemotingCommandType —— 对齐 org.apache.rocketmq.remoting.protocol.RemotingCommandType
@@ -100,6 +104,31 @@ impl LanguageCode {
             "PHP" => Some(LanguageCode::Php),
             "OMS" => Some(LanguageCode::Oms),
             _ => None,
+        }
+    }
+
+    /// Java: LanguageCode#name()（fastjson 枚举名写出）——
+    /// "JAVA"/"CPP"/"DOTNET"/"PYTHON"/"DELPHI"/"ERLANG"/"RUBY"/
+    /// "OTHER"/"HTTP"/"GO"/"PHP"/"OMS"。
+    ///
+    /// `Unknown` 无 Java 对应（Java 侧不可能出现未知枚举实例）；
+    /// Rust 扩展为 `"UNKNOWN"` 字面量（解码侧按未知名拒绝，
+    /// 对齐 Java fastjson 抛 JSONException，见 `json_header_decode`）。
+    pub fn name(self) -> &'static str {
+        match self {
+            LanguageCode::Java => "JAVA",
+            LanguageCode::Cpp => "CPP",
+            LanguageCode::DotNet => "DOTNET",
+            LanguageCode::Python => "PYTHON",
+            LanguageCode::Delphi => "DELPHI",
+            LanguageCode::Erlang => "ERLANG",
+            LanguageCode::Ruby => "RUBY",
+            LanguageCode::Other => "OTHER",
+            LanguageCode::Http => "HTTP",
+            LanguageCode::Go => "GO",
+            LanguageCode::Php => "PHP",
+            LanguageCode::Oms => "OMS",
+            LanguageCode::Unknown(_) => "UNKNOWN",
         }
     }
 }
@@ -231,11 +260,18 @@ pub struct RemotingCommand {
     pub ext_fields: HashMap<String, String>,
     /// Java: body
     pub body: Option<Vec<u8>>,
+    /// Java: serializeTypeCurrentRPC —— 本命令实际采用的头序列化分支。
+    ///
+    /// 构造时取进程级 `serializeTypeConfigInThisServer`
+    /// （Java 字段初值 `= serializeTypeConfigInThisServer`）；
+    /// 写出分支（`headerEncode`）与 mark 首字节均以它为准；
+    /// 解码侧由帧类型回填（`headerDecode` 后 `setSerializeTypeCurrentRPC(type)`）。
+    pub serialize_type_current_rpc: SerializeType,
 }
 
 impl RemotingCommand {
     pub fn create_request(code: RequestCode) -> Self {
-        Self {
+        let mut cmd = Self {
             code: code as i32,
             language: LanguageCode::Java,
             version: 0,
@@ -244,11 +280,16 @@ impl RemotingCommand {
             remark: None,
             ext_fields: HashMap::new(),
             body: None,
-        }
+            // Java: serializeTypeCurrentRPC 字段初值 = serializeTypeConfigInThisServer
+            serialize_type_current_rpc: serialize_type_config_in_this_server(),
+        };
+        // Java: createRequestCommand 内部 setCmdVersion(cmd)
+        set_cmd_version(&mut cmd);
+        cmd
     }
 
     pub fn create_response(code: ResponseCode, opaque: i64) -> Self {
-        Self {
+        let mut cmd = Self {
             code: code as i32,
             language: LanguageCode::Java,
             version: 0,
@@ -257,7 +298,12 @@ impl RemotingCommand {
             remark: None,
             ext_fields: HashMap::new(),
             body: None,
-        }
+            // Java: serializeTypeCurrentRPC 字段初值 = serializeTypeConfigInThisServer
+            serialize_type_current_rpc: serialize_type_config_in_this_server(),
+        };
+        // Java: createResponseCommand 内部 setCmdVersion(cmd)
+        set_cmd_version(&mut cmd);
+        cmd
     }
 
     /// Java: isResponseType()
@@ -284,11 +330,97 @@ impl RemotingCommand {
     }
 }
 
-/// Java: RemotingCommand 的静态 AtomicInteger requestIdProducer
+/// Java: RemotingCommand 的静态 AtomicInteger requestId
 fn next_opaque() -> i64 {
     use std::sync::atomic::{AtomicI64, Ordering};
     static SEQ: AtomicI64 = AtomicI64::new(0);
     SEQ.fetch_add(1, Ordering::SeqCst)
+}
+
+// ---------------------------------------------------------------------------
+// 进程级序列化配置 + 版本戳 —— 对齐 RemotingCommand 静态区
+// ---------------------------------------------------------------------------
+
+/// Java: RemotingCommand#SERIALIZE_TYPE_PROPERTY = "rocketmq.serialize.type"
+///（JVM 系统属性键；Rust 无 sysprop，按同优先级读同名环境变量）。
+pub const SERIALIZE_TYPE_PROPERTY: &str = "rocketmq.serialize.type";
+/// Java: RemotingCommand#SERIALIZE_TYPE_ENV = "ROCKETMQ_SERIALIZE_TYPE"
+///（环境变量；优先级低于上面的系统属性键）。
+pub const SERIALIZE_TYPE_ENV: &str = "ROCKETMQ_SERIALIZE_TYPE";
+/// Java: RemotingCommand#REMOTING_VERSION_KEY = "rocketmq.remoting.version"。
+///
+/// 注意 Java 此处是**纯系统属性、无环境变量回退**
+/// （`System.getProperty(REMOTING_VERSION_KEY)` 单参调用）；
+/// Rust 侧映射为同名环境变量（点分名需经 `env` 命令设置）。
+pub const REMOTING_VERSION_KEY: &str = "rocketmq.remoting.version";
+
+/// Java: `private static volatile int configVersion = -1`
+///（`setCmdVersion` 的缓存：≥0 命中；-1 表示尚未从系统属性读到版本）。
+static CONFIG_VERSION: AtomicI32 = AtomicI32::new(-1);
+
+/// Java static 块判定内核（可测）：sysprop/env 取值的处理。
+///
+/// - `None` / 空白 → `Ok(None)`（= 保持 JSON 默认；Java `isBlank` 分支）；
+/// - 合法名 → `Ok(Some(..))`；
+/// - 非法名 → `Err`（调用方 panic，措辞对齐 Java
+///   `throw new RuntimeException("parser specified protocol error. protocol=" + protocol, e)`）。
+///
+/// Java `SerializeType.valueOf` 大小写敏感、不 trim，此处同（仅空白性用
+/// trim 后判空，取值本身按原样匹配）。
+fn parse_serialize_type_config(raw: Option<&str>) -> Result<Option<SerializeType>, String> {
+    match raw {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(None),
+        Some(s) => SerializeType::from_name(s)
+            .map(Some)
+            .ok_or_else(|| format!("parser specified protocol error. protocol={}", s)),
+    }
+}
+
+/// Java: `private static SerializeType serializeTypeConfigInThisServer = SerializeType.JSON`
+/// + static 块。
+///
+/// 读取优先级与 Java 同（`System.getProperty(SERIALIZE_TYPE_PROPERTY,
+/// System.getenv(SERIALIZE_TYPE_ENV))`）：点分键环境变量优先，
+/// 其次 `ROCKETMQ_SERIALIZE_TYPE`；缺失/空白保持 JSON；非法值 panic
+///（对齐 Java static 块的 RuntimeException —— 类加载期直接失败）。
+fn serialize_type_config_in_this_server() -> SerializeType {
+    static CELL: OnceLock<SerializeType> = OnceLock::new();
+    *CELL.get_or_init(|| {
+        // Rust 无 sysprop：按 Java 优先级依次读同名环境变量。
+        let raw = match std::env::var(SERIALIZE_TYPE_PROPERTY).ok() {
+            Some(v) => Some(v),
+            None => std::env::var(SERIALIZE_TYPE_ENV).ok(),
+        };
+        parse_serialize_type_config(raw.as_deref())
+            .unwrap_or_else(|msg| panic!("{}", msg))
+            .unwrap_or(SerializeType::Json)
+    })
+}
+
+/// Java: `private static void setCmdVersion(RemotingCommand cmd)` —— 仅双向
+/// 构造入口调用（`createRequestCommand` / `createResponseCommand`）。
+///
+/// `configVersion >= 0` 直接复用；否则读 `rocketmq.remoting.version`
+///（Rust 映射见 `REMOTING_VERSION_KEY`）：缺失 → version 保持字段初值；
+/// 存在 → `Integer.parseInt`（非法抛 NumberFormatException，此处 panic，
+/// 措辞 `For input string: "..."` 与 Java 同）并回填缓存。
+///
+/// 精度：Java version 为 int；Rust 字段为 i16（二进制头本就只写 short，
+/// 见 `encode`），此处 `as` 截断与该既有窄化一致。
+fn set_cmd_version(cmd: &mut RemotingCommand) {
+    let cached = CONFIG_VERSION.load(Ordering::SeqCst);
+    if cached >= 0 {
+        cmd.version = cached as i16;
+        return;
+    }
+    if let Ok(v) = std::env::var(REMOTING_VERSION_KEY) {
+        let value: i32 = v
+            .parse()
+            .unwrap_or_else(|_| panic!("For input string: \"{}\"", v));
+        cmd.version = value as i16;
+        CONFIG_VERSION.store(value, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +514,96 @@ mod tests {
             LanguageCode::from_byte(9).to_byte(),
             LanguageCode::Cpp.to_byte(),
             "GO(9) 再编码不得错标为 CPP(1)"
+        );
+    }
+
+    /// Java static 块判定内核（`parse_serialize_type_config`）：
+    /// None/空白 → 保持 JSON 默认；合法名大小写敏感；非法名 Err
+    ///（调用方 panic，措辞对齐 Java RuntimeException）。
+    #[test]
+    fn serialize_type_config_parse() {
+        assert_eq!(parse_serialize_type_config(None), Ok(None));
+        assert_eq!(parse_serialize_type_config(Some("")), Ok(None));
+        assert_eq!(parse_serialize_type_config(Some("   ")), Ok(None));
+        assert_eq!(
+            parse_serialize_type_config(Some("JSON")),
+            Ok(Some(SerializeType::Json))
+        );
+        assert_eq!(
+            parse_serialize_type_config(Some("ROCKETMQ")),
+            Ok(Some(SerializeType::RocketMq))
+        );
+        // Java SerializeType.valueOf 大小写敏感
+        assert!(
+            parse_serialize_type_config(Some("json")).is_err(),
+            "小写 json 须拒（Java valueOf 大小写敏感）"
+        );
+        let err = parse_serialize_type_config(Some("FOO")).unwrap_err();
+        assert_eq!(err, "parser specified protocol error. protocol=FOO");
+    }
+
+    /// Java: `createRequestCommand` 出厂即带进程 serializeType
+    ///（默认 JSON）与 version 初值 0（无 `rocketmq.remoting.version` 时）。
+    ///
+    /// 进程环境读写（edition 2024 下 unsafe）：本仓库测试套件恒以
+    /// `--test-threads=1` 串行执行，此处读写前后复位，无数据竞争。
+    #[test]
+    fn create_request_defaults() {
+        // 防御性复位：本文件其它测试会写该进程级状态（单线程套件内串行，
+        // 此处显式复位使本用例与执行顺序无关）。
+        CONFIG_VERSION.store(-1, Ordering::SeqCst);
+        // SAFETY: 单线程测试，无并发 env 访问。
+        unsafe { std::env::remove_var(REMOTING_VERSION_KEY) };
+        let req = RemotingCommand::create_request(RequestCode::SendMessage);
+        assert_eq!(req.serialize_type_current_rpc, SerializeType::Json);
+        assert_eq!(req.version, 0, "无版本属性时 version 保持字段初值 0");
+        let resp = RemotingCommand::create_response(ResponseCode::Success, req.opaque);
+        assert_eq!(resp.serialize_type_current_rpc, SerializeType::Json);
+        assert_eq!(resp.version, 0, "createResponseCommand 同样走 setCmdVersion");
+    }
+
+    /// Java: `setCmdVersion` —— 属性存在则 stamp + 缓存；非法值 panic
+    ///（对齐 NumberFormatException 上浮）；缺失则保持初值。
+    #[test]
+    fn set_cmd_version_stamps_and_caches() {
+        CONFIG_VERSION.store(-1, Ordering::SeqCst);
+        // SAFETY: 单线程测试，无并发 env 访问。
+        unsafe { std::env::set_var(REMOTING_VERSION_KEY, "320") };
+        let cmd = RemotingCommand::create_request(RequestCode::HeartBeat);
+        assert_eq!(cmd.version, 320);
+        assert_eq!(CONFIG_VERSION.load(Ordering::SeqCst), 320);
+        // 缓存命中：删掉属性后新命令仍取缓存值（Java configVersion>=0 分支）
+        // SAFETY: 单线程测试，无并发 env 访问。
+        unsafe { std::env::remove_var(REMOTING_VERSION_KEY) };
+        let cmd2 = RemotingCommand::create_request(RequestCode::HeartBeat);
+        assert_eq!(cmd2.version, 320, "configVersion 缓存命中须复用");
+        // 复位：缺失属性 → 保持字段初值
+        CONFIG_VERSION.store(-1, Ordering::SeqCst);
+        // SAFETY: 单线程测试，无并发 env 访问。
+        unsafe { std::env::remove_var(REMOTING_VERSION_KEY) };
+        let cmd3 = RemotingCommand::create_request(RequestCode::HeartBeat);
+        assert_eq!(cmd3.version, 0);
+    }
+
+    /// Java: `Integer.parseInt` 非法输入抛 NumberFormatException ——
+    /// 此处 panic，措辞与 Java 同（`For input string: "..."`）。
+    /// 用 catch_unwind 自清进程状态（env + 缓存），不污染同进程其它测试。
+    #[test]
+    fn set_cmd_version_invalid_panics() {
+        CONFIG_VERSION.store(-1, Ordering::SeqCst);
+        // SAFETY: 单线程测试，无并发 env 访问。
+        unsafe { std::env::set_var(REMOTING_VERSION_KEY, "not-a-version") };
+        let r =
+            std::panic::catch_unwind(|| RemotingCommand::create_request(RequestCode::HeartBeat));
+        CONFIG_VERSION.store(-1, Ordering::SeqCst);
+        // SAFETY: 单线程测试，无并发 env 访问。
+        unsafe { std::env::remove_var(REMOTING_VERSION_KEY) };
+        let payload = r.expect_err("非法版本须 panic（Java NumberFormatException 上浮）");
+        let msg = payload.downcast_ref::<String>().expect("panic 载荷须为 String");
+        assert!(
+            msg.contains("For input string: \"not-a-version\""),
+            "panic 措辞须对齐 Java NumberFormatException，得: {}",
+            msg
         );
     }
 }
