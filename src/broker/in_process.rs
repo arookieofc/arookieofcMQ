@@ -70,6 +70,9 @@ impl InProcessBroker {
                     .cloned()
                     .unwrap_or_default(),
                 message_queue_topic: msg.topic.clone(),
+                // 远端形态由 `decode_send_response` 按请求上下文填；进程内形态
+                // 由 producer 侧 `kernel_send_once` 按实际选中队列回填（此处占位）。
+                message_queue_broker_name: String::new(),
                 message_queue_id: queue_id,
                 queue_offset: inner.message_ext.queue_offset,
                 queue_commit_log_offset: result.wrote_offset,

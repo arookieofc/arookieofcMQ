@@ -6,6 +6,8 @@
 //! - `SendResult` / `SendStatus` ↔ `org.apache.rocketmq.client.producer.SendResult`
 //! - `MqFaultStrategy` ↔ `org.apache.rocketmq.client.latency.MQFaultStrategy`
 //! - `SendError` ↔ `MQClientException / RemotingTooMuchRequestException`（结构化错误，耗尽不再 panic）
+//! - 事务发送面（`sendMessageInTransaction` / `endTransaction`）↔
+//!   `DefaultMQProducerImpl-tx.java:1248-1328/:1338-1375`（类型见 `client::transaction`）
 //!
 //! 进程内形态说明：Java 版经 NettyRemotingClient 按 broker 地址发送；此处直连进程内
 //! Broker 桥（`InProcessBroker`），多 broker 路由/地址查找以逻辑 broker 名建模。
@@ -17,8 +19,13 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::mq_client_api::EndTransactionSender;
 use super::rebalance::MessageQueue;
-use crate::common::message::{Message, message_const};
+use super::transaction::{
+    LocalTransactionExecuter, LocalTransactionState, TransactionListener, TransactionSendResult,
+};
+use crate::common::message::{Message, message_const, message_sys_flag};
+use crate::store::transaction::EndTransactionRequestHeader;
 
 // ResponseCode / ClientErrorCode 常量 —— 对齐 Java 常量值
 //
@@ -97,6 +104,9 @@ pub struct SendResult {
     pub msg_id: String,
     /// 消息写入的队列（Java: messageQueue = topic + broker + queueId）
     pub message_queue_topic: String,
+    /// Java: `MessageQueue#brokerName`（`processSendResponse:681` 装配口径；
+    /// 旧字面量缺此字段，`kernel_send_once` 按实际选中队列回填）。
+    pub message_queue_broker_name: String,
     pub message_queue_id: i32,
     /// 队列内逻辑偏移
     pub queue_offset: i64,
@@ -180,6 +190,10 @@ pub enum SendError {
     /// `"select message queue return null."`）。`sendSelectImpl` 面专用；
     /// `sendDefaultImpl` 面不可达。
     Selector { reason: String },
+    /// Java: `throw new MQClientException("tranExecutor is null", null)`
+    ///（`DefaultMQProducerImpl-tx.java:1251-1254`：executer 与新版 listener
+    /// 双空时）。事务发送面专用；Java 该抛错无回码，此处 `responseCode` 为空。
+    Transaction { reason: String },
 }
 
 impl SendError {
@@ -193,6 +207,9 @@ impl SendError {
             SendError::Exhausted { response_code, .. } => *response_code,
             // Java: selector 侧抛的是无 responseCode 的 MQClientException（L1163-1175）。
             SendError::Selector { .. } => None,
+            // Java: tranExecutor 双空抛错同样无 responseCode
+            // （`DefaultMQProducerImpl-tx.java:1251-1254`）。
+            SendError::Transaction { .. } => None,
         }
     }
 }
@@ -212,6 +229,7 @@ impl std::fmt::Display for SendError {
             SendError::Interrupted { reason } => write!(f, "发送被中断: {}", reason),
             // Java 原文即英文句点结尾（"...return null." / "...threw exception."），此处原样透出。
             SendError::Selector { reason } => write!(f, "选择队列失败: {}", reason),
+            SendError::Transaction { reason } => write!(f, "事务执行器为空: {}", reason),
             SendError::Exhausted {
                 attempts,
                 brokers_sent,
@@ -525,6 +543,12 @@ pub struct DefaultMQProducer {
     routing_broker_names: Mutex<Vec<String>>,
     /// 发送内核替换点（默认 `None` → 走 `InProcessBroker::put_message`）。
     send_kernel_override: Mutex<Option<SendKernel>>,
+    /// Java: `MQClientFactory#getMQClientAPIImpl()` 的 37 发射口（`endTransactionOneway`
+    /// 经此发出；`TransactionMQProducer` 的 `end_sender` 同例，见
+    /// `DefaultMQProducerImpl-tx.java:1373-1374`，超时取 `sendMsgTimeout`）。
+    /// 默认 `TcpEndTransactionSender`；`set_end_transaction_sender` 可注入
+    /// Fake（`send_kernel_override` 同构）。
+    end_sender: Mutex<Arc<dyn EndTransactionSender>>,
     /// Java: `DefaultMQProducer#namespace`（selector 面剥离/重挂用；
     /// `sendDefaultImpl` 面经 `mq_client_api` 层命名空间处理，此处仅 select 面使用）。
     namespace: Mutex<String>,
@@ -536,6 +560,10 @@ pub struct DefaultMQProducer {
     /// 偏差：仅 `CREATE_JUST/RUNNING/SHUTDOWN_ALREADY` 三态中的布尔投影，
     /// 防止重复 `start` 多计 `producerNum`。
     started: AtomicBool,
+    /// Java: `DefaultMQProducerImpl#getCheckListener()`（新版 `TransactionListener`
+    /// 存量；`:1251` 双空检查与 `:1286-1289` executer 为空回落均取自此处）。
+    /// `TransactionMQProducer` 存量 listener 经此注入发送入口（见 `set_check_listener`）。
+    check_listener: Mutex<Option<Arc<dyn TransactionListener>>>,
     /// 进程内 broker 桥（remoting 层落地前的过渡形态）
     broker: Arc<crate::broker::in_process::InProcessBroker>,
 }
@@ -557,6 +585,7 @@ impl DefaultMQProducer {
             round_robin: AtomicUsize::new(0),
             routing_broker_names: Mutex::new(vec![IN_PROCESS_BROKER_NAME.to_string()]),
             send_kernel_override: Mutex::new(None),
+            end_sender: Mutex::new(Arc::new(super::mq_client_api::TcpEndTransactionSender)),
             namespace: Mutex::new(String::new()),
             client_id: Mutex::new(format!(
                 "{}@in-process-{}",
@@ -564,6 +593,7 @@ impl DefaultMQProducer {
                 std::process::id()
             )),
             started: AtomicBool::new(false),
+            check_listener: Mutex::new(None),
             broker,
         }
     }
@@ -667,6 +697,21 @@ impl DefaultMQProducer {
     /// 主要用于单测编排 `Remoting/Broker/Interrupted` 故障；`None` 恢复直连。
     pub fn set_send_kernel(&self, kernel: Option<SendKernel>) {
         *self.send_kernel_override.lock().unwrap() = kernel;
+    }
+
+    /// 设置 37 发射口（`endTransactionOneway` 的可替换传输；默认
+    /// `TcpEndTransactionSender`）。单测注入 Fake 以断言
+    /// `EndTransactionRequestHeader` 的装配（`set_send_kernel` 同构）。
+    pub fn set_end_transaction_sender(&self, sender: Arc<dyn EndTransactionSender>) {
+        *self.end_sender.lock().unwrap() = sender;
+    }
+
+    /// Java: `TransactionMQProducer#setTransactionListener` 存量语义
+    /// （`DefaultMQProducerImpl#getCheckListener` 取数口）。
+    /// 设置后 `send_message_in_transaction` 在 executer 为空时回落此 listener
+    ///（`:1286-1289`），且双空检查（`:1251`）把它计入。
+    pub fn set_check_listener(&self, listener: Arc<dyn TransactionListener>) {
+        *self.check_listener.lock().unwrap() = Some(listener);
     }
 
     /// Java: `DefaultMQProducer#setNamespace`（selector 面剥离/重挂用）。
@@ -1107,15 +1152,294 @@ impl DefaultMQProducer {
             });
         }
         if let Some(kernel) = kernel_override.clone() {
-            return kernel(msg, mq, timeout_remain_ms.saturating_sub(cost));
+            // Java: `processSendResponse:681 new MessageQueue(topic, brokerName, queueId)`
+            // —— 回执队列恒为本次选中的 `mq`；注入内核字面量的 broker 名同样按
+            // 实际选中队列归一（远端形态由请求上下文 `brokerName` 决定，同理）。
+            return kernel(msg, mq, timeout_remain_ms.saturating_sub(cost)).map(|mut r| {
+                r.message_queue_broker_name = mq.broker_name.clone();
+                r
+            });
         }
         match broker.put_message(msg, mq.queue_id) {
-            Ok(result) => Ok(result),
+            // InProcess 形态此处回填（真实远端形态由 `decode_send_response`
+            // 按请求上下文填；此处保持一致）。
+            Ok(mut result) => {
+                result.message_queue_broker_name = mq.broker_name.clone();
+                Ok(result)
+            }
             Err(reason) => Err(SendKernelError::Broker {
                 code: broker_reason_code(&reason),
                 reason,
             }),
         }
+    }
+
+// ---------------------------------------------------------------------------
+// 事务发送 —— 对齐 `DefaultMQProducerImpl#sendMessageInTransaction` / `endTransaction`
+// （`DefaultMQProducerImpl-tx.java:1248-1328 / :1338-1375`）
+// ---------------------------------------------------------------------------
+
+/// Java: `sendMessageInTransaction(Message, LocalTransactionExecuter, Object)`
+///（`DefaultMQProducerImpl-tx.java:1248-1251`）—— `TransactionMQProducer` 场景下的
+/// 调用主体（`TransactionMQProducer#sendMessageInTransaction:80-98`
+/// 直转 `DefaultMQProducerImpl#sendMessageInTransaction`）。
+///
+/// 流程（行号均为 `DefaultMQProducerImpl-tx.java`）：
+/// - `:1251-1254` executer 与新版 listener 双空即抛（Rust 侧见
+///   `SendError::Transaction`，Java 为 `MQClientException("tranExecutor is null")`）；
+/// - `:1256-1259` 事务与延迟互斥，delay 直接清（半消息不走延迟改写）；
+/// - `:1263-1265` 双属性预置（`TRAN_MSG=true` + `PGROUP`；`sendKernelImpl:759-762`
+///   按 TRAN_MSG 挂 `TRANSACTION_PREPARED_TYPE` 位）；
+/// - `:1266-1270` `this.send(msg)`（SYNC/`sendMsgTimeout`）；失败直返
+///   （Java 包一层 `"send message Exception"`，Rust 侧 `SendError` 已含全上下文）；
+/// - `:1272-1328` 见 `finish_transaction`。
+pub fn send_message_in_transaction(
+    &self,
+    msg: &mut Message,
+    executer: Option<&dyn LocalTransactionExecuter>,
+    listener: Option<&dyn TransactionListener>,
+    arg: Option<&str>,
+) -> Result<TransactionSendResult, SendError> {
+    // Java :1251-1254 —— 双空即抛（Rust 侧结构化错误，见 SendError::Transaction）。
+    // listener 取参传入与存量 `check_listener` 的并（`:1286-1289` 的回落语义，
+    // `TransactionMQProducer` 存量经 `set_check_listener` 注入）。
+    let stored = self.check_listener.lock().unwrap().clone();
+    let listener = listener.or(stored.as_deref());
+    if executer.is_none() && listener.is_none() {
+        return Err(SendError::Transaction {
+            reason: "tranExecutor is null".to_string(),
+        });
+    }
+    // Java :1256-1259 —— 事务消息禁延迟（有则清）。
+    if msg.get_delay_time_level() != 0 {
+        msg.clear_property(message_const::PROPERTY_DELAY_TIME_LEVEL);
+    }
+    // Java :1261 checkMessage —— 进程内形态省略（与 send_default_impl 同口径）。
+    // Java :1264-1265 —— 半标记 + 生产者组预置。
+    msg.put_property(message_const::PROPERTY_TRANSACTION_PREPARED, "true");
+    msg.put_property(
+        message_const::PROPERTY_PRODUCER_GROUP,
+        &self.producer_group,
+    );
+    // Java :1266-1270 —— `this.send(msg)` + 包装抛错（Rust 侧 SendError 直返）。
+    let send_result = self.send(msg)?;
+    self.finish_transaction(msg, &send_result, executer, listener, arg)
+}
+
+/// 事务发送的 selector 版（`sendMessageInTransaction` + B2 selector 路由）。
+///
+/// Java 4.9.2 没有事务+selector 的组合重载（`DefaultMQProducer` 仅
+/// `send(Message, MessageQueueSelector, Object)` 非事务版）；此处为本项目扩展：
+/// 选择阶段复用 B2 `send_with_selector_timeout`（内含 `select_route` +
+/// 单次内核，无 `sendDefaultImpl` 重试循环），命中队列后的本地分支/end 语义
+/// 与 `send_message_in_transaction`（`:1248-1328`）完全一致。
+pub fn send_message_in_transaction_with_selector(
+    &self,
+    msg: &mut Message,
+    selector: &dyn MessageQueueSelector,
+    executer: Option<&dyn LocalTransactionExecuter>,
+    listener: Option<&dyn TransactionListener>,
+    arg: Option<&str>,
+) -> Result<TransactionSendResult, SendError> {
+    // 存量 `check_listener` 回落（与 `send_message_in_transaction` 同 `:1286-1289` 口径）。
+    let stored = self.check_listener.lock().unwrap().clone();
+    let listener = listener.or(stored.as_deref());
+    if executer.is_none() && listener.is_none() {
+        return Err(SendError::Transaction {
+            reason: "tranExecutor is null".to_string(),
+        });
+    }
+    if msg.get_delay_time_level() != 0 {
+        msg.clear_property(message_const::PROPERTY_DELAY_TIME_LEVEL);
+    }
+    msg.put_property(message_const::PROPERTY_TRANSACTION_PREPARED, "true");
+    msg.put_property(
+        message_const::PROPERTY_PRODUCER_GROUP,
+        &self.producer_group,
+    );
+    // 选择阶段复用 B2（Java 无此组合重载，本项目扩展）；
+    // `arg` 的 `&str` 形态与 B2 selector 面一致（Java `Object` 取 `&str`）。
+    let send_result = self.send_with_selector_timeout(
+        msg,
+        selector,
+        arg.unwrap_or(""),
+        self.send_msg_timeout_ms,
+    )?;
+    self.finish_transaction(msg, &send_result, executer, listener, arg)
+}
+
+/// `send_message_in_transaction` 与 selector 事务版的公共后半段
+///（`DefaultMQProducerImpl-tx.java:1272-1328`；抽取为私有 helper，
+/// 行为与原文内联一致，无语义差）。
+fn finish_transaction(
+    &self,
+    msg: &mut Message,
+    send_result: &SendResult,
+    executer: Option<&dyn LocalTransactionExecuter>,
+    listener: Option<&dyn TransactionListener>,
+    arg: Option<&str>,
+) -> Result<TransactionSendResult, SendError> {
+    // Java :1272-1273 —— 缺省 UNKNOW。
+    let mut local_state = LocalTransactionState::Unknow;
+    let mut local_exception: Option<String> = None;
+    match send_result.send_status {
+        // Java :1274-1304 —— SEND_OK 分支。
+        SendStatus::SendOk => {
+            // Java :1277-1283 —— `__transactionId__` 回写 + UNIQ → setTransactionId
+            //（UNIQ 缺失时 Java 为 null 透传；Rust 侧恒有 UNIQ，`filter` 守卫等价）。
+            if let Some(tid) = msg
+                .get_property(message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+                .cloned()
+                .filter(|s| !s.is_empty())
+            {
+                // `__transactionId__` 非系统保留键（STRING_HASH_SET 无此项），
+                // 此处恒成功（Java 同理不抛）；`let _` 接住 Result 表明确。
+                let _ = msg.put_user_property("__transactionId__", &tid);
+                msg.set_transaction_id(tid);
+            }
+            // Java :1284-1289 —— executer 优先、新版 listener 兜底；
+            // `:1290-1292` 的 null→UNKNOW 在 Rust 类型系统下不可达（枚举恒有值）。
+            // Java :1298-1302 —— `catch (Throwable)`：记异常、状态保持 UNKNOW
+            //（关键：**不是** ROLLBACK；ROLLBACK 仅 :1305-1309 三种刷盘回码）。
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(ex) = executer {
+                    ex.execute_local_transaction_branch(msg, arg)
+                } else if let Some(l) = listener {
+                    l.execute_local_transaction(msg, arg)
+                } else {
+                    // 上游双空已拦；此臂不可达（Java 结构上等价不可能）。
+                    LocalTransactionState::Unknow
+                }
+            })) {
+                Ok(state) => {
+                    local_state = state;
+                    // Java :1294-1297 —— 非 COMMIT 打两行 info（此处 eprintln 同例）。
+                    if local_state != LocalTransactionState::CommitMessage {
+                        eprintln!("executeLocalTransactionBranch return {:?}", local_state);
+                        eprintln!("{:?}", msg);
+                    }
+                }
+                Err(payload) => {
+                    // Java :1299-1301。
+                    eprintln!("executeLocalTransactionBranch exception");
+                    eprintln!("{:?}", msg);
+                    local_exception = Some(panic_payload_string(&payload));
+                }
+            }
+        }
+        // Java :1305-1309 —— 三种刷盘回码置 ROLLBACK（`:1310-1312` 空 default
+        // 保持 UNKNOW）。
+        SendStatus::FlushDiskTimeout
+        | SendStatus::FlushSlaveTimeout
+        | SendStatus::SlaveNotAvailable => {
+            local_state = LocalTransactionState::RollbackMessage;
+        }
+    }
+    // Java :1314-1318 —— endTransaction 必调（UNKNOW → NOT_TYPE，broker 侧
+    // pending 无动作等回查，见 `EndTransactionProcessor.java:99-107`）；
+    // 异常 warn 吞掉后照常组装返回（Java :catch → log.warn）。
+    if let Err(e) =
+        self.end_transaction(msg, send_result, local_state, local_exception.as_deref())
+    {
+        eprintln!(
+            "local transaction execute {:?}, but end broker transaction failed {}",
+            local_state, e
+        );
+    }
+    // Java :1320-1327 —— 结果组装只调六 setter，从不 setRemark（remark 恒 null；
+    // `:1372` 的 "executeLocalTransactionBranch exception: ..." 只属于 end 请求的
+    // remark，见 `end_transaction`，此处不得回写结果对象）。
+    let transaction_id = msg
+        .get_property(message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+        .cloned()
+        .filter(|s| !s.is_empty());
+    Ok(TransactionSendResult {
+        send_status: send_result.send_status,
+        msg_id: send_result.msg_id.clone(),
+        message_queue: MessageQueue {
+            topic: send_result.message_queue_topic.clone(),
+            broker_name: send_result.message_queue_broker_name.clone(),
+            queue_id: send_result.message_queue_id,
+        },
+        queue_offset: send_result.queue_offset,
+        transaction_id,
+        local_transaction_state: local_state,
+        remark: None,
+    })
+}
+
+/// Java: `endTransaction(Message, SendResult, LocalTransactionState, Throwable)`
+///（`DefaultMQProducerImpl-tx.java:1338-1375`）。
+///
+/// - `:1341-1348` `offsetMsgId` 有则解码取 commitLogOffset
+///   （`MessageDecoder.decodeMessageId`），无则 `sendResult.getMsgId()`；
+///   本项目无 offset 编码串，按 `SendResult.queue_commit_log_offset` 直取
+///   （`InProcessBroker` 由 `wrote_offset` 回填；注入内核由字面量给定）。
+/// - `:1349` `transactionId = sendResult.getTransactionId()` —— 本项目
+///   `SendResult` 无此字段，按 `__transactionId__`/UNIQ 回填值取用
+///   （`finish_transaction:1277-1283` 口径的同源值）。
+/// - `:1350` `brokerAddr = findBrokerAddressInPublish...` —— 进程内无地址表，
+///   按 `SendResult.message_queue_broker_name`（逻辑 broker 名即发射目标，
+///   `TransactionMQProducer` 回查面同理）。
+/// - `:1354-1366` COMMIT→8 / ROLLBACK→12 / UNKNOW→NOT（`MessageSysFlag`）；
+/// - `:1367-1371` header 装配（`fromTransactionCheck=false` +
+///   `msg.getTransactionId()` + `msgId = sendResult.getMsgId()`）；
+/// - `:1372` remark 口径；`:1373-1374` `endTransactionOneway(...,
+///   this.getSendMsgTimeout())` 经 `end_sender` 发出（TCP 形态的 3000ms
+///   超时在 std-only 无对应，偏差见 `TcpEndTransactionSender`）。
+fn end_transaction(
+    &self,
+    msg: &Message,
+    send_result: &SendResult,
+    local_state: LocalTransactionState,
+    exception: Option<&str>,
+) -> Result<(), String> {
+    let mut header = EndTransactionRequestHeader {
+        producer_group: self.producer_group.clone(),
+        tran_state_table_offset: send_result.queue_offset,
+        commit_log_offset: send_result.queue_commit_log_offset,
+        commit_or_rollback: message_sys_flag::TRANSACTION_NOT_TYPE,
+        from_transaction_check: false,
+        transaction_id: msg
+            .get_property(message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default(),
+        msg_id: send_result.msg_id.clone(),
+    };
+    // Java :1354-1358（COMMIT）、:1359-1361（ROLLBACK）、:1363-1366（UNKNOW→NOT）。
+    match local_state {
+        LocalTransactionState::CommitMessage => {
+            header.commit_or_rollback = message_sys_flag::TRANSACTION_COMMIT_TYPE;
+        }
+        LocalTransactionState::RollbackMessage => {
+            header.commit_or_rollback = message_sys_flag::TRANSACTION_ROLLBACK_TYPE;
+        }
+        LocalTransactionState::Unknow => {
+            header.commit_or_rollback = message_sys_flag::TRANSACTION_NOT_TYPE;
+        }
+    }
+    // Java :1372。
+    let remark = exception.map(|e| format!("executeLocalTransactionBranch exception: {}", e));
+    // Java :1373-1374（无 hook 基础设施，doExecuteEndTransactionHook 略去——
+    // 与回查面 process_transaction_state 同口径）。
+    self.end_sender.lock().unwrap().end_transaction_oneway(
+        &send_result.message_queue_broker_name,
+        &header,
+        remark.as_deref(),
+    )
+}
+}
+
+/// `catch_unwind` 载荷可读化（Java 侧 `e.toString()`；透传 panic 消息，
+/// 非字符串载荷记类型占位）。
+fn panic_payload_string(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
     }
 }
 
@@ -1965,6 +2289,7 @@ mod tests {
             send_status: SendStatus::SendOk,
             msg_id: "ID-A4".to_string(),
             message_queue_topic: mq.topic.clone(),
+            message_queue_broker_name: mq.broker_name.clone(),
             message_queue_id: mq.queue_id,
             queue_offset: 0,
             queue_commit_log_offset: 0,
@@ -2381,6 +2706,7 @@ mod tests {
                 send_status: SendStatus::SendOk,
                 msg_id: "ID-SEL".to_string(),
                 message_queue_topic: mq.topic.clone(),
+                message_queue_broker_name: mq.broker_name.clone(),
                 message_queue_id: mq.queue_id,
                 queue_offset: 0,
                 queue_commit_log_offset: 0,
@@ -2430,6 +2756,7 @@ mod tests {
                 send_status: SendStatus::SendOk,
                 msg_id: "ID-NS".to_string(),
                 message_queue_topic: mq.topic.clone(),
+                message_queue_broker_name: mq.broker_name.clone(),
                 message_queue_id: mq.queue_id,
                 queue_offset: 0,
                 queue_commit_log_offset: 0,
@@ -2463,6 +2790,7 @@ mod tests {
                 send_status: SendStatus::SendOk,
                 msg_id: "ID-OW".to_string(),
                 message_queue_topic: mq.topic.clone(),
+                message_queue_broker_name: mq.broker_name.clone(),
                 message_queue_id: mq.queue_id,
                 queue_offset: 0,
                 queue_commit_log_offset: 0,
@@ -2609,6 +2937,453 @@ mod tests {
             .expect("线程应创建成功");
         let got = rx.recv_timeout(Duration::from_secs(5)).expect("回调应触发");
         assert_eq!(got, "ok:2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 事务发送面单测 —— 对齐 `sendMessageInTransaction`（L1248-1328）/
+    // `endTransaction`（L1338-1375）
+    // ------------------------------------------------------------------
+
+    /// 37 发射口 Fake（记录 broker 名 + header + remark）。
+    struct FakeTxnSender {
+        sent: Mutex<
+            Vec<(
+                String,
+                EndTransactionRequestHeader,
+                Option<String>,
+            )>,
+        >,
+    }
+
+    impl EndTransactionSender for FakeTxnSender {
+        fn end_transaction_oneway(
+            &self,
+            broker_addr: &str,
+            header: &EndTransactionRequestHeader,
+            remark: Option<&str>,
+        ) -> Result<(), String> {
+            self.sent.lock().unwrap().push((
+                broker_addr.to_string(),
+                header.clone(),
+                remark.map(|s| s.to_string()),
+            ));
+            Ok(())
+        }
+    }
+
+    fn txn_producer(
+        name: &str,
+        queues: usize,
+    ) -> (
+        DefaultMQProducer,
+        std::path::PathBuf,
+        Arc<FakeTxnSender>,
+    ) {
+        let (p, dir) = test_producer(name, queues);
+        let sender = Arc::new(FakeTxnSender {
+            sent: Mutex::new(Vec::new()),
+        });
+        let dyn_sender: Arc<dyn EndTransactionSender> = sender.clone();
+        p.set_end_transaction_sender(dyn_sender);
+        (p, dir, sender)
+    }
+
+    /// 本地分支桩：COMMIT / ROLLBACK / UNKNOW / panic 各一。
+    struct CommitExecuter;
+    impl LocalTransactionExecuter for CommitExecuter {
+        fn execute_local_transaction_branch(
+            &self,
+            _msg: &Message,
+            _arg: Option<&str>,
+        ) -> LocalTransactionState {
+            LocalTransactionState::CommitMessage
+        }
+    }
+
+    struct RollbackExecuter;
+    impl LocalTransactionExecuter for RollbackExecuter {
+        fn execute_local_transaction_branch(
+            &self,
+            _msg: &Message,
+            _arg: Option<&str>,
+        ) -> LocalTransactionState {
+            LocalTransactionState::RollbackMessage
+        }
+    }
+
+    struct UnknowExecuter;
+    impl LocalTransactionExecuter for UnknowExecuter {
+        fn execute_local_transaction_branch(
+            &self,
+            _msg: &Message,
+            _arg: Option<&str>,
+        ) -> LocalTransactionState {
+            LocalTransactionState::Unknow
+        }
+    }
+
+    struct PanicExecuter;
+    impl LocalTransactionExecuter for PanicExecuter {
+        fn execute_local_transaction_branch(
+            &self,
+            _msg: &Message,
+            _arg: Option<&str>,
+        ) -> LocalTransactionState {
+            panic!("boom-txn");
+        }
+    }
+
+    /// 新版 listener 兜底桩（记录收到的 arg；回查面恒 UNKNOW）。
+    struct CommitListenerWithArg {
+        seen_arg: Mutex<Option<String>>,
+    }
+    impl TransactionListener for CommitListenerWithArg {
+        fn execute_local_transaction(
+            &self,
+            _msg: &Message,
+            arg: Option<&str>,
+        ) -> LocalTransactionState {
+            *self.seen_arg.lock().unwrap() = arg.map(|s| s.to_string());
+            LocalTransactionState::CommitMessage
+        }
+        fn check_local_transaction(
+            &self,
+            _msg: &crate::common::message::MessageExt,
+        ) -> LocalTransactionState {
+            LocalTransactionState::Unknow
+        }
+    }
+
+    /// COMMIT 全链：半标记/PGROUP 预置（L1264-1265）+ delay 清除（L1256-1259）+
+    /// `__transactionId__` 回写（L1277-1283）+ 37 COMMIT 头（L1338-1375）+
+    /// 半消息确落 half topic。
+    #[test]
+    fn txn_commit_sends_commit_header() {
+        let (p, dir, sender) = txn_producer("txn_commit", 4);
+        let mut msg = test_msg();
+        msg.set_delay_time_level(3);
+        let r = p
+            .send_message_in_transaction(
+                &mut msg,
+                Some(&CommitExecuter as &dyn LocalTransactionExecuter),
+                None,
+                None,
+            )
+            .expect("COMMIT 应成功");
+        assert_eq!(r.send_status, SendStatus::SendOk);
+        assert_eq!(
+            r.local_transaction_state,
+            LocalTransactionState::CommitMessage
+        );
+        assert!(r.remark.is_none());
+        let uniq = msg
+            .get_property("UNIQ_KEY")
+            .cloned()
+            .expect("UNIQ 应已注入");
+        assert_eq!(r.transaction_id.as_deref(), Some(uniq.as_str()));
+        assert_eq!(r.message_queue.broker_name, IN_PROCESS_BROKER_NAME);
+        assert_eq!(
+            msg.get_property("TRAN_MSG").map(|s| s.as_str()),
+            Some("true")
+        );
+        assert_eq!(
+            msg.get_property("PGROUP").map(|s| s.as_str()),
+            Some("PG_TEST_A4")
+        );
+        assert_eq!(msg.get_delay_time_level(), 0, "delay 应被清除");
+        assert_eq!(
+            msg.get_property("__transactionId__").map(|s| s.as_str()),
+            Some(uniq.as_str())
+        );
+        assert_eq!(
+            msg.get_transaction_id().map(|s| s.as_str()),
+            Some(uniq.as_str())
+        );
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let (addr, header, remark) = &sent[0];
+        assert_eq!(addr, IN_PROCESS_BROKER_NAME);
+        assert_eq!(header.producer_group, "PG_TEST_A4");
+        assert_eq!(
+            header.commit_or_rollback, 8,
+            "COMMIT_MESSAGE → TRANSACTION_COMMIT_TYPE"
+        );
+        assert!(!header.from_transaction_check);
+        assert_eq!(header.tran_state_table_offset, r.queue_offset);
+        assert!(header.commit_log_offset >= 0);
+        assert_eq!(header.transaction_id, uniq);
+        assert_eq!(header.msg_id, r.msg_id);
+        assert!(remark.is_none());
+        // 半消息确已落 half topic（`TRAN_MSG=true` 的发送语义，Java :759-762）。
+        let half = p.broker.get_message(
+            crate::store::transaction::build_half_topic(),
+            0,
+            0,
+            10,
+        );
+        assert_eq!(half.msg_found_list.len(), 1);
+        assert_eq!(half.msg_found_list[0].message.body, b"hello-a4".to_vec());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 存量 listener 回落：executer 传空 + `set_check_listener` 已设置 →
+    /// 走存量 listener（Java :1286-1289），双空检查同样计入存量（:1251）。
+    #[test]
+    fn txn_stored_listener_fallback_when_executer_none() {
+        let (p, dir, sender) = txn_producer("txn_stored", 4);
+        let listener = Arc::new(CommitListenerWithArg {
+            seen_arg: Mutex::new(None),
+        });
+        p.set_check_listener(listener.clone());
+        let mut msg = test_msg();
+        let r = p
+            .send_message_in_transaction(&mut msg, None, None, Some("hello-arg"))
+            .expect("存量 listener 应兜底");
+        assert_eq!(
+            r.local_transaction_state,
+            LocalTransactionState::CommitMessage
+        );
+        assert_eq!(
+            listener.seen_arg.lock().unwrap().as_deref(),
+            Some("hello-arg")
+        );
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.commit_or_rollback, 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ROLLBACK：本地分支回滚 → 37 头 12（L1359-1361），remark 为空。
+    #[test]
+    fn txn_rollback_sends_rollback_header() {        let (p, dir, sender) = txn_producer("txn_rollback", 4);
+        let mut msg = test_msg();
+        let r = p
+            .send_message_in_transaction(
+                &mut msg,
+                Some(&RollbackExecuter as &dyn LocalTransactionExecuter),
+                None,
+                None,
+            )
+            .expect("ROLLBACK 应组装返回");
+        assert_eq!(
+            r.local_transaction_state,
+            LocalTransactionState::RollbackMessage
+        );
+        assert!(r.remark.is_none());
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.commit_or_rollback, 12);
+        assert!(!sent[0].1.from_transaction_check);
+        assert!(sent[0].2.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// UNKNOW：本地分支不决断 → end 仍发射 NOT_TYPE（L1314-1318），
+    /// broker 侧 pending 无动作等回查（`EndTransactionProcessor.java:99-107`）。
+    #[test]
+    fn txn_unknow_sends_not_type_and_waits_check() {
+        let (p, dir, sender) = txn_producer("txn_unknow", 4);
+        let mut msg = test_msg();
+        let r = p
+            .send_message_in_transaction(
+                &mut msg,
+                Some(&UnknowExecuter as &dyn LocalTransactionExecuter),
+                None,
+                None,
+            )
+            .expect("UNKNOW 应组装返回");
+        assert_eq!(r.local_transaction_state, LocalTransactionState::Unknow);
+        assert!(r.remark.is_none());
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "UNKNOW 也必调 endTransaction");
+        assert_eq!(sent[0].1.commit_or_rollback, 0, "NOT_TYPE  pending 等回查");
+        assert!(!sent[0].1.from_transaction_check);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 本地分支 panic → 状态保持 UNKNOW（**不是** ROLLBACK，Java L1298-1302）；
+    /// 结果 remark 恒 null（:1320-1327 从不 setRemark），
+    /// `executeLocalTransactionBranch exception: ...` 只进 end 请求 remark（:1372）。
+    #[test]
+    fn txn_executer_panic_keeps_unknow_result_remark_none() {
+        let (p, dir, sender) = txn_producer("txn_panic", 4);
+        let mut msg = test_msg();
+        let r = p
+            .send_message_in_transaction(
+                &mut msg,
+                Some(&PanicExecuter as &dyn LocalTransactionExecuter),
+                None,
+                None,
+            )
+            .expect("panic 应被捕获并组装返回");
+        assert_eq!(r.local_transaction_state, LocalTransactionState::Unknow);
+        // Java :1320-1327 结果组装从不 setRemark：panic 时结果 remark 恒 null；
+        // "executeLocalTransactionBranch exception: ..." 只进 end 请求的 remark（:1372）。
+        assert!(r.remark.is_none());
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.commit_or_rollback, 0);
+        let req_remark = sent[0].2.as_deref().expect("end 请求应带 remark");
+        assert!(
+            req_remark.starts_with("executeLocalTransactionBranch exception: "),
+            "实际: {}",
+            req_remark
+        );
+        assert!(req_remark.contains("boom-txn"), "实际: {}", req_remark);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 刷盘回码 → ROLLBACK（Java L1305-1309；此处以 FLUSH_DISK_TIMEOUT 为代表，
+    /// 本地分支不再执行，37 头按回执位点装配）。
+    #[test]
+    fn txn_flush_timeout_maps_to_rollback() {
+        let (p, dir) = test_producer("txn_flush", 2);
+        let sender = Arc::new(FakeTxnSender {
+            sent: Mutex::new(Vec::new()),
+        });
+        let dyn_sender: Arc<dyn EndTransactionSender> = sender.clone();
+        p.set_end_transaction_sender(dyn_sender);
+        p.set_send_kernel(Some(Arc::new(move |_m, mq, _remain| {
+            Ok(SendResult {
+                send_status: SendStatus::FlushDiskTimeout,
+                msg_id: "ID-FLUSH".to_string(),
+                message_queue_topic: mq.topic.clone(),
+                message_queue_broker_name: mq.broker_name.clone(),
+                message_queue_id: mq.queue_id,
+                queue_offset: 7,
+                queue_commit_log_offset: 71,
+            })
+        })));
+        let mut msg = test_msg();
+        let r = p
+            .send_message_in_transaction(
+                &mut msg,
+                Some(&CommitExecuter as &dyn LocalTransactionExecuter),
+                None,
+                None,
+            )
+            .expect("回码级失败仍组装返回");
+        assert_eq!(
+            r.local_transaction_state,
+            LocalTransactionState::RollbackMessage
+        );
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.commit_or_rollback, 12);
+        assert_eq!(sent[0].1.tran_state_table_offset, 7);
+        assert_eq!(sent[0].1.commit_log_offset, 71);
+        assert_eq!(sent[0].1.msg_id, "ID-FLUSH");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 半发送失败 → 错误直返（Java L1274 前置 `sendResult == null` 守卫的等价面：
+    /// 无回执即无 end、无组装）。
+    #[test]
+    fn txn_half_send_failure_returns_error_and_skips_end() {
+        let (p, dir, sender) = txn_producer("txn_sendfail", 2);
+        p.set_send_kernel(Some(Arc::new(move |_m, _mq, _remain| {
+            Err(SendKernelError::Remoting {
+                kind: RemotingKind::Timeout,
+                reason: "t".to_string(),
+            })
+        })));
+        let mut msg = test_msg();
+        let err = p
+            .send_message_in_transaction(
+                &mut msg,
+                Some(&CommitExecuter as &dyn LocalTransactionExecuter),
+                None,
+                None,
+            )
+            .expect_err("半发送失败应透出");
+        assert!(matches!(err, SendError::Exhausted { .. }), "实际: {}", err);
+        assert!(sender.sent.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// executer 与 listener 双空 → `SendError::Transaction`（Java L1251-1254
+    /// `throw new MQClientException("tranExecutor is null", null)`），
+    /// 且消息不被半标记污染、37 零发射。
+    #[test]
+    fn txn_null_executer_and_listener_errors() {
+        let (p, dir, sender) = txn_producer("txn_nullex", 2);
+        let mut msg = test_msg();
+        let err = p
+            .send_message_in_transaction(&mut msg, None, None, None)
+            .expect_err("双空应抛错");
+        match &err {
+            SendError::Transaction { reason } => assert_eq!(reason, "tranExecutor is null"),
+            other => panic!("期望 Transaction，实际: {}", other),
+        }
+        assert_eq!(err.response_code(), None, "Java 该抛错无回码");
+        assert!(msg.get_property("TRAN_MSG").is_none());
+        assert!(sender.sent.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// listener 兜底：executer 空 + 新版 listener 非空 → 走
+    /// `executeLocalTransaction`（Java L1288-1289），arg 透传。
+    #[test]
+    fn txn_listener_fallback_used_without_executer() {
+        let (p, dir, sender) = txn_producer("txn_fallback", 2);
+        let listener = Arc::new(CommitListenerWithArg {
+            seen_arg: Mutex::new(None),
+        });
+        let mut msg = test_msg();
+        let r = p
+            .send_message_in_transaction(
+                &mut msg,
+                None,
+                Some(&*listener as &dyn TransactionListener),
+                Some("a1"),
+            )
+            .expect("listener 兜底应成功");
+        assert_eq!(
+            r.local_transaction_state,
+            LocalTransactionState::CommitMessage
+        );
+        assert_eq!(
+            *listener.seen_arg.lock().unwrap(),
+            Some("a1".to_string())
+        );
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.commit_or_rollback, 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// selector 事务版：落到选中队列（qid 2）+ COMMIT 头（本项目扩展，
+    /// 选择阶段复用 B2，本地分支/end 语义与非 selector 版一致）。
+    #[test]
+    fn txn_selector_variant_commits_on_selected_queue() {
+        let (p, dir, sender) = txn_producer("txn_sel", 4);
+        let mut msg = test_msg();
+        let r = p
+            .send_message_in_transaction_with_selector(
+                &mut msg,
+                &FixedSelector(Some(2)),
+                Some(&CommitExecuter as &dyn LocalTransactionExecuter),
+                None,
+                Some("k"),
+            )
+            .expect("selector 事务版应成功");
+        assert_eq!(r.send_status, SendStatus::SendOk);
+        assert_eq!(r.message_queue.queue_id, 2);
+        assert_eq!(
+            r.local_transaction_state,
+            LocalTransactionState::CommitMessage
+        );
+        assert!(
+            r.transaction_id
+                .as_ref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+        );
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, IN_PROCESS_BROKER_NAME);
+        assert_eq!(sent[0].1.commit_or_rollback, 8);
+        assert_eq!(sent[0].1.producer_group, "PG_TEST_A4");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2937,4 +3712,7 @@ mod request_reply_tests {
         assert_eq!(RequestFutureTable::producer_num(), base, "重复 shutdown 不得倒扣");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // 事务发送面单测 —— 见 `mod tests` 尾部（与发送面同模块；
+    // `request_reply_tests` 仅覆盖 request-reply）。
 }

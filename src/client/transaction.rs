@@ -19,12 +19,16 @@
 //! ```
 //!
 //! 范围说明：`sendMessageInTransaction`（半消息发送 + `executeLocalTransaction`
-//! 的调用方）尚未移植——`execute_local_transaction` 只做 trait 形状对齐，
-//! 本文件无调用方；demo 的半消息经 TCP `SEND_MESSAGE` 直发（`TRAN_MSG=true`）。
+//! 的调用方）落在 `producer.rs` 的 `DefaultMQProducer` 上（半消息复用发送内核）；
+//! 本文件除回查链外另提供事务发送面类型（`TransactionSendResult` /
+//! `LocalTransactionExecuter`）。demo 的半消息经 TCP `SEND_MESSAGE` 直发
+//!（`TRAN_MSG=true`）。
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::producer::SendStatus;
+use super::rebalance::MessageQueue;
 use crate::broker::broker2client::msg_uniq_id;
 use crate::client::mq_client_api::EndTransactionSender;
 use crate::common::executor::CallerRunsThreadPool;
@@ -67,6 +71,61 @@ pub trait TransactionListener: Send + Sync {
 pub trait TransactionCheckListener: Send + Sync {
     /// Java: `checkLocalTransactionState(MessageExt)`。
     fn check_local_transaction_state(&self, msg: &MessageExt) -> LocalTransactionState;
+}
+
+// ---------------------------------------------------------------------------
+// TransactionSendResult / LocalTransactionExecuter —— 事务发送面类型
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.client.producer.TransactionSendResult` ——
+/// `sendMessageInTransaction` 的返回（组装见
+/// `DefaultMQProducerImpl-tx.java:1320-1327`：`setSendStatus(sendResult.getSendStatus())`
+/// / `setMsgId(sendResult.getMsgId())` / `setMessageQueue(sendResult.getMessageQueue())`
+/// / `setQueueOffset(sendResult.getQueueOffset())` /
+/// `setTransactionId(sendResult.getTransactionId())` /
+/// `setLocalTransactionState(localTransactionState)`；
+/// 注意原文到 `:1327 return` 为止从不调 `setRemark`，remark 恒 null。
+/// `:1372` 的 `"executeLocalTransactionBranch exception: ..."` 只属于 end 请求的
+/// remark（经 `endTransactionOneway` 发出），不是结果字段；
+/// 本地无该类的独立源码文件，按回执组装行号对齐）。
+///
+/// 偏差：`messageQueue` 在 4.9.2 为 `MessageQueue` 值对象；此处同构复用
+/// `rebalance::MessageQueue`（`topic/brokerName/queueId` 三字段一致）。
+#[derive(Debug, Clone)]
+pub struct TransactionSendResult {
+    /// Java: `sendStatus`（`:1321`）
+    pub send_status: SendStatus,
+    /// Java: `msgId`（`:1322`）
+    pub msg_id: String,
+    /// Java: `messageQueue`（`:1323`）
+    pub message_queue: MessageQueue,
+    /// Java: `queueOffset`（`:1324`）
+    pub queue_offset: i64,
+    /// Java: `transactionId`（`:1325`；`sendMessageInTransaction:1280-1283` 由
+    /// `UNIQ_CLIENT_MESSAGE_ID_KEYIDX` 回填，本项目无 broker 回执头的
+    /// `transactionId` setter，按同源 UNIQ 值组装）
+    pub transaction_id: Option<String>,
+    /// Java: `localTransactionState`（`:1326`）
+    pub local_transaction_state: LocalTransactionState,
+    /// Java: `remark`（恒 null，见模块头注记；`endTransaction` 请求异常口径见 `:1372`
+    /// `"executeLocalTransactionBranch exception: " + e.toString()`，经 37 头发出）
+    pub remark: Option<String>,
+}
+
+/// Java: `LocalTransactionExecuter`（旧版事务执行器接口，
+/// `sendMessageInTransaction(Message, LocalTransactionExecuter, Object)` 的参数；
+/// 注意 `Executer` 拼写沿用 Java 原文）。
+///
+/// 与 `TransactionListener` 的分工（`DefaultMQProducerImpl-tx.java:1284-1289`）：
+/// executer 非空则优先调用其 `executeLocalTransactionBranch`，否则回落
+/// `TransactionListener#executeLocalTransaction`。
+pub trait LocalTransactionExecuter: Send + Sync {
+    /// Java: `executeLocalTransactionBranch(Message msg, Object arg)`。
+    fn execute_local_transaction_branch(
+        &self,
+        msg: &Message,
+        arg: Option<&str>,
+    ) -> LocalTransactionState;
 }
 
 // ---------------------------------------------------------------------------
@@ -297,7 +356,9 @@ impl TransactionMQProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::in_process::InProcessBroker;
     use crate::client::mq_client_api::EndTransactionSender;
+    use crate::client::producer::DefaultMQProducer;
     use crate::common::message::message_const;
     use crate::remoting::command::{RemotingCommand, RequestCode};
     use std::collections::HashMap;
@@ -471,5 +532,124 @@ mod tests {
         let (msg, header) = check_msg();
         p.check_transaction_state("127.0.0.1:10911", &msg, &header);
         wait_for(|| !sender.sent.lock().unwrap().is_empty());
+    }
+
+    /// 不决断执行器（发送侧 UNKNOW 桩；回查侧恒 UNKNOW 的发送侧对应）。
+    struct UnknowExecuter;
+
+    impl LocalTransactionExecuter for UnknowExecuter {
+        fn execute_local_transaction_branch(
+            &self,
+            _msg: &Message,
+            _arg: Option<&str>,
+        ) -> LocalTransactionState {
+            LocalTransactionState::Unknow
+        }
+    }
+
+    /// 发送侧→回查侧往返：真仓半消息（UNKNOW）→ 37 待定回执（NOT，
+    /// `fromTransactionCheck=false`）→ 按回执位点组装 39 回查头 →
+    /// `check_transaction_state` → 37 COMMIT 回执（`fromTransactionCheck=true`）。
+    /// 覆盖 `sendMessageInTransaction:1314-1318` 与
+    /// `processTransactionState:374-419` 的衔接（位点/UNIQ/事务 ID 全链透传）。
+    #[test]
+    fn half_send_offsets_feed_check_roundtrip() {
+        use crate::store::commit_log::MessageStoreConfig;
+
+        let dir = std::env::temp_dir().join("arookieofc_mq_txn_roundtrip");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let broker = Arc::new(InProcessBroker::new(config, 4));
+        let producer = DefaultMQProducer::new("PID_TXN_RT", broker);
+        let send_sender = Arc::new(FakeEndSender {
+            sent: Mutex::new(Vec::new()),
+            fail: Mutex::new(None),
+        });
+        let dyn_sender: Arc<dyn EndTransactionSender> = send_sender.clone();
+        producer.set_end_transaction_sender(dyn_sender);
+        // UNKNOW：本地分支不决断，但 end 照常发射（Java :1314-1318），
+        // broker 侧 pending 等回查（`EndTransactionProcessor.java:99-107`）。
+        let mut msg = Message::new("TopicTest", None, None, b"half".to_vec());
+        let txn = producer
+            .send_message_in_transaction(
+                &mut msg,
+                Some(&UnknowExecuter as &dyn LocalTransactionExecuter),
+                None,
+                None,
+            )
+            .expect("半消息应发送成功");
+        assert_eq!(txn.local_transaction_state, LocalTransactionState::Unknow);
+        assert!(txn.remark.is_none());
+        let uniq = txn
+            .transaction_id
+            .clone()
+            .expect("UNIQ_KEY 应回填 transactionId");
+        // 发送侧 end：fromTransactionCheck=false + NOT_TYPE(0)。
+        let commit_offset: i64 = {
+            let sent = send_sender.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            let (addr, req) = &sent[0];
+            assert_eq!(addr, "InProcessBroker");
+            assert_eq!(req.get_ext_field("fromTransactionCheck"), Some("false"));
+            assert_eq!(req.get_ext_field("commitOrRollback"), Some("0"));
+            assert_eq!(req.get_ext_field("producerGroup"), Some("PID_TXN_RT"));
+            assert_eq!(
+                req.get_ext_field("msgId").map(|s| s.to_string()),
+                Some(txn.msg_id.clone())
+            );
+            req.get_ext_field("commitLogOffset")
+                .expect("应有 commitLogOffset")
+                .parse()
+                .expect("commitLogOffset 应为整数")
+        };
+        // broker 侧回查：按半位点组装 39 头 → client check → COMMIT 回执。
+        let check_sender = Arc::new(FakeEndSender {
+            sent: Mutex::new(Vec::new()),
+            fail: Mutex::new(None),
+        });
+        let dyn_check: Arc<dyn EndTransactionSender> = check_sender.clone();
+        let ctp = TransactionMQProducer::with_sender("PID_TXN_RT", dyn_check);
+        ctp.set_transaction_listener(Arc::new(CommitListener));
+        let host = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut ext = MessageExt::new("TopicTest", b"half".to_vec(), host);
+        ext.queue_offset = txn.queue_offset;
+        ext.commit_log_offset = commit_offset;
+        ext.message.properties.insert(
+            message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX.to_string(),
+            uniq.clone(),
+        );
+        let check = CheckTransactionStateRequestHeader::new(
+            txn.queue_offset,
+            commit_offset,
+            &uniq,
+            &uniq,
+            &txn.msg_id,
+        );
+        ctp.check_transaction_state("127.0.0.1:10911", &ext, &check);
+        wait_for(|| !check_sender.sent.lock().unwrap().is_empty());
+        let sent = check_sender.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let req = &sent[0].1;
+        assert_eq!(req.get_ext_field("fromTransactionCheck"), Some("true"));
+        assert_eq!(req.get_ext_field("commitOrRollback"), Some("8"));
+        assert_eq!(req.get_ext_field("producerGroup"), Some("PID_TXN_RT"));
+        assert_eq!(
+            req.get_ext_field("tranStateTableOffset")
+                .map(|s| s.to_string()),
+            Some(txn.queue_offset.to_string())
+        );
+        assert_eq!(
+            req.get_ext_field("commitLogOffset").map(|s| s.to_string()),
+            Some(commit_offset.to_string())
+        );
+        assert_eq!(req.get_ext_field("msgId"), Some(uniq.as_str()));
+        assert_eq!(req.get_ext_field("transactionId"), Some(uniq.as_str()));
+        assert!(req.remark.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
