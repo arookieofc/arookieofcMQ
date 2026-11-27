@@ -5,12 +5,15 @@
 //! - `MessageExt`        ↔ `org.apache.rocketmq.common.message.MessageExt`
 //! - `MessageExtBrokerInner` ↔ `org.apache.rocketmq.store.MessageExtBrokerInner`
 //! - `MessageDecoder`    ↔ `org.apache.rocketmq.common.message.MessageDecoder`
+//! - `DataVersion`       ↔ `org.apache.rocketmq.common.DataVersion`
 
+pub mod data_version;
 pub mod message;
 pub mod mix_all;
 pub mod perm_name;
 pub mod topic_validator;
 
+pub use data_version::DataVersion;
 pub use message::*;
 pub use mix_all::*;
 pub use perm_name::*;

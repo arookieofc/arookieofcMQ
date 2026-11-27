@@ -145,8 +145,13 @@ fn main() {
 
     std::thread::sleep(Duration::from_millis(50)); // 等监听就绪
 
+    // Java: TopicConfigManager#dataVersion —— topic 配置版本号，
+    // 随配置变更 nextVersion()；演示里配置不变故恒定，探询每次都命中
+    // “一致 → 只续心跳”（namesrv 侧 updateBrokerInfoUpdateTimestamp）。
+    let broker_data_version = arookieofcMQ::common::data_version::DataVersion::new();
+
     // ---- BrokerOuterAPI.registerBrokerAll（Java: brokerController.start() 内
-    //      向全部 namesrv 注册 topic 配置）----
+    //      向全部 namesrv 注册 topic 配置；start 时 forceRegister=true 直接注册）----
     let outer_api = BrokerOuterAPI::new(vec!["127.0.0.1:9876".to_string()]);
     let results = outer_api.register_broker_all(
         "DefaultCluster",
@@ -155,32 +160,48 @@ fn main() {
         0, // Java: MixAll.MASTER_ID
         "",
         &[("TopicTest".to_string(), 4, 4)],
+        &broker_data_version,
     );
     assert_eq!(results.len(), 1, "注册必须成功");
     println!("📡 Broker → NameServer 注册成功（REGISTER_BROKER → SUCCESS）");
 
     // Java: BrokerController#start 的定期注册线程 ——
     //   scheduledExecutorService.scheduleAtFixedRate(
-    //     registerBrokerAll(true, false, forceRegister=true),
+    //     registerBrokerAll(true, false, forceRegister),
     //     1000*10, max(10000, min(registerNameServerPeriod=30000, 60000)),
     //     MILLISECONDS)
-    // 即 10s 后首刷、此后每 30s 一刷；forceRegister=true（BrokerConfig 默认）
-    // 直接注册，不走 needRegister 探询。
+    // 即 10s 后首刷、此后每 30s 一刷。
+    // Java 默认 forceRegister=true（BrokerConfig）直接重注册；此处演示走
+    // forceRegister=false 的 needRegister 探询分支
+    //（BrokerController#needRegister → BrokerOuterAPI#needRegister →
+    // QUERY_DATA_VERSION=322）：版本一致只续心跳，变更/失联才重注册。
     // 演示进程随即跑完收尾，此线程仅体现 Java 启动拓扑完整性（心跳续期）。
     {
         let outer = BrokerOuterAPI::new(vec!["127.0.0.1:9876".to_string()]);
+        let dv = broker_data_version.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(10)); // initialDelay = 10s
             loop {
                 std::thread::sleep(Duration::from_secs(30)); // period = 30s
-                outer.register_broker_all(
+                // Java: if (forceRegister || needRegister(...)) doRegisterBrokerAll
+                let changed = outer.need_register(
                     "DefaultCluster",
                     "127.0.0.1:10911",
                     "broker-a",
                     0,
-                    "",
-                    &[("TopicTest".to_string(), 4, 4)],
+                    &dv,
                 );
+                if changed.iter().any(|c| *c) {
+                    outer.register_broker_all(
+                        "DefaultCluster",
+                        "127.0.0.1:10911",
+                        "broker-a",
+                        0,
+                        "",
+                        &[("TopicTest".to_string(), 4, 4)],
+                        &dv,
+                    );
+                }
             }
         });
     }
