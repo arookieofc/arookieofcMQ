@@ -14,6 +14,7 @@ pub mod in_process;
 pub mod outer_api;
 pub mod processor;
 pub mod query_processor;
+pub mod slave_sync;
 
 pub use broker2client::*;
 pub use check_service::*;
@@ -21,3 +22,4 @@ pub use client_manager::*;
 pub use in_process::*;
 pub use outer_api::*;
 pub use processor::*;
+pub use slave_sync::*;

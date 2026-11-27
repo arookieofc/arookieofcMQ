@@ -696,6 +696,22 @@ impl TopicConfig {
     }
 }
 
+/// Java: `SlaveSynchronize#syncTopicConfig / #syncSubscriptionGroupConfig`
+///（SlaveSynchronize.java:61-62 / 127-128 行版本比对 + 64-69 / 131-136 行
+/// assignNewOne + clear + putAll + persist）的从机同步判决 ——
+/// 调用方（`broker::slave_sync::SlaveSynchronize::sync_all`）据此生成分项回码。
+/// 非公开类型（应用逻辑收敛至 `slave_sync`；Java 原文同样无此类型，
+/// 同步写表直接发生在各 Manager 表上）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigSyncOutcome {
+    /// 版本不同 → assignNewOne + clear + putAll + persist 已执行
+    Updated,
+    /// 版本相等 → 跳过（Java `equals` 分支不进）
+    Unchanged,
+    /// 主机载荷解析失败（Java 对应 `catch (Exception e)` 走 error 日志分支）
+    Invalid,
+}
+
 /// Java: `TopicConfigManager`（FETCHED-TopicConfigManager.java:43-53）。
 pub struct TopicConfigManager {
     /// Java: `topicConfigTable`
@@ -1163,6 +1179,37 @@ impl TopicConfigManager {
         }
     }
 
+    /// Java: `SlaveSynchronize#syncTopicConfig`（SlaveSynchronize.java:55-77 行）——
+    /// 版本相等（61-62 行）→ [`ConfigSyncOutcome::Unchanged`]；
+    /// 否则 assignNewOne（64-65）+ clear（66）+ putAll（67-68）+ persist（69）
+    /// → [`ConfigSyncOutcome::Updated`]；载荷非法 → [`ConfigSyncOutcome::Invalid`]。
+    /// 空白串视为非法（`decode` 的空串 true 无操作是 load 语义，非同步语义）。
+    /// 日志由 `sync_all` 按项记一次（Java 各 sync 方法内的 info/error），
+    /// 此处逐条目不记（Java `putAll` 前无逐条日志）。
+    pub(crate) fn sync_from_master(&self, master_json: &str) -> ConfigSyncOutcome {
+        match parse_topic_config_wrapper(master_json) {
+            None => ConfigSyncOutcome::Invalid,
+            Some((entries, data_version)) => {
+                if let Some(dv) = &data_version {
+                    if self.data_version.version_equal(dv) {
+                        return ConfigSyncOutcome::Unchanged;
+                    }
+                }
+                if let Some(dv) = data_version {
+                    self.data_version.assign_new_one(&dv);
+                }
+                let mut table = self.topic_config_table.lock().unwrap();
+                table.clear();
+                for (name, cfg) in &entries {
+                    table.insert(name.clone(), cfg.clone());
+                }
+                drop(table);
+                self.persist();
+                ConfigSyncOutcome::Updated
+            }
+        }
+    }
+
     /// Java: `configFilePath`（434-437 行）——
     /// `BrokerPathConfigHelper#getTopicConfigPath(root)`。
     /// 该 helper 不在参考快照内；`<root>/config/topicConfig.json` 依任务简报约定。
@@ -1506,6 +1553,36 @@ impl SubscriptionGroupManager {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Java: `SlaveSynchronize#syncSubscriptionGroupConfig`
+    ///（SlaveSynchronize.java:119-143 行）—— 版本相等（127-128 行）→
+    /// [`ConfigSyncOutcome::Unchanged`]；否则 assignNewOne（131-132）+ clear（133）
+    /// + putAll（134-135）+ persist（136）→ [`ConfigSyncOutcome::Updated`]；
+    /// 载荷非法 → [`ConfigSyncOutcome::Invalid`]。
+    /// 日志由 `sync_all` 按项记一次（见 topic 侧同形注记），此处逐条目不记。
+    pub(crate) fn sync_from_master(&self, master_json: &str) -> ConfigSyncOutcome {
+        match parse_subscription_group_wrapper(master_json) {
+            None => ConfigSyncOutcome::Invalid,
+            Some((entries, data_version)) => {
+                if let Some(dv) = &data_version {
+                    if self.data_version.version_equal(dv) {
+                        return ConfigSyncOutcome::Unchanged;
+                    }
+                }
+                if let Some(dv) = data_version {
+                    self.data_version.assign_new_one(&dv);
+                }
+                let mut table = self.subscription_group_table.lock().unwrap();
+                table.clear();
+                for (name, cfg) in &entries {
+                    table.insert(name.clone(), cfg.clone());
+                }
+                drop(table);
+                self.persist();
+                ConfigSyncOutcome::Updated
+            }
         }
     }
 
@@ -2099,6 +2176,26 @@ impl ConsumerOffsetManager {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Java: `SlaveSynchronize#syncConsumerOffset`（SlaveSynchronize.java:79-93 行）——
+    /// 无版本比对：`offsetTable.putAll`（85-86 行）合并 + persist（87 行）。
+    /// 与 `decode` 的整体替换不同，此处是合并（存量 key 保留，主机值覆盖）。
+    /// 解析失败 → false（Java 对应 `catch (Exception e)` 分支）。
+    /// 非公开（应用逻辑收敛至 `slave_sync::SlaveSynchronize::sync_all`）。
+    pub(crate) fn merge_from_master(&self, master_json: &str) -> bool {
+        match parse_consumer_offset_table(master_json) {
+            None => false,
+            Some(next) => {
+                let mut table = self.offset_table.lock().unwrap();
+                for (key, queues) in next {
+                    table.insert(key, queues);
+                }
+                drop(table);
+                self.persist();
+                true
+            }
         }
     }
 
@@ -3686,5 +3783,77 @@ mod tests {
         let body = hb_body("cid-a", &[("group-a", &[("TopicTest", "*", 100)])], &["PID_ONE"]);
         client_manage_processor(&c, &hb_request("10.0.0.1:20111", body));
         assert!(c.scan_not_active_channel().is_empty());
+    }
+
+    // -- SlaveSynchronize 从机同步（本轮 Wave C5 新增） ---------------------------
+
+    /// topic `sync_from_master`（SlaveSynchronize.java:55-77）：
+    /// 首轮应用（clear + putAll + assignNewOne，经 `encode` 取主机载荷），
+    /// 本地独有条目被 clear（66 行），次轮版本相等 → Unchanged（61-62 行），
+    /// 非法/空白载荷 → Invalid。
+    #[test]
+    fn topic_sync_from_master_replaces_and_version_gates() {
+        let master = seeded_topic_mgr();
+        let mut extra = TopicConfig::new("T-master-only");
+        extra.read_queue_nums = 3;
+        extra.write_queue_nums = 3;
+        master.update_topic_config(extra); // bump ×2：与从机版本拉开（确定性，
+        let mut extra2 = TopicConfig::new("T-master-2"); // 同毫秒构造时 counter
+        extra2.read_queue_nums = 2; // 仍不同 → 首轮必 Updated）
+        extra2.write_queue_nums = 2;
+        master.update_topic_config(extra2);
+        let payload = master.encode();
+
+        let slave = TopicConfigManager::new();
+        let mut local = TopicConfig::new("T-local-only");
+        local.read_queue_nums = 1;
+        local.write_queue_nums = 1;
+        slave.update_topic_config(local);
+        assert_eq!(slave.sync_from_master(&payload), ConfigSyncOutcome::Updated);
+        assert_eq!(
+            slave.topic_config_table_snapshot(),
+            master.topic_config_table_snapshot(),
+            "clear + putAll 后与主机一致（含本地独有条目被清）"
+        );
+        assert_eq!(slave.data_version().counter(), master.data_version().counter());
+        assert_eq!(slave.sync_from_master(&payload), ConfigSyncOutcome::Unchanged);
+        assert_eq!(slave.sync_from_master("{oops"), ConfigSyncOutcome::Invalid);
+        assert_eq!(slave.sync_from_master("   "), ConfigSyncOutcome::Invalid);
+    }
+
+    /// sub `sync_from_master`（119-143 行）：种子 7 系统组被主机态整体替换
+    ///（clear，133 行）；版本对齐后次轮 Unchanged（127-128 行）。
+    #[test]
+    fn sub_sync_from_master_replaces_seeded_system_groups() {
+        let master = SubscriptionGroupManager::new();
+        master.find_subscription_group_config("g-master-only"); // bump ×2 + 新组
+        master.find_subscription_group_config("g-master-2"); //（同毫秒 counter
+                                                             // 仍不同 → 首轮必 Updated）
+        let payload = master.encode();
+
+        let slave = SubscriptionGroupManager::new();
+        slave.update_subscription_group_config(SubscriptionGroupConfig::new("g-local-only"));
+        assert_eq!(slave.sync_from_master(&payload), ConfigSyncOutcome::Updated);
+        let snap = slave.subscription_group_table_snapshot();
+        assert_eq!(snap, master.subscription_group_table_snapshot());
+        assert!(snap.contains_key("g-master-only"), "主机组同步过来");
+        assert!(!snap.contains_key("g-local-only"), "clear 语义清掉本地独有组");
+        assert_eq!(slave.sync_from_master(&payload), ConfigSyncOutcome::Unchanged);
+        assert_eq!(slave.sync_from_master("not-json"), ConfigSyncOutcome::Invalid);
+    }
+
+    /// offset `merge_from_master`（79-93 行 putAll 口径）：存量 key 保留、
+    /// 主机值覆盖、新 key 加入；非法/空白载荷 → false（catch 分支）。
+    #[test]
+    fn offset_merge_from_master_putall_semantics() {
+        let m = ConsumerOffsetManager::new();
+        m.commit_offset("c", "g", "Local", 0, 11);
+        m.commit_offset("c", "g", "Shared", 0, 1);
+        assert!(m.merge_from_master("{\"offsetTable\":{\"Shared@g\":{\"0\":9},\"New@g\":{\"1\":5}}}"));
+        assert_eq!(m.query_offset("g", "Local", 0), 11, "存量保留");
+        assert_eq!(m.query_offset("g", "Shared", 0), 9, "主机覆盖");
+        assert_eq!(m.query_offset("g", "New", 1), 5, "新 key 加入");
+        assert!(!m.merge_from_master("{bad"));
+        assert!(!m.merge_from_master("   "));
     }
 }
