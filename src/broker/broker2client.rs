@@ -781,14 +781,14 @@ pub fn msg_uniq_id(msg: &MessageExt) -> String {
 /// （`UtilAll#bytes2string`，`HEX_ARRAY="0123456789ABCDEF"`）。
 /// 即 `sendCheckMessage` 62 行 `setOffsetMsgId(msgExt.getMsgId())` 的取值来源
 /// （`getMsgId` 线上即此串；本项目按同一字节拼法合成）。
+/// Wave C2 统一：直接委托 `MessageDecoder#create_message_id`（V4 分支字节布局
+/// 相同：IP 4B + port i32 BE + offset i64 BE，大写 hex；此前本地 `format!`
+/// 逐段实现输出一致，现收敛为单实现）。
 pub fn create_message_id(host: &std::net::SocketAddrV4, offset: i64) -> String {
-    let mut s = String::with_capacity(28);
-    for b in host.ip().octets() {
-        s.push_str(&format!("{:02X}", b));
-    }
-    s.push_str(&format!("{:08X}", host.port() as u32));
-    s.push_str(&format!("{:016X}", offset as u64));
-    s
+    crate::common::message::MessageDecoder::create_message_id(
+        &std::net::SocketAddr::V4(*host),
+        offset,
+    )
 }
 
 #[cfg(test)]

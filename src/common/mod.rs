@@ -14,6 +14,7 @@ pub mod heartbeat_data;
 pub mod message;
 pub mod mix_all;
 pub mod perm_name;
+pub mod protocol_header;
 pub mod topic_validator;
 pub mod zip;
 
