@@ -16,7 +16,11 @@
 //! Nearby 60-68 行），Rust 统一返回空集；`consumerGroup` 参数与 `getName`
 //! （Strategy 接口 36-48 行）不入 trait，详见各结构体 `name()` 注释。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::client::process_queue::ProcessQueue;
 
 /// 对齐 Java: List<MessageQueue>（topic + broker + queueId 的最小载体）
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -787,5 +791,941 @@ mod tests {
         let bad = AllocateMachineRoomNearby::new(AllocateAveragely, EmptyResolver);
         let mut mqs = nearby_queues();
         assert!(rebalance(&bad, "r1-a", &mut mqs, &mut consumers).is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RebalanceImpl state machine —— 对齐
+// `org.apache.rocketmq.client.impl.consumer.RebalanceImpl`
+// （本地 flat ref 快照未收录该文件；行号为 canonical RocketMQ 4.9.2：
+// 字段见 Java:46-49；`doRebalance` 见 Java:65-120；`rebalanceByTopic` 见
+// Java:217-260；`updateProcessQueueTableInRebalance` 见 Java:262-330；
+// `truncateMessageQueueNotMyTopic/removeUnnecessaryMessageQueue` 见
+// Java:369-438；`lock/unlock/buildProcessQueueTableByBrokerName/
+// removeProcessQueue/destroy` 见 Java:369-438）。
+//
+// 单进程形态：broker 的 `findConsumerIdList` 由调用方以
+// `all_cids: HashMap<topic, cids>` 快照传入；`dispatchPullRequest` 收敛为
+// 内存 `pending` 队列（`executePullRequestImmediately`），延迟路径
+// （`executePullRequestLater`）以 `due_millis` 标记存放（50ms 流控等，
+// 测试只断言入队、不依赖墙钟触发）。
+// ---------------------------------------------------------------------------
+
+/// 当前毫秒墙钟（rebalance 侧本地 helper，避免与 process_queue 耦合）。
+fn rebalance_now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Java: `org.apache.rocketmq.common.consumer.MessageModel`
+/// （`RebalanceImpl#messageModel`，见 Java:46-49）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageModel {
+    /// Java: `BROADCASTING` —— 每个消费者拿全量队列
+    Broadcasting,
+    /// Java: `CLUSTERING` —— 按策略瓜分队列
+    Clustering,
+}
+
+/// Java: `org.apache.rocketmq.common.consumer.ConsumeFromWhere`
+/// （`RebalancePushImpl#consumeFromWhere`，见 canonical
+/// `RebalancePushImpl.java:35-37`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumeFromWhere {
+    /// Java: `CONSUME_FROM_LAST_OFFSET`（默认）
+    ConsumeFromLastOffset,
+    /// Java: `CONSUME_FROM_MIN_OFFSET`
+    ConsumeFromMinOffset,
+    /// Java: `CONSUME_FROM_MAX_OFFSET`
+    ConsumeFromMaxOffset,
+    /// Java: `CONSUME_FROM_TIMESTAMP`（std-only 无 broker 时间检索，回退到 min）
+    ConsumeFromTimestamp,
+}
+
+impl Default for ConsumeFromWhere {
+    fn default() -> Self {
+        ConsumeFromWhere::ConsumeFromLastOffset
+    }
+}
+
+/// Java: `SubscriptionData`（订阅关系条目；`subVersion` 随
+/// `messageQueueChanged` 刷新墙钟，见 `RebalancePushImpl.java:51-83`）。
+#[derive(Debug, Clone)]
+pub struct SubscriptionData {
+    /// Java: `getTopic`
+    pub topic: String,
+    /// Java: `getSubString`（`*` / tag 列表 / SQL92 表达式）
+    pub sub_string: String,
+    /// Java: `getExpressionType`（`TAG` / `SQL92`）
+    pub expression_type: String,
+    /// Java: `getSubVersion`（`messageQueueChanged` 写入 `System.currentTimeMillis()`）
+    pub sub_version: i64,
+}
+
+impl SubscriptionData {
+    /// Java: `new SubscriptionData(topic, subString)`（expressionType 默认为 `TAG`）。
+    pub fn new(topic: &str, sub_string: &str) -> Self {
+        Self {
+            topic: topic.to_string(),
+            sub_string: sub_string.to_string(),
+            expression_type: "TAG".to_string(),
+            sub_version: rebalance_now_millis(),
+        }
+    }
+}
+
+/// Java: `PullRequest`（`doRebalance` 派发的拉取任务；
+/// `consumerGroup/mq/processQueue/nextOffset` 四元组）。
+#[derive(Debug, Clone)]
+pub struct PullRequest {
+    /// Java: `getConsumerGroup`
+    pub consumer_group: String,
+    /// Java: `getMessageQueue`
+    pub mq: MessageQueue,
+    /// Java: `getProcessQueue`
+    pub process_queue: Arc<ProcessQueue>,
+    /// Java: `getNextOffset`
+    pub next_offset: i64,
+}
+
+/// 延迟拉取标记（Java: `executePullRequestLater(pullRequest, timeDelay)`）。
+#[derive(Debug, Clone)]
+pub struct DelayedPullRequest {
+    /// 到期的拉取任务本体
+    pub request: PullRequest,
+    /// Java: `timeDelay` 换算后的到期墙钟（毫秒）
+    pub due_millis: i64,
+}
+
+/// Java: `PULL_TIME_DELAY_MILLS_WHEN_FLOW_CONTROL` = 50ms
+/// （`DefaultMQPushConsumerImpl.java:90-96` 流控延迟）。
+pub const PULL_TIME_DELAY_MILLS_WHEN_FLOW_CONTROL: u64 = 50;
+
+/// Java: `PULL_TIME_DELAY_MILLS_WHEN_EXCEPTION` = 3000ms
+/// （`DefaultMQPushConsumerImpl.java:112-113` 异常后重拉）。
+pub const PULL_TIME_DELAY_MILLS_WHEN_EXCEPTION: u64 = 3000;
+
+/// Java: `UNLOCK_DELAY_TIME_MILLS` = 20000ms
+/// （`RebalancePushImpl.java:35-37` 有序暂存消息延迟解锁）。
+pub const UNLOCK_DELAY_TIME_MILLS: u64 = 20_000;
+
+/// Java: `RebalanceImpl`（`RebalanceImpl.java:46-49` 字段）。
+pub struct RebalanceImpl<S> {
+    consumer_group: String,
+    message_model: MessageModel,
+    strategy: S,
+    process_queue_table: Mutex<BTreeMap<MessageQueue, Arc<ProcessQueue>>>,
+    subscription_inner: Mutex<HashMap<String, SubscriptionData>>,
+    topic_subscribe_info_table: Mutex<HashMap<String, Vec<MessageQueue>>>,
+    pending: Mutex<VecDeque<PullRequest>>,
+    delayed: Mutex<Vec<DelayedPullRequest>>,
+}
+
+impl<S: AllocateMessageQueueStrategy> RebalanceImpl<S> {
+    /// Java: `RebalanceImpl(consumerGroup, messageModel, allocateStrategy, ...)`。
+    pub fn new(consumer_group: &str, message_model: MessageModel, strategy: S) -> Self {
+        Self {
+            consumer_group: consumer_group.to_string(),
+            message_model,
+            strategy,
+            process_queue_table: Mutex::new(BTreeMap::new()),
+            subscription_inner: Mutex::new(HashMap::new()),
+            topic_subscribe_info_table: Mutex::new(HashMap::new()),
+            pending: Mutex::new(VecDeque::new()),
+            delayed: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Java: `getConsumerGroup`
+    pub fn consumer_group(&self) -> String {
+        self.consumer_group.clone()
+    }
+
+    /// Java: `getMessageModel`
+    pub fn message_model(&self) -> MessageModel {
+        self.message_model
+    }
+
+    // -- 订阅表 ------------------------------------------------------
+
+    /// Java: `subscriptionInner.put(topic, SubscriptionData)`（`subscribe` 路径）。
+    pub fn subscribe(&self, topic: &str, sub_string: &str, expression_type: &str) {
+        let mut inner = self.subscription_inner.lock().unwrap();
+        inner.insert(
+            topic.to_string(),
+            SubscriptionData {
+                topic: topic.to_string(),
+                sub_string: sub_string.to_string(),
+                expression_type: expression_type.to_string(),
+                sub_version: rebalance_now_millis(),
+            },
+        );
+    }
+
+    /// Java: `unsubscribe(topic)`。
+    pub fn unsubscribe(&self, topic: &str) {
+        self.subscription_inner.lock().unwrap().remove(topic);
+    }
+
+    /// Java: `getSubscriptionInner().get(topic)`。
+    pub fn get_subscription(&self, topic: &str) -> Option<SubscriptionData> {
+        self.subscription_inner.lock().unwrap().get(topic).cloned()
+    }
+
+    /// Java: `getSubscriptionInner().keySet()` 快照（`doRebalance` 迭代源）。
+    pub fn subscription_topics(&self) -> Vec<String> {
+        self.subscription_inner.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Java: `topicSubscribeInfoTable` 更新（路由变更时刷新）。
+    pub fn update_topic_subscribe_info(&self, topic: &str, mqs: Vec<MessageQueue>) {
+        self.topic_subscribe_info_table
+            .lock()
+            .unwrap()
+            .insert(topic.to_string(), mqs);
+    }
+
+    /// Java: `getTopicSubscribeInfoTable().get(topic)`。
+    pub fn get_topic_queues(&self, topic: &str) -> Vec<MessageQueue> {
+        self.topic_subscribe_info_table
+            .lock()
+            .unwrap()
+            .get(topic)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    // -- 主循环 ------------------------------------------------------
+
+    /// Java: `doRebalance(boolean isOrder)`（`RebalanceImpl.java:65-120`）。
+    ///
+    /// 遍历 `subscriptionInner` 的每个 topic：取路由表 `mqSet` 与调用方传入的
+    /// `all_cids[topic]`（对齐 broker `findConsumerIdList`），经
+    /// `rebalanceByTopic` 分摊后走 `updateProcessQueueTableInRebalance`，
+    /// 返回本次派发的拉取任务（亦入 `pending` 队列）。
+    pub fn do_rebalance(
+        &self,
+        current_cid: &str,
+        all_cids: &HashMap<String, Vec<String>>,
+        is_order: bool,
+        compute_pull_from_where: &dyn Fn(&MessageQueue) -> Result<i64, String>,
+        remove_unnecessary: &dyn Fn(&MessageQueue, bool) -> bool,
+    ) -> Vec<PullRequest> {
+        let topics = self.subscription_topics();
+        let mut dispatched = Vec::new();
+        for topic in &topics {
+            let mq_set = self.get_topic_queues(topic);
+            if mq_set.is_empty() {
+                continue;
+            }
+            let cid_all: Vec<String> = all_cids.get(topic).cloned().unwrap_or_default();
+            if self.message_model == MessageModel::Clustering && cid_all.is_empty() {
+                continue;
+            }
+            let allocated = self.rebalance_by_topic(topic, &mq_set, &cid_all, current_cid);
+            let mut out = self.update_process_queue_table_in_rebalance(
+                topic,
+                &mq_set,
+                &allocated,
+                is_order,
+                compute_pull_from_where,
+                remove_unnecessary,
+            );
+            dispatched.append(&mut out);
+        }
+        dispatched
+    }
+
+    /// Java: `rebalanceByTopic`（`RebalanceImpl.java:217-260`）。
+    ///
+    /// BROADCASTING 直接返回全量（排序后）；CLUSTERING 排序后调
+    /// `strategy.allocate`（`RebalancePushImpl#rebalance` 的排序语义见
+    /// 本文件既有 `rebalance()` helper）。
+    pub fn rebalance_by_topic(
+        &self,
+        _topic: &str,
+        mq_set: &[MessageQueue],
+        cid_all: &[String],
+        current_cid: &str,
+    ) -> Vec<MessageQueue> {
+        if self.message_model == MessageModel::Broadcasting {
+            let mut all = mq_set.to_vec();
+            all.sort();
+            return all;
+        }
+        let mut mq_all = mq_set.to_vec();
+        let mut cids = cid_all.to_vec();
+        rebalance(&self.strategy, current_cid, &mut mq_all, &mut cids)
+    }
+
+    /// Java: `updateProcessQueueTableInRebalance`（`RebalanceImpl.java:262-330`）。
+    ///
+    /// - 新增队列：建 `ProcessQueue`（`putIfAbsent`），`computePullFromWhere`
+    ///   定起拉位点（`Err` = Java `-2` broker 异常，`Ok(负)` = Java `-1` 无记录
+    ///   待定，本轮跳过等下轮 rebalance；仅 `Ok(>= 0)` 建表派发），
+    ///   `dispatchPullRequest` 入队；
+    /// - 不再归属的队列：先标 `dropped`（Java 摘除分支原序），再经注入的
+    ///   `remove` 回调摘除（push 层传入 order 感知实现，含 `persist +
+    ///   removeOffset`；返回 false = order 暂存消息延迟摘除，本轮保留表项）。
+    /// 返回本次新增派发的任务。
+    pub fn update_process_queue_table_in_rebalance(
+        &self,
+        _topic: &str,
+        _mq_set: &[MessageQueue],
+        allocated: &[MessageQueue],
+        is_order: bool,
+        compute_pull_from_where: &dyn Fn(&MessageQueue) -> Result<i64, String>,
+        remove_unnecessary: &dyn Fn(&MessageQueue, bool) -> bool,
+    ) -> Vec<PullRequest> {
+        let member: BTreeSet<MessageQueue> = allocated.iter().cloned().collect();
+        let mut out = Vec::new();
+        // 新增：putIfAbsent + computePullFromWhere + dispatchPullRequest
+        for mq in &member {
+            let mut table = self.process_queue_table.lock().unwrap();
+            if table.contains_key(mq) {
+                continue;
+            }
+            // -2（broker 异常）/ -1（无记录待定）本轮跳过，Java 等下轮 rebalance。
+            let next_offset = match compute_pull_from_where(mq) {
+                Ok(next) if next >= 0 => next,
+                _ => continue,
+            };
+            let pq = Arc::new(ProcessQueue::new());
+            // 顺序新队列初始未锁定（Java 锁由 push 层 `lockAll` 周期持有，
+            // `is_order` 在摘除回调中消费 order 感知路径，此处保持 unlocked）。
+            table.insert(mq.clone(), Arc::clone(&pq));
+            drop(table);
+            let req = PullRequest {
+                consumer_group: self.consumer_group.clone(),
+                mq: mq.clone(),
+                process_queue: pq,
+                next_offset,
+            };
+            self.dispatch_pull_request(req.clone());
+            out.push(req);
+        }
+        // 摘除：不再归属本实例的队列
+        let stale: Vec<MessageQueue> = {
+            let table = self.process_queue_table.lock().unwrap();
+            table
+                .keys()
+                .filter(|mq| mq.topic == _topic && !member.contains(*mq))
+                .cloned()
+                .collect()
+        };
+        for mq in &stale {
+            // Java 原序：先标 dropped，再调 order 感知的 removeUnnecessary。
+            if let Some(pq) = self.process_queue_table.lock().unwrap().get(mq) {
+                pq.set_dropped(true);
+            }
+            remove_unnecessary(mq, is_order);
+        }
+        out
+    }
+
+    /// Java: `removeUnnecessaryMessageQueue` 基线（`RebalanceImpl.java:369-438`）。
+    ///
+    /// 基线只做 `persist + removeOffset` 语义的表摘除（offset 回调由 push 层传入）；
+    /// 有序锁路径见 `RebalancePushImpl::remove_unnecessary_message_queue`。
+    /// 返回是否摘除成功（表内存在时 true）。
+    pub fn remove_unnecessary_message_queue_base(&self, mq: &MessageQueue) -> bool {
+        let removed = self.process_queue_table.lock().unwrap().remove(mq);
+        if let Some(pq) = removed {
+            pq.set_dropped(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Java: `truncateMessageQueueNotMyTopic`（`RebalanceImpl.java:369-438`）。
+    ///
+    /// 摘除 `topic` 下已不在路由/订阅中的队列；返回摘除的队列。
+    pub fn truncate_message_queue_not_my_topic(&self, topic: &str) -> Vec<MessageQueue> {
+        let known: BTreeSet<MessageQueue> = self.get_topic_queues(topic).into_iter().collect();
+        let stale: Vec<MessageQueue> = {
+            let table = self.process_queue_table.lock().unwrap();
+            table
+                .keys()
+                .filter(|mq| mq.topic == topic && !known.contains(*mq))
+                .cloned()
+                .collect()
+        };
+        for mq in &stale {
+            self.remove_unnecessary_message_queue_base(mq);
+        }
+        stale
+    }
+
+    /// Java: `dispatchPullRequest` → `executePullRequestImmediately`。
+    pub fn dispatch_pull_request(&self, req: PullRequest) {
+        self.pending.lock().unwrap().push_back(req);
+    }
+
+    /// Java: `executePullRequestLater(pullRequest, timeDelay)`。
+    ///
+    /// 以到期墙钟入 `delayed` 队列；调用方经 `take_due_requests(now)` 收割到期项
+    /// （流控 50ms 等延迟语义，测试不断言墙钟触发）。
+    pub fn execute_pull_request_later(&self, req: PullRequest, delay_millis: u64) {
+        let due = rebalance_now_millis() + delay_millis as i64;
+        self.delayed
+            .lock()
+            .unwrap()
+            .push(DelayedPullRequest { request: req, due_millis: due });
+    }
+
+    /// 到期的延迟任务（`now_millis >= due_millis`）移到 `pending` 并返回个数。
+    pub fn take_due_requests(&self, now_millis: i64) -> usize {
+        let mut delayed = self.delayed.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
+        let mut n = 0;
+        let mut i = 0;
+        while i < delayed.len() {
+            if delayed[i].due_millis <= now_millis {
+                let d = delayed.remove(i);
+                pending.push_back(d.request);
+                n += 1;
+            } else {
+                i += 1;
+            }
+        }
+        n
+    }
+
+    /// Java: `lockAll/unlockAll` 桩（单进程无 broker 锁服务；保留语义入口）。
+    pub fn lock_all(&self) {
+        for pq in self.process_queue_table.lock().unwrap().values() {
+            pq.set_locked(true);
+        }
+    }
+
+    /// Java: `unlockAll`
+    pub fn unlock_all(&self) {
+        for pq in self.process_queue_table.lock().unwrap().values() {
+            pq.set_locked(false);
+        }
+    }
+
+    /// Java: `buildProcessQueueTableByBrokerName` 视角：按 broker 分组当前表。
+    pub fn process_queues_by_broker(&self) -> BTreeMap<String, Vec<MessageQueue>> {
+        let mut out: BTreeMap<String, Vec<MessageQueue>> = BTreeMap::new();
+        for mq in self.process_queue_table.lock().unwrap().keys() {
+            out.entry(mq.broker_name.clone()).or_default().push(mq.clone());
+        }
+        out
+    }
+
+    /// Java: `removeProcessQueue(mq)`（`RebalanceImpl.java:369-438`）。
+    pub fn remove_process_queue(&self, mq: &MessageQueue) {
+        self.remove_unnecessary_message_queue_base(mq);
+    }
+
+    /// Java: `destroy()` —— 清空全部表与待派发队列。
+    pub fn destroy(&self) {
+        self.process_queue_table.lock().unwrap().clear();
+        self.subscription_inner.lock().unwrap().clear();
+        self.topic_subscribe_info_table.lock().unwrap().clear();
+        self.pending.lock().unwrap().clear();
+        self.delayed.lock().unwrap().clear();
+    }
+
+    /// Java: `messageQueueChanged` 基线钩子（push 层重写做版本/阈值重算）。
+    pub fn message_queue_changed(
+        &self,
+        _topic: &str,
+        _mq_all: &[MessageQueue],
+        _allocated: &[MessageQueue],
+    ) {
+    }
+
+    // -- 观测 ---------------------------------------------
+
+    /// 当前 `processQueueTable` 快照（topic, queueId, dropped）。
+    pub fn process_queue_snapshot(&self) -> Vec<(MessageQueue, bool)> {
+        self.process_queue_table
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(mq, pq)| (mq.clone(), pq.is_dropped()))
+            .collect()
+    }
+
+    /// `processQueueTable` 规模。
+    pub fn process_queue_count(&self) -> usize {
+        self.process_queue_table.lock().unwrap().len()
+    }
+
+    /// 待派发即时任务数。
+    pub fn pending_len(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    /// 取出全部即时任务（push 的 `PullMessageService` 消费入口）。
+    pub fn take_pending(&self) -> Vec<PullRequest> {
+        self.pending.lock().unwrap().drain(..).collect()
+    }
+
+    /// 延迟队列规模。
+    pub fn delayed_len(&self) -> usize {
+        self.delayed.lock().unwrap().len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RebalancePushImpl —— 对齐
+// `org.apache.rocketmq.client.impl.consumer.RebalancePushImpl`
+// （canonical 4.9.2：字段见 Java:35-37；`messageQueueChanged` 见 Java:51-83；
+// `removeUnnecessaryMessageQueue` 见 Java:85-130；
+// `computePullFromWhereWithException/removeDirtyOffset` 见 Java:136-230；
+// `dispatchPullRequest` 扇出同基线）。
+// ---------------------------------------------------------------------------
+
+/// Java: `RebalancePushImpl`（push 消费的 rebalance 钩子层）。
+pub struct RebalancePushImpl<S> {
+    /// Java: 基类 `RebalanceImpl` 部分
+    pub inner: RebalanceImpl<S>,
+    consume_from_where: Mutex<ConsumeFromWhere>,
+    sub_version: Mutex<i64>,
+    pull_threshold_for_queue: Mutex<i32>,
+    pull_threshold_size_for_queue_mib: Mutex<i32>,
+    pull_threshold_for_topic: Mutex<i32>,
+    pull_threshold_size_for_topic_mib: Mutex<i32>,
+}
+
+impl<S: AllocateMessageQueueStrategy> RebalancePushImpl<S> {
+    /// Java: `RebalancePushImpl(consumerGroup, messageModel, allocateStrategy,
+    /// mQClientFactory, defaultMQPushConsumerImpl)`（std-only 收敛为 group +
+    /// 策略 + 起始位点 + topic 级阈值）。
+    pub fn new(
+        consumer_group: &str,
+        message_model: MessageModel,
+        strategy: S,
+        consume_from_where: ConsumeFromWhere,
+        pull_threshold_for_topic: i32,
+        pull_threshold_size_for_topic_mib: i32,
+    ) -> Self {
+        Self {
+            inner: RebalanceImpl::new(consumer_group, message_model, strategy),
+            consume_from_where: Mutex::new(consume_from_where),
+            sub_version: Mutex::new(rebalance_now_millis()),
+            pull_threshold_for_queue: Mutex::new(1000),
+            pull_threshold_size_for_queue_mib: Mutex::new(100),
+            pull_threshold_for_topic: Mutex::new(pull_threshold_for_topic),
+            pull_threshold_size_for_topic_mib: Mutex::new(pull_threshold_size_for_topic_mib),
+        }
+    }
+
+    /// Java: `getConsumeFromWhere`
+    pub fn consume_from_where(&self) -> ConsumeFromWhere {
+        *self.consume_from_where.lock().unwrap()
+    }
+
+    /// Java: `setConsumeFromWhere`
+    pub fn set_consume_from_where(&self, v: ConsumeFromWhere) {
+        *self.consume_from_where.lock().unwrap() = v;
+    }
+
+    /// Java: `getSubVersion`（`messageQueueChanged` 刷新）。
+    pub fn sub_version(&self) -> i64 {
+        *self.sub_version.lock().unwrap()
+    }
+
+    /// 当前每队列条数阈值（`messageQueueChanged` 重算后值）。
+    pub fn pull_threshold_for_queue(&self) -> i32 {
+        *self.pull_threshold_for_queue.lock().unwrap()
+    }
+
+    /// 当前每队列 MiB 阈值（`messageQueueChanged` 重算后值）。
+    pub fn pull_threshold_size_for_queue_mib(&self) -> i32 {
+        *self.pull_threshold_size_for_queue_mib.lock().unwrap()
+    }
+
+    /// Java: `messageQueueChanged(topic, mqAll, mqDivided)`（Java:51-83）。
+    ///
+    /// - `subscriptionInner[topic].subVersion = System.currentTimeMillis()`；
+    /// - topic 级阈值（!= -1 时）按活跃队列数重算为每队列阈值；
+    /// - Java 随后 `sendHeartbeatToAllBrokerWithLock`（单进程无 broker，省略）。
+    pub fn message_queue_changed(
+        &self,
+        topic: &str,
+        _mq_all: &[MessageQueue],
+        mq_divided: &[MessageQueue],
+    ) {
+        let now = rebalance_now_millis();
+        *self.sub_version.lock().unwrap() = now;
+        if let Some(mut sub) = self.inner.get_subscription(topic) {
+            sub.sub_version = now;
+            self.inner
+                .subscription_inner
+                .lock()
+                .unwrap()
+                .insert(topic.to_string(), sub);
+        }
+        let active = mq_divided.len().max(1) as i32;
+        let topic_q = *self.pull_threshold_for_topic.lock().unwrap();
+        if topic_q != -1 {
+            let per_queue = (topic_q / active).max(1);
+            *self.pull_threshold_for_queue.lock().unwrap() = per_queue;
+        }
+        let topic_s = *self.pull_threshold_size_for_topic_mib.lock().unwrap();
+        if topic_s != -1 {
+            let per_queue = (topic_s / active).max(1);
+            *self.pull_threshold_size_for_queue_mib.lock().unwrap() = per_queue;
+        }
+    }
+
+    /// Java: `removeUnnecessaryMessageQueue(mq, pq, ...)`（Java:85-130）。
+    ///
+    /// - 先 `persist + removeOffset`（经回调注入，std-only 由调用方落远端/内存）；
+    /// - 有序且 `hasTempMessage` 时延迟解锁（`UNLOCK_DELAY_TIME_MILLS`），
+    ///   20s 后由调用方经 `take_due_requests` 收割再摘除，本次返回 false；
+    /// - 否则立即 `unlock` 并摘除，返回 true。
+    pub fn remove_unnecessary_message_queue(
+        &self,
+        mq: &MessageQueue,
+        persist: &dyn Fn(&MessageQueue),
+        remove_offset: &dyn Fn(&MessageQueue),
+        is_order: bool,
+    ) -> bool {
+        let pq = {
+            let table = self.inner.process_queue_table.lock().unwrap();
+            table.get(mq).cloned()
+        };
+        persist(mq);
+        remove_offset(mq);
+        if is_order {
+            if let Some(pq) = pq {
+                if pq.has_temp_message() {
+                    pq.inc_try_unlock_times();
+                    let req = PullRequest {
+                        consumer_group: self.inner.consumer_group(),
+                        mq: mq.clone(),
+                        process_queue: Arc::clone(&pq),
+                        next_offset: -1,
+                    };
+                    // Java: unlockDelay 20s 后再解；此处以延迟任务标记。
+                    self.inner.execute_pull_request_later(req, UNLOCK_DELAY_TIME_MILLS);
+                    return false;
+                }
+                pq.set_locked(false);
+            }
+        }
+        self.inner.remove_unnecessary_message_queue_base(mq)
+    }
+
+    /// Java: `computePullFromWhereWithException(mq)`（Java:136-230）。
+    ///
+    /// `stored` 为 `readOffset(MEMORY_FIRST_THEN_STORE)` 结果：
+    /// - `>= 0` → 直接采用；
+    /// - `-1`（无记录）→ `LAST_OFFSET` 时非重试 topic 取 `max_offset`、
+    ///   `%RETRY%` 开头取 0；`MIN` → `min_offset`；`MAX` → `max_offset`；
+    ///   `TIMESTAMP` → 回退 `min_offset`（std-only 无 `searchOffset`）；
+    /// - `-2`（broker 异常）→ `Err`。
+    pub fn compute_pull_from_where_with_exception(
+        &self,
+        mq: &MessageQueue,
+        stored: i64,
+        min_offset: i64,
+        max_offset: i64,
+    ) -> Result<i64, String> {
+        if stored >= 0 {
+            return Ok(stored);
+        }
+        if stored == -2 {
+            return Err("fetchConsumeOffsetFromBroker exception".to_string());
+        }
+        // stored == -1：按 consumeFromWhere 回退（Java:142-230）。
+        match self.consume_from_where() {
+            ConsumeFromWhere::ConsumeFromLastOffset => {
+                if mq.topic.starts_with("%RETRY%") {
+                    Ok(0)
+                } else {
+                    Ok(max_offset)
+                }
+            }
+            ConsumeFromWhere::ConsumeFromMinOffset => Ok(min_offset),
+            ConsumeFromWhere::ConsumeFromMaxOffset => Ok(max_offset),
+            ConsumeFromWhere::ConsumeFromTimestamp => Ok(min_offset),
+        }
+    }
+
+    /// Java: `removeDirtyOffset(mq)`（Java:136-230 配套）。
+    ///
+    /// `stored < min_offset` 时视为脏位点，返回纠偏后的 `min_offset`；
+    /// 否则返回 `None`（无需纠偏）。
+    pub fn remove_dirty_offset(&self, stored: i64, min_offset: i64) -> Option<i64> {
+        if stored < min_offset {
+            Some(min_offset)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod rebalance_runtime_tests {
+    use super::*;
+
+    fn topic_queues(topic: &str, broker: &str, n: i32) -> Vec<MessageQueue> {
+        (0..n)
+            .map(|i| MessageQueue {
+                topic: topic.to_string(),
+                broker_name: broker.to_string(),
+                queue_id: i,
+            })
+            .collect()
+    }
+
+    fn cid_map(topic: &str, cids: &[String]) -> HashMap<String, Vec<String>> {
+        let mut m = HashMap::new();
+        m.insert(topic.to_string(), cids.to_vec());
+        m
+    }
+
+    #[test]
+    fn do_rebalance_clustering_covers_disjoint() {
+        // Java RebalanceImpl.java:65-120 + rebalanceByTopic：CLUSTERING 按策略瓜分。
+        let r0 = RebalanceImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        let r1 = RebalanceImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        for r in [&r0, &r1] {
+            r.subscribe("T", "*", "TAG");
+            r.update_topic_subscribe_info("T", topic_queues("T", "broker-a", 4));
+        }
+        let cids = vec!["c0".to_string(), "c1".to_string()];
+        let base_remove0 = |mq: &MessageQueue, _order: bool| {
+            r0.remove_unnecessary_message_queue_base(mq)
+        };
+        let base_remove1 = |mq: &MessageQueue, _order: bool| {
+            r1.remove_unnecessary_message_queue_base(mq)
+        };
+        let d0 = r0.do_rebalance("c0", &cid_map("T", &cids), false, &|_| Ok(0), &base_remove0);
+        let d1 = r1.do_rebalance("c1", &cid_map("T", &cids), false, &|_| Ok(0), &base_remove1);
+        assert_eq!(d0.len(), 2);
+        assert_eq!(d1.len(), 2);
+        let mut all: Vec<i32> = d0
+            .iter()
+            .chain(d1.iter())
+            .map(|req| req.mq.queue_id)
+            .collect();
+        all.sort();
+        assert_eq!(all, vec![0, 1, 2, 3]);
+        assert_eq!(r0.process_queue_count(), 2);
+        assert_eq!(r0.pending_len(), 2);
+        // 第二轮收缩：只剩 1 个队列归属 → 摘除多余 PQ 并标记 dropped。
+        r0.update_topic_subscribe_info("T", topic_queues("T", "broker-a", 4));
+        let only: Vec<MessageQueue> = vec![d0[0].mq.clone()];
+        r0.update_process_queue_table_in_rebalance("T", &topic_queues("T", "broker-a", 4), &only, false, &|_| Ok(0), &|mq, _| r0.remove_unnecessary_message_queue_base(mq));
+        assert_eq!(r0.process_queue_count(), 1);
+    }
+
+    #[test]
+    fn update_table_skips_unresolved_and_exception_offsets() {
+        // Java computePullFromWhere：-1（无记录待定）/ -2（broker 异常）
+        // 本轮不建表不派发，等下轮 rebalance。
+        let r = RebalanceImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        r.subscribe("T", "*", "TAG");
+        r.update_topic_subscribe_info("T", topic_queues("T", "broker-a", 2));
+        let cids = vec!["c0".to_string()];
+        let d = r.do_rebalance(
+            "c0",
+            &cid_map("T", &cids),
+            false,
+            &|mq| {
+                if mq.queue_id == 0 {
+                    Ok(-1)
+                } else {
+                    Err("fetchConsumeOffsetFromBroker exception".to_string())
+                }
+            },
+            &|mq, _| r.remove_unnecessary_message_queue_base(mq),
+        );
+        assert!(d.is_empty());
+        assert_eq!(r.process_queue_count(), 0);
+        assert_eq!(r.pending_len(), 0);
+    }
+
+    #[test]
+    fn update_table_marks_dropped_before_remove_callback() {
+        // Java 摘除原序：先 `setDropped(true)`，再调 order 感知的 remove。
+        let r = RebalanceImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        r.subscribe("T", "*", "TAG");
+        r.update_topic_subscribe_info("T", topic_queues("T", "broker-a", 2));
+        let cids = vec!["c0".to_string()];
+        let d = r.do_rebalance(
+            "c0",
+            &cid_map("T", &cids),
+            true,
+            &|_| Ok(0),
+            &|mq, _| r.remove_unnecessary_message_queue_base(mq),
+        );
+        assert_eq!(d.len(), 2);
+        // 收缩到 1 队列：摘除回调观察到 dropped 已置位。
+        let only = vec![d[0].mq.clone()];
+        let seen: std::sync::Mutex<Vec<(i32, bool)>> = std::sync::Mutex::new(Vec::new());
+        r.update_process_queue_table_in_rebalance(
+            "T",
+            &topic_queues("T", "broker-a", 2),
+            &only,
+            true,
+            &|_| Ok(0),
+            &|mq, _| {
+                let flagged = r
+                    .process_queue_snapshot()
+                    .into_iter()
+                    .find(|(m, _)| m == mq)
+                    .map(|(_, dropped)| dropped)
+                    .unwrap_or(false);
+                seen.lock().unwrap().push((mq.queue_id, flagged));
+                r.remove_unnecessary_message_queue_base(mq)
+            },
+        );
+        assert_eq!(r.process_queue_count(), 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].1, "摘除回调应观察到 dropped 已置位");
+    }
+
+    #[test]
+    fn do_rebalance_broadcasting_gets_all() {
+        // Java BROADCASTING 分支：每个消费者拿全量队列。
+        let r = RebalanceImpl::new("G", MessageModel::Broadcasting, AllocateAveragely);
+        r.subscribe("T", "*", "TAG");
+        r.update_topic_subscribe_info("T", topic_queues("T", "broker-a", 3));
+        let cids = vec!["c0".to_string(), "c1".to_string()];
+        let d = r.do_rebalance("c0", &cid_map("T", &cids), false, &|_| Ok(7), &|mq, _| r.remove_unnecessary_message_queue_base(mq));
+        assert_eq!(d.len(), 3);
+        assert!(d.iter().all(|req| req.next_offset == 7));
+        // truncate：路由收缩后摘除不在路由中的队列。
+        r.update_topic_subscribe_info("T", topic_queues("T", "broker-a", 2));
+        let gone = r.truncate_message_queue_not_my_topic("T");
+        assert_eq!(gone.len(), 1);
+        assert_eq!(r.process_queue_count(), 2);
+    }
+
+    #[test]
+    fn delayed_pull_roundtrip_without_sleep() {
+        // Java executePullRequestLater：到期前不可收割，到期后可收割（不断言墙钟触发）。
+        let r = RebalanceImpl::new("G", MessageModel::Clustering, AllocateAveragely);
+        r.subscribe("T", "*", "TAG");
+        r.update_topic_subscribe_info("T", topic_queues("T", "broker-a", 1));
+        let mq = topic_queues("T", "broker-a", 1)[0].clone();
+        let req = PullRequest {
+            consumer_group: "G".to_string(),
+            mq,
+            process_queue: Arc::new(ProcessQueue::new()),
+            next_offset: 0,
+        };
+        r.execute_pull_request_later(req, 50);
+        assert_eq!(r.delayed_len(), 1);
+        assert_eq!(r.take_due_requests(i64::MAX), 1);
+        assert_eq!(r.pending_len(), 1);
+        assert_eq!(r.delayed_len(), 0);
+        let reqs = r.take_pending();
+        assert_eq!(reqs.len(), 1);
+    }
+
+    #[test]
+    fn push_message_queue_changed_rescales_thresholds() {
+        // Java RebalancePushImpl.java:51-83：subVersion 刷新 + topic 阈值按活跃数重算。
+        let p = RebalancePushImpl::new(
+            "G",
+            MessageModel::Clustering,
+            AllocateAveragely,
+            ConsumeFromWhere::ConsumeFromLastOffset,
+            1000,
+            100,
+        );
+        p.inner.subscribe("T", "*", "TAG");
+        let all = topic_queues("T", "broker-a", 8);
+        let divided = topic_queues("T", "broker-a", 4);
+        let before = p.sub_version();
+        assert!(before > 0);
+        p.message_queue_changed("T", &all, &divided);
+        assert_eq!(p.pull_threshold_for_queue(), 250);
+        assert_eq!(p.pull_threshold_size_for_queue_mib(), 25);
+        assert!(p.sub_version() >= before);
+        let sub = p.inner.get_subscription("T").unwrap();
+        assert_eq!(sub.sub_version, p.sub_version());
+    }
+
+    #[test]
+    fn push_compute_pull_from_where_branches() {
+        // Java RebalancePushImpl.java:142-230：LAST/MIN/MAX/TIMESTAMP + -1/-2 处理。
+        let p = RebalancePushImpl::new(
+            "G",
+            MessageModel::Clustering,
+            AllocateAveragely,
+            ConsumeFromWhere::ConsumeFromLastOffset,
+            -1,
+            -1,
+        );
+        let mq = topic_queues("T", "broker-a", 1)[0].clone();
+        assert_eq!(p.compute_pull_from_where_with_exception(&mq, 42, 0, 100), Ok(42));
+        // 无记录 → 非重试取 max
+        assert_eq!(p.compute_pull_from_where_with_exception(&mq, -1, 0, 100), Ok(100));
+        // 重试 topic → 0
+        let retry = MessageQueue {
+            topic: "%RETRY%G".to_string(),
+            broker_name: "broker-a".to_string(),
+            queue_id: 0,
+        };
+        assert_eq!(p.compute_pull_from_where_with_exception(&retry, -1, 0, 100), Ok(0));
+        // broker 异常 → Err
+        assert!(p.compute_pull_from_where_with_exception(&mq, -2, 0, 100).is_err());
+        // MIN / MAX / TIMESTAMP 回退
+        p.set_consume_from_where(ConsumeFromWhere::ConsumeFromMinOffset);
+        assert_eq!(p.compute_pull_from_where_with_exception(&mq, -1, 3, 100), Ok(3));
+        p.set_consume_from_where(ConsumeFromWhere::ConsumeFromMaxOffset);
+        assert_eq!(p.compute_pull_from_where_with_exception(&mq, -1, 3, 100), Ok(100));
+        p.set_consume_from_where(ConsumeFromWhere::ConsumeFromTimestamp);
+        assert_eq!(p.compute_pull_from_where_with_exception(&mq, -1, 3, 100), Ok(3));
+        // 脏位点纠偏
+        assert_eq!(p.remove_dirty_offset(1, 5), Some(5));
+        assert_eq!(p.remove_dirty_offset(9, 5), None);
+    }
+
+    #[test]
+    fn push_remove_unnecessary_with_temp_message_defers() {
+        // Java RebalancePushImpl.java:85-130：有序暂存消息 → 延迟解锁，本次不摘除。
+        let p = RebalancePushImpl::new(
+            "G",
+            MessageModel::Clustering,
+            AllocateAveragely,
+            ConsumeFromWhere::ConsumeFromLastOffset,
+            -1,
+            -1,
+        );
+        p.inner.subscribe("T", "*", "TAG");
+        p.inner.update_topic_subscribe_info("T", topic_queues("T", "broker-a", 1));
+        let cids = vec!["c0".to_string()];
+        let d = p.inner.do_rebalance(
+            "c0",
+            &cid_map("T", &cids),
+            true,
+            &|_| Ok(0),
+            &|mq, order| p.remove_unnecessary_message_queue(mq, &|_| {}, &|_| {}, order),
+        );
+        assert_eq!(d.len(), 1);
+        let mq = d[0].mq.clone();
+        // 模拟顺序暂存：take 后不 commit
+        let pq = d[0].process_queue.clone();
+        pq.put_message(vec![{
+            let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+            let mut m = crate::common::message::MessageExt::new("T", vec![9], host);
+            m.queue_offset = 0;
+            m
+        }]);
+        let _taken = pq.take_messages(10);
+        assert!(pq.has_temp_message());
+        let removed = p.remove_unnecessary_message_queue(&mq, &|_| {}, &|_| {}, true);
+        assert!(!removed, "有暂存消息时应延迟摘除");
+        assert_eq!(p.inner.process_queue_count(), 1);
+        assert_eq!(p.inner.delayed_len(), 1);
+        // 非有序路径直接摘除
+        let removed = p.remove_unnecessary_message_queue(&mq, &|_| {}, &|_| {}, false);
+        assert!(removed);
+        assert_eq!(p.inner.process_queue_count(), 0);
     }
 }

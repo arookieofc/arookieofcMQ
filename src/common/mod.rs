@@ -9,11 +9,13 @@
 
 pub mod data_version;
 pub mod executor;
+pub mod filter;
 pub mod heartbeat_data;
 pub mod message;
 pub mod mix_all;
 pub mod perm_name;
 pub mod topic_validator;
+pub mod zip;
 
 pub use data_version::DataVersion;
 pub use executor::CallerRunsThreadPool;

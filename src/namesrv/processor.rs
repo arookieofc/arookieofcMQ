@@ -35,6 +35,149 @@ const ORDER_TOPIC_CONFIG_NAMESPACE: &str = "ORDER_TOPIC_CONFIG";
 /// V3_0_11 序数为 28（偏差见 deviations：若上游枚举增删条目需同步此阈值）。
 const MQ_VERSION_V3_0_11_ORDINAL: i32 = 28;
 
+/// Java: `NamesrvController#initialize` 87-93 行 ——
+/// `scanNotActiveBroker` 调度：首跑延迟 5s、周期 10s（TimeUnit.SECONDS）。
+pub const NAMESRV_SCAN_NOT_ACTIVE_INITIAL_DELAY_MILLIS: u64 = 5_000;
+/// Java: `NamesrvController#initialize` 87-93 行 —— 扫描周期 10s。
+pub const NAMESRV_SCAN_NOT_ACTIVE_INTERVAL_MILLIS: u64 = 10_000;
+/// Java: `NamesrvController#initialize` 95-101 行 ——
+/// `kvConfigManager.printAllPeriodically` 调度：首跑延迟 1min（TimeUnit.MINUTES）。
+pub const NAMESRV_PRINT_KV_INITIAL_DELAY_MILLIS: u64 = 60_000;
+/// Java: `NamesrvController#initialize` 95-101 行 —— KV 全量打印周期 10min。
+pub const NAMESRV_PRINT_KV_INTERVAL_MILLIS: u64 = 600_000;
+
+/// 后台调度参数（Java `ScheduledExecutorService.scheduleAtFixedRate` 的
+/// initialDelay + period；单测用短周期构造，线上取 `java_defaults`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamesrvSchedulerConfig {
+    pub scan_initial_delay_millis: u64,
+    pub scan_interval_millis: u64,
+    pub print_kv_initial_delay_millis: u64,
+    pub print_kv_interval_millis: u64,
+}
+
+impl NamesrvSchedulerConfig {
+    /// Java `NamesrvController#initialize` 默认值（87-101 行）。
+    pub fn java_defaults() -> Self {
+        Self {
+            scan_initial_delay_millis: NAMESRV_SCAN_NOT_ACTIVE_INITIAL_DELAY_MILLIS,
+            scan_interval_millis: NAMESRV_SCAN_NOT_ACTIVE_INTERVAL_MILLIS,
+            print_kv_initial_delay_millis: NAMESRV_PRINT_KV_INITIAL_DELAY_MILLIS,
+            print_kv_interval_millis: NAMESRV_PRINT_KV_INTERVAL_MILLIS,
+        }
+    }
+}
+
+/// Java: `NamesrvController#scheduledExecutorService`（+ `shutdown` 时
+/// `scheduledExecutorService.shutdown()`）的 std-only 对等句柄 ——
+/// 两条后台线程（路由过期扫描 / KV 全量打印）的启停。
+pub struct NamesrvSchedulersHandle {
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handles: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl NamesrvSchedulersHandle {
+    /// Java: `NamesrvController#shutdown`（`scheduledExecutorService.shutdown()`
+    /// + `kvConfigManager.persist()` 在别处）对等 —— 置停并 join 全部线程
+    ///（幂等：重复调用直接返回）。
+    pub fn shutdown(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut guard) = self.handles.lock() {
+            for handle in guard.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// 调度线程是否仍在运行（未 shutdown）
+    pub fn is_running(&self) -> bool {
+        !self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// 切片睡眠（100ms 一片，片间检查 stopped；保证 shutdown 及时生效）。
+fn namesrv_sleep_sliced(stopped: &std::sync::atomic::AtomicBool, total_millis: u64) {
+    const SLICE_MILLIS: u64 = 100;
+    let mut remaining = total_millis;
+    while remaining > 0 && !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        let slice = remaining.min(SLICE_MILLIS);
+        std::thread::sleep(std::time::Duration::from_millis(slice));
+        remaining -= slice;
+    }
+}
+
+/// 按 fixed-rate 语义起一条后台线程：首跑延迟 `initial` 后执行，
+/// 之后每 `interval` 执行一次（Java `scheduleAtFixedRate` 对等；
+/// 睡眠切片化，shutdown 及时生效）。
+fn spawn_namesrv_periodic_task(
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    name: &str,
+    initial_delay_millis: u64,
+    interval_millis: u64,
+    mut task: impl FnMut() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            namesrv_sleep_sliced(&stopped, initial_delay_millis);
+            while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                task();
+                namesrv_sleep_sliced(&stopped, interval_millis);
+            }
+        })
+        .expect("namesrv scheduler thread spawn")
+}
+
+/// Java: `NamesrvController#initialize` 87-101 行的后台调度 ——
+/// 路由过期扫描（首跑 5s、周期 10s）+ KV 全量打印（首跑 1min、周期 10min）。
+///
+/// `ctx` 的两个 manager 须为外部持有的共享实例（Arc clone 进线程）；
+/// 线程内串行调用 `scan_not_active_broker` / `print_all_periodically`。
+/// 返回句柄以 `shutdown` 停止（Java `scheduledExecutorService.shutdown()` 对等）。
+pub fn start_namesrv_schedulers(ctx: &NamesrvRequestContext) -> NamesrvSchedulersHandle {
+    start_namesrv_schedulers_with_config(
+        std::sync::Arc::clone(&ctx.route_info_manager),
+        std::sync::Arc::clone(&ctx.kv_config_manager),
+        NamesrvSchedulerConfig::java_defaults(),
+    )
+}
+
+/// `start_namesrv_schedulers` 的可配周期版（单测用短周期驱动；
+/// 行为与 Java 默认值版一致，仅 initial/interval 不同）。
+pub fn start_namesrv_schedulers_with_config(
+    route_info_manager: Arc<RouteInfoManager>,
+    kv_config_manager: Arc<KVConfigManager>,
+    config: NamesrvSchedulerConfig,
+) -> NamesrvSchedulersHandle {
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut handles = Vec::with_capacity(2);
+    // Java 87-93 行：scanNotActiveBroker
+    handles.push(spawn_namesrv_periodic_task(
+        std::sync::Arc::clone(&stopped),
+        "NamesrvScanNotActiveBroker",
+        config.scan_initial_delay_millis,
+        config.scan_interval_millis,
+        move || {
+            route_info_manager.scan_not_active_broker();
+        },
+    ));
+    // Java 95-101 行：kvConfigManager.printAllPeriodically
+    handles.push(spawn_namesrv_periodic_task(
+        std::sync::Arc::clone(&stopped),
+        "NamesrvPrintAllPeriodically",
+        config.print_kv_initial_delay_millis,
+        config.print_kv_interval_millis,
+        move || {
+            kv_config_manager.print_all_periodically();
+        },
+    ));
+    NamesrvSchedulersHandle {
+        stopped,
+        handles: std::sync::Mutex::new(handles),
+    }
+}
+
 /// 对齐 org.apache.rocketmq.namesrv.processor.DefaultRequestProcessor
 /// 持有的 namesrvController.routeInfoManager + kvConfigManager
 pub struct NamesrvRequestContext {
@@ -1474,5 +1617,66 @@ mod tests {
         )
         .unwrap();
         assert!(route2.order_topic_conf.is_none(), "无 KV 则不填");
+    }
+
+    /// Java `NamesrvController#initialize` 87-101 行 —— 调度常量即 Java 值：
+    /// 扫描首跑 5s / 周期 10s（SECONDS）；KV 打印首跑 1min / 周期 10min（MINUTES）。
+    #[test]
+    fn scheduler_java_default_intervals() {
+        assert_eq!(NAMESRV_SCAN_NOT_ACTIVE_INITIAL_DELAY_MILLIS, 5_000);
+        assert_eq!(NAMESRV_SCAN_NOT_ACTIVE_INTERVAL_MILLIS, 10_000);
+        assert_eq!(NAMESRV_PRINT_KV_INITIAL_DELAY_MILLIS, 60_000);
+        assert_eq!(NAMESRV_PRINT_KV_INTERVAL_MILLIS, 600_000);
+        let cfg = NamesrvSchedulerConfig::java_defaults();
+        assert_eq!(cfg.scan_initial_delay_millis, 5_000);
+        assert_eq!(cfg.scan_interval_millis, 10_000);
+        assert_eq!(cfg.print_kv_initial_delay_millis, 60_000);
+        assert_eq!(cfg.print_kv_interval_millis, 600_000);
+    }
+
+    /// 调度启停（Java `scheduledExecutorService.shutdown()` 对等）：
+    /// start 后运行中；shutdown 置停并 join（幂等）。
+    /// 默认周期首跑远在测试结束之后 —— 不依赖任何睡眠/时序。
+    #[test]
+    fn schedulers_start_and_immediate_shutdown() {
+        let c = ctx();
+        let handle = start_namesrv_schedulers(&c);
+        assert!(handle.is_running());
+        handle.shutdown();
+        assert!(!handle.is_running(), "shutdown 后 join 已返回");
+        handle.shutdown(); // 幂等：重复调用直接返回
+        assert!(!handle.is_running());
+    }
+
+    /// 可配周期版 + 同步函数直调（不睡眠、不依赖时序）：
+    /// 新鲜 broker 经直调 `scan_not_active_broker` 保留（摘除语义见 route.rs
+    /// `scan_only_evicts_expired`）；KV 打印直调不 panic；
+    /// 短周期 handle 同样启停正常。
+    #[test]
+    fn schedulers_with_config_lifecycle_and_direct_scan() {
+        let c = ctx();
+        namesrv_request_processor(&c, &register_request("127.0.0.1:10911", 0, "TopicTest:4:4"));
+        // 同步直调（Java 函数本体）：新鲜心跳不摘除
+        c.route_info_manager.scan_not_active_broker();
+        assert!(
+            c.route_info_manager.get_route_info("TopicTest").is_some(),
+            "新鲜 broker 不得摘除"
+        );
+        // KV 打印直调（调度线程的调用目标）
+        c.kv_config_manager.print_all_periodically();
+
+        let handle = start_namesrv_schedulers_with_config(
+            Arc::clone(&c.route_info_manager),
+            Arc::clone(&c.kv_config_manager),
+            NamesrvSchedulerConfig {
+                scan_initial_delay_millis: 50,
+                scan_interval_millis: 50,
+                print_kv_initial_delay_millis: 50,
+                print_kv_interval_millis: 50,
+            },
+        );
+        assert!(handle.is_running());
+        handle.shutdown();
+        assert!(!handle.is_running());
     }
 }

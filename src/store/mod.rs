@@ -14,6 +14,8 @@
 pub mod commit_log;
 pub mod consume_queue;
 pub mod default_message_store;
+pub mod ha;
+pub mod index_file;
 pub mod mapped_file;
 pub mod mapped_file_queue;
 pub mod schedule;

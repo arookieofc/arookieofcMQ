@@ -108,6 +108,7 @@ fn main() {
         max_message_size: 1024 * 1024 * 4, // Java: MessageStoreConfig 默认 4MB
         file_reserved_time: 72, // Java: MessageStoreConfig.fileReservedTime 默认 72 小时
         store_path_root_dir: store_dir.into(),
+        ..Default::default()
     };
     let mut store = DefaultMessageStore::new(config);
     store.load().expect("message store 加载失败");

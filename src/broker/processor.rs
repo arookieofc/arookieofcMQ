@@ -2,6 +2,8 @@
 //!
 //! - `SendMessageProcessor` ↔ `SendMessageProcessor#sendMessage`
 //! - `PullMessageProcessor` ↔ `PullMessageProcessor#processRequest`
+//! - `QueryMessageProcessor` ↔ `QueryMessageProcessor#processRequest`
+//!   （`QUERY_MESSAGE`=12→queryMessage，`VIEW_MESSAGE_BY_ID`=33→viewMessageById）
 //! - `EndTransactionProcessor` ↔ `EndTransactionProcessor#processRequest`
 //!   （`RequestCode#END_TRANSACTION`=37，producer 一最大 oneway；
 //!   `send_message_processor` 透传 `sysFlag`，PREPARED 半消息经
@@ -16,7 +18,11 @@
 //! CONSUMER_SEND_MSG_BACK: group / originTopic / originMsgId / offset /
 //!               delayLevel / unitMode / maxReconsumeTimes
 //! PULL_MESSAGE: consumerGroup / topic / queueId / queueOffset / maxMsgNums /
-//!               sysFlag / commitOffset / suspendTimeoutMillis / subExpression
+//!               sysFlag / commitOffset / suspendTimeoutMillis / subVersion /
+//!               subscription / expressionType
+//! QUERY_MESSAGE: topic / key / maxNum / beginTimestamp / endTimestamp
+//!               （+ ext `UNIQUE_MSG_QUERY_FLAG=true` 时 maxNum 改写为默认 32）
+//! VIEW_MESSAGE_BY_ID: offset（CommitLog 物理偏移）
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4};
@@ -26,10 +32,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::common::message::{
     message_const, message_sys_flag, MessageDecoder, MessageExt, MessageExtBrokerInner,
 };
-use crate::common::{mix_all, perm_name, topic_validator};
+use crate::common::{filter as sql_filter, mix_all, perm_name, topic_validator};
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 use crate::store::commit_log::{PutMessageResult, PutMessageStatus};
-use crate::store::default_message_store::{DefaultMessageStore, GetMessageStatus};
+use crate::store::default_message_store::{DefaultMessageStore, GetMessageStatus, MessageFilter};
 use crate::store::transaction::{EndTransactionRequestHeader, TransactionalMessageService};
 
 /// broker 的处理器集合持有的共享存储（Java: BrokerController 字段注入 processor）
@@ -113,6 +119,9 @@ struct SubscriptionGroupConfigSnapshot {
     /// 对齐 `SubscriptionGroupConfig#brokerId`（默认 `MixAll.MASTER_ID = 0`；
     /// PullMessageProcessor.java:270-274 行消费正常时回填）。
     broker_id: i64,
+    /// 对齐 `SubscriptionGroupConfig#consumeBroadcastEnable`
+    ///（PullMessageProcessor.java:183-188 行广播管制输入；默认允许广播消费）。
+    consume_broadcast_enable: bool,
 }
 
 impl SubscriptionGroupConfigSnapshot {
@@ -124,6 +133,7 @@ impl SubscriptionGroupConfigSnapshot {
             consume_enable: true,
             which_broker_when_consume_slowly: 1,
             broker_id: mix_all::MASTER_ID,
+            consume_broadcast_enable: true,
         }
     }
 }
@@ -149,6 +159,21 @@ static SLAVE_READ_ENABLE: AtomicBool = AtomicBool::new(false);
 /// 对齐 `MessageStoreConfig#offsetCheckInSlave`（MessageStoreConfig.java:139 行，
 /// 默认 false；PullMessageProcessor.java:430-431 行 OffsetMoved 纠偏门控）。
 static OFFSET_CHECK_IN_SLAVE: AtomicBool = AtomicBool::new(false);
+/// 对齐 `BrokerConfig#enablePropertyFilter`（默认 true；
+/// PullMessageProcessor.java:223-228 行 SQL92 门控开关）。
+static ENABLE_PROPERTY_FILTER: AtomicBool = AtomicBool::new(true);
+/// 对齐 `BrokerConfig#filterSupportRetry`（默认 false；
+/// `broker/filter/ExpressionForRetryMessageFilter#isMatchedByCommitLog`，
+/// canonical 4.9.2；`%RETRY%` 主题且关时不做过滤直接匹配）。
+static FILTER_SUPPORT_RETRY: AtomicBool = AtomicBool::new(false);
+/// 对齐 `BrokerConfig#longPollingEnable`（默认 true；
+/// PullMessageProcessor.java:413-415 行长/短轮询分支）。
+static LONG_POLLING_ENABLE: AtomicBool = AtomicBool::new(true);
+/// 对齐 `BrokerConfig#shortPollingTimeMills`（默认 1000ms；同上）。
+static SHORT_POLLING_TIME_MILLS: AtomicI64 = AtomicI64::new(1000);
+/// 长轮询定时线程使能（std-only 驱动 `check_hold_timeout` 的后台线程开关；
+/// 单测可关以保证确定性，默认开，见 deviations）。
+static HOLD_TIMER_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// 文件内 consumer 位点表 —— 对齐
 /// `ConsumerOffsetManager#offsetTable`（`(group, topic, queueId) → offset`；
@@ -215,6 +240,234 @@ fn subscription_table() -> &'static Mutex<HashMap<String, SubscriptionGroupConfi
     static TABLE: OnceLock<Mutex<HashMap<String, SubscriptionGroupConfigSnapshot>>> =
         OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// ---------------------------------------------------------------------------
+// B1c 订阅过滤支撑 —— 对齐 PullMessageProcessor.java:152-241 行
+// ---------------------------------------------------------------------------
+
+/// 对齐 `ExpressionType.java:59/52 行`（`TAG = "TAG" / SQL92 = "SQL92"`）。
+const EXPRESSION_TYPE_TAG: &str = "TAG";
+/// 对齐 `ExpressionType.java:52 行`（`SQL92 = "SQL92"`）。
+const EXPRESSION_TYPE_SQL92: &str = "SQL92";
+
+/// 对齐 `ExpressionType#isTagType`（`type == null || TAG.equals(type)`）。
+fn is_tag_type(expression_type: Option<&str>) -> bool {
+    match expression_type {
+        None => true,
+        Some(t) if t.is_empty() => true,
+        Some(t) => t == EXPRESSION_TYPE_TAG,
+    }
+}
+
+/// 文件内消费订阅明细表 —— 对齐 `ConsumerManager#consumerTable` 中
+/// `ConsumerGroupInfo#subscriptionTable`（无订阅标志路径 174-204 行的服务端快照）。
+/// 偏差：Java 由心跳注册驱动；本文件无跨文件 BrokerController（见 deviations），
+/// 此处为最小内存 stand-in：无记录时退化为无过滤全量拉取（B1b 兼容行为）。
+#[derive(Debug, Clone)]
+struct StoredConsumerSubscription {
+    sub_string: String,
+    expression_type: String,
+    sub_version: i64,
+    /// 对齐 `ConsumerGroupInfo#messageModel` 是否 BROADCASTING（183-188 行管制输入）。
+    message_model_broadcast: bool,
+}
+
+fn consumer_subscription_table(
+) -> &'static Mutex<HashMap<(String, String), StoredConsumerSubscription>> {
+    static TABLE: OnceLock<Mutex<HashMap<(String, String), StoredConsumerSubscription>>> =
+        OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 文件内消费过滤数据表 —— 对齐 `ConsumerFilterManager#filterDataByTopic`
+///（无订阅标志 SQL92 路径 205-219 行的服务端快照；值 = `ConsumerFilterData#clientVersion`）。
+/// 偏差：同上，无心跳/FilterServer 注册链路，仅内存占位（见 deviations）。
+fn consumer_filter_table() -> &'static Mutex<HashMap<(String, String), i64>> {
+    static TABLE: OnceLock<Mutex<HashMap<(String, String), i64>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 对齐 `FilterAPI#build(topic, subscription, expressionType)`（TAG 分支全实现；
+/// SQL92 仅做存在性校验，真表达式编译由 `resolve_pull_subscription`
+/// 经 `filter.rs#compile`（`FilterFactory#compile` → `SelectorParser#parse`）完成）。
+/// 返回 `(subString, expressionType, tags)`；TAG 按 `"||"` 切分去空白；
+/// `"*"`/空归一为全订阅（`MessageFilter` 侧 `sub == "*"` 全过）。
+fn filter_api_build(
+    _topic: &str,
+    subscription: &str,
+    expression_type: &str,
+) -> Result<(String, String, Vec<String>), String> {
+    if is_tag_type(Some(expression_type)) {
+        let trimmed = subscription.trim();
+        if trimmed == "*" || trimmed.is_empty() {
+            return Ok(("*".to_string(), EXPRESSION_TYPE_TAG.to_string(), Vec::new()));
+        }
+        let tags: Vec<String> = subscription
+            .split("||")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return Ok((subscription.to_string(), EXPRESSION_TYPE_TAG.to_string(), tags));
+    }
+    if expression_type == EXPRESSION_TYPE_SQL92 {
+        if subscription.trim().is_empty() {
+            return Err("parse the consumer's subscription failed".to_string());
+        }
+        return Ok((
+            subscription.to_string(),
+            EXPRESSION_TYPE_SQL92.to_string(),
+            Vec::new(),
+        ));
+    }
+    Err("parse the consumer's subscription failed".to_string())
+}
+
+/// 拉取订阅解析结果（`MessageFilter` 即 Java 230-237 行装配的过滤器；
+/// `compiled` 为同表达式经 `filter.rs#compile`（`FilterFactory#compile` →
+/// `SelectorParser#parse`，canonical 4.9.2）的编译产物，供拉取二次过滤求值；
+/// TAG 时为 `None`；`filterSupportRetry` 包裹见拉取处的 `RetryMessageFilter`）。
+struct ResolvedSubscription {
+    filter: MessageFilter,
+    compiled: Option<sql_filter::Filter>,
+}
+
+/// FAQ 地址常量已在文件头定义（`APPLY_TOPIC_URL` /
+/// `SUBSCRIPTION_GROUP_NOT_EXIST_URL`，FAQUrl.java:31-40 行）；
+/// 无订阅标志路径的 `SAME_GROUP_DIFFERENT_TOPIC` remark 随 ConsumerManager
+/// 心跳态缺失而退化（见 deviations），此处不重复定义。
+
+/// 对齐 152-228 行：有订阅标志走 `FilterAPI.build`（155-172 行）；
+/// 无标志走服务端快照（174-220 行）。`Err(RemotingCommand)` 为已装好码/remark 的早退响应。
+fn resolve_pull_subscription(
+    request: &RemotingCommand,
+    consumer_group: &str,
+    topic: &str,
+    has_subscription_flag: bool,
+) -> Result<ResolvedSubscription, RemotingCommand> {
+    let err = |code: ResponseCode, remark: String| {
+        let mut r = RemotingCommand::create_response(code, request.opaque);
+        r.remark = Some(remark);
+        r
+    };
+    if has_subscription_flag {
+        let subscription = request.get_ext_field("subscription").unwrap_or("");
+        let expression_type = request
+            .get_ext_field("expressionType")
+            .unwrap_or(EXPRESSION_TYPE_TAG);
+        let sub_version: i64 = request
+            .get_ext_field("subVersion")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let (sub_string, expr, tags) =
+            filter_api_build(topic, subscription, expression_type)
+                .map_err(|remark| err(ResponseCode::SubscriptionParseFailed, remark))?;
+        // Java 159-165 行：非 TAG 即走 `ConsumerFilterManager.build`
+        //（`FilterFactory#compile` → `SelectorParser#parse`，canonical 4.9.2；
+        // 此处同步编译并登记 `clientVersion = subVersion`）。
+        let (filter, compiled) = if is_tag_type(Some(expr.as_str())) {
+            let refs: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
+            (MessageFilter::tag(&sub_string, &refs), None)
+        } else {
+            consumer_filter_table().lock().unwrap().insert(
+                (topic.to_string(), consumer_group.to_string()),
+                sub_version,
+            );
+            // Java: `ConsumerFilterManager#build` 编译失败即抛异常，
+            // 上层映射为 `SUBSCRIPTION_PARSE_FAILED`（`PullMessageProcessor`
+            // 155-172 行 try/catch → 166-172 行早退）。
+            let compiled = sql_filter::compile(&sub_string)
+                .map_err(|e| err(ResponseCode::SubscriptionParseFailed, e))?;
+            (MessageFilter::sql92(&sub_string), Some(compiled))
+        };
+        return Ok(ResolvedSubscription { filter, compiled });
+    }
+    // 无订阅标志：服务端快照路径（174-220 行）。
+    let entry = consumer_subscription_table()
+        .lock()
+        .unwrap()
+        .get(&(consumer_group.to_string(), topic.to_string()))
+        .cloned();
+    let Some(entry) = entry else {
+        // 偏差：无 ConsumerManager 心跳态时退化为无过滤全量拉取（B1b 兼容）。
+        return Ok(ResolvedSubscription {
+            filter: MessageFilter::tag("*", &[]),
+            compiled: None,
+        });
+    };
+    // Java 183-188 行：广播管制（组开关默认开，见 SubscriptionGroupConfigSnapshot）。
+    let broadcast_denied = !subscription_table()
+        .lock()
+        .unwrap()
+        .get(consumer_group)
+        .map(|g| g.consume_broadcast_enable)
+        .unwrap_or(true)
+        && entry.message_model_broadcast;
+    if broadcast_denied {
+        return Err(err(
+            ResponseCode::NoPermission,
+            format!(
+                "the consumer group[{}] can not consume by broadcast way",
+                consumer_group
+            ),
+        ));
+    }
+    let req_sub_version: i64 = request
+        .get_ext_field("subVersion")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if entry.sub_version < req_sub_version {
+        // Java 198-204 行。
+        return Err(err(
+            ResponseCode::SubscriptionNotLatest,
+            "the consumer's subscription not latest".to_string(),
+        ));
+    }
+    if !is_tag_type(Some(entry.expression_type.as_str())) {
+        // Java 205-219 行。
+        let stored = consumer_filter_table()
+            .lock()
+            .unwrap()
+            .get(&(topic.to_string(), consumer_group.to_string()))
+            .copied();
+        let Some(client_version) = stored else {
+            return Err(err(
+                ResponseCode::FilterDataNotExist,
+                "The broker's consumer filter data is not exist!Your expression may be wrong!"
+                    .to_string(),
+            ));
+        };
+        if client_version < req_sub_version {
+            return Err(err(
+                ResponseCode::FilterDataNotLatest,
+                "the consumer's consumer filter data not latest".to_string(),
+            ));
+        }
+        // Java: 服务端快照的表达式已在注册（`checkClientConfig`）时编译，
+        // 此处同步复编译供二次过滤求值；损坏即按订阅解析失败早退。
+        let compiled = sql_filter::compile(&entry.sub_string)
+            .map_err(|e| err(ResponseCode::SubscriptionParseFailed, e))?;
+        return Ok(ResolvedSubscription {
+            filter: MessageFilter::sql92(&entry.sub_string),
+            compiled: Some(compiled),
+        });
+    }
+    let trimmed = entry.sub_string.trim();
+    let tags: Vec<String> = if trimmed == "*" || trimmed.is_empty() {
+        Vec::new()
+    } else {
+        entry
+            .sub_string
+            .split("||")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let refs: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
+    Ok(ResolvedSubscription {
+        filter: MessageFilter::tag(&entry.sub_string, &refs),
+        compiled: None,
+    })
 }
 
 /// 对齐 TopicSysFlag.java:25-33 行：
@@ -789,6 +1042,10 @@ fn send_single_message(
     let result = ctx.message_store.put_message(&mut inner);
     // reput 分发（Java: ReputMessageService 异步；std-only 同步 stand-in）
     ctx.message_store.dispatch_commit_log();
+    if result.status == PutMessageStatus::Ok {
+        // B1c：新消息到达唤醒长轮询（PullRequestHoldService#notifyMessageArriving）。
+        notify_message_arriving(ctx, &target.topic, target.queue_id);
+    }
     let msg_id =
         MessageDecoder::create_message_id(&SocketAddr::V4(store_host_v4()), result.wrote_offset);
     apply_put_message_result(&mut response, &result, target.queue_id, &msg_id, result.queue_offset);
@@ -938,6 +1195,10 @@ fn consumer_send_msg_back(
     inner.wait_store_msg_ok = false;
     let result = ctx.message_store.put_message(&mut inner);
     ctx.message_store.dispatch_commit_log();
+    if result.status == PutMessageStatus::Ok {
+        // B1c：新消息到达唤醒长轮询（PullRequestHoldService#notifyMessageArriving）。
+        notify_message_arriving(ctx, &new_topic, queue_id);
+    }
     if result.status == PutMessageStatus::Ok {
         response.code = ResponseCode::Success as i32;
         response.remark = None;
@@ -1109,6 +1370,8 @@ fn send_batch_message(
     response.set_ext_field("msgId", &msg_ids.join(","));
     response.set_ext_field("queueId", &queue_id.to_string());
     response.set_ext_field("queueOffset", &first_queue_offset.to_string());
+    // B1c：新消息到达唤醒长轮询（PullRequestHoldService#notifyMessageArriving）。
+    notify_message_arriving(ctx, &header.topic, queue_id);
     response
 }
 
@@ -1232,6 +1495,16 @@ fn reset_send_state_for_test() {
     BROKER_ROLE.store(BrokerRole::AsyncMaster as i32, Ordering::Relaxed);
     SLAVE_READ_ENABLE.store(false, Ordering::Relaxed);
     OFFSET_CHECK_IN_SLAVE.store(false, Ordering::Relaxed);
+    // B1c 新增态（过滤门控 / 长轮询开关与超时 / hold 表与 outbox / 订阅与过滤快照）。
+    ENABLE_PROPERTY_FILTER.store(true, Ordering::Relaxed);
+    FILTER_SUPPORT_RETRY.store(false, Ordering::Relaxed);
+    LONG_POLLING_ENABLE.store(true, Ordering::Relaxed);
+    SHORT_POLLING_TIME_MILLS.store(1000, Ordering::Relaxed);
+    HOLD_TIMER_ENABLED.store(true, Ordering::Relaxed);
+    pull_hold_table().lock().unwrap().clear();
+    pull_hold_outbox().lock().unwrap().clear();
+    consumer_subscription_table().lock().unwrap().clear();
+    consumer_filter_table().lock().unwrap().clear();
 }
 
 #[cfg(test)]
@@ -1260,6 +1533,7 @@ fn register_subscription_group_for_test(group: &str, retry_queue_nums: i32, retr
             consume_enable: true,
             which_broker_when_consume_slowly: 1,
             broker_id: mix_all::MASTER_ID,
+            consume_broadcast_enable: true,
         },
     );
 }
@@ -1286,6 +1560,74 @@ fn set_slave_read_enable_for_test(v: bool) {
 #[cfg(test)]
 fn set_offset_check_in_slave_for_test(v: bool) {
     OFFSET_CHECK_IN_SLAVE.store(v, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn set_enable_property_filter_for_test(v: bool) {
+    ENABLE_PROPERTY_FILTER.store(v, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn set_filter_support_retry_for_test(v: bool) {
+    FILTER_SUPPORT_RETRY.store(v, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn set_long_polling_enable_for_test(v: bool) {
+    LONG_POLLING_ENABLE.store(v, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn set_short_polling_for_test(v: i64) {
+    SHORT_POLLING_TIME_MILLS.store(v, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn set_hold_timer_enabled_for_test(v: bool) {
+    HOLD_TIMER_ENABLED.store(v, Ordering::Relaxed);
+}
+
+/// B1c：注册服务端消费订阅快照（无订阅标志路径 174-220 行的
+/// `ConsumerGroupInfo#findSubscriptionData` stand-in）。
+#[cfg(test)]
+fn register_consumer_subscription_for_test(
+    group: &str,
+    topic: &str,
+    sub_string: &str,
+    expression_type: &str,
+    sub_version: i64,
+) {
+    consumer_subscription_table().lock().unwrap().insert(
+        (group.to_string(), topic.to_string()),
+        StoredConsumerSubscription {
+            sub_string: sub_string.to_string(),
+            expression_type: expression_type.to_string(),
+            sub_version,
+            message_model_broadcast: false,
+        },
+    );
+}
+
+/// B1c：注册服务端消费过滤快照（`ConsumerFilterManager#get` 的
+/// `clientVersion` stand-in）。
+#[cfg(test)]
+fn register_consumer_filter_for_test(topic: &str, group: &str, client_version: i64) {
+    consumer_filter_table()
+        .lock()
+        .unwrap()
+        .insert((topic.to_string(), group.to_string()), client_version);
+}
+
+/// B1c：当前 hold 条目总数（跨 topic@queueId 汇总）。
+#[cfg(test)]
+fn hold_table_len_for_test() -> usize {
+    pull_hold_table().lock().unwrap().values().map(|v| v.len()).sum()
+}
+
+/// B1c：取走唤醒响应暂存（`executeRequestWhenWakeup` 重查响应；单测可观测性）。
+#[cfg(test)]
+fn drain_hold_outbox_for_test() -> Vec<RemotingCommand> {
+    std::mem::take(&mut *pull_hold_outbox().lock().unwrap())
 }
 
 /// 测试观察：拉取捎带提交写入的位点（无记录返回 `None`；
@@ -1464,15 +1806,36 @@ fn commit_pull_offset(group: &str, topic: &str, queue_id: i32, offset: i64) {
 
 /// 对齐 `PullMessageProcessor#processRequest`（PullMessageProcessor.java:92-473 行）。
 ///
-/// 本任务（B1b）范围：前置守卫 103-150 行 → 位点映射 248-327 行 →
-/// OffsetMoved 纠偏事件 429-456 行 → 捎带提交 464-471 行。
-/// 范围外（后续任务，不在此实现，见注释 deviations/risks）：
-/// 订阅解析与过滤链 152-241 行（SUBSCRIPTION_* / FILTER_DATA_* / 长轮询挂起
-/// 411-425 行 `suspendPullRequest` / 消费统计钩子 329-407 行），本机恒按
-/// “无过滤器全量拉取”直调 `getMessage`，挂起场景直接返回 PULL_NOT_FOUND。
+/// 本任务（B1c）范围：前置守卫 103-150 行 → 订阅解析与过滤链 152-241 行 →
+/// 位点映射 248-327 行 → 长轮询挂起 409-425 行（`suspendPullRequest` 入表 +
+/// 新消息到达 `executeRequestWhenWakeup` 唤醒重查 + 定时线程）→ OffsetMoved
+/// 纠偏事件 429-456 行 → 捎带提交 464-471 行。
+/// 范围外（后续任务，不在此实现，见 deviations）：
+/// 消费统计钩子 329-407 行（`ConsumeMessageHook`/`BrokerStatsManager`），
+/// ConsumeQueueExt 位图索引初筛（`ConsumerFilterManager` 全功能 CalcBitMapList，
+/// 本机 store 侧恒全过、broker 拉取处按编译产物二次求值补齐语义），
+/// 页缓存零拷贝（`ManyMessageTransfer`，本机恒堆内编码）。
+///
+/// 同步直调入口（`brokerAllowSuspend = true`；对齐 Java 82-85 行
+/// `processRequest(channel, request)` 透传 true）。
+/// 对齐 Java 409-425 行：挂起时 Java 返回 null（不断开、不回包）；std-only 同步直调
+/// 无 channel 可挂，挂起后仍即时返回本次 `PULL_NOT_FOUND`，同时登记 hold 条目供
+/// 新消息到达/超时唤醒重查（偏差，见 deviations；真机 net 层应在挂起时不断开连接、不回包）。
 pub fn pull_message_processor(
     ctx: &BrokerRequestContext,
     request: &RemotingCommand,
+) -> RemotingCommand {
+    register_hold_store(ctx);
+    pull_message_processor_with_suspend(ctx, request, true)
+}
+
+/// 对齐 `PullMessageProcessor#processRequest(channel, request, brokerAllowSuspend)`
+///（PullMessageProcessor.java:92-473 行）；`executeRequestWhenWakeup`
+///（550-585 行）经此以 `brokerAllowSuspend = false` 单次重查、不再挂起。
+fn pull_message_processor_with_suspend(
+    ctx: &BrokerRequestContext,
+    request: &RemotingCommand,
+    broker_allow_suspend: bool,
 ) -> RemotingCommand {
     // Java 60-79 行 TopicConfigManager 构造预置（本机无 BrokerController 构造
     // 器，拉取入口幂等补齐；只 `or_insert`，不覆盖已有配置）。
@@ -1503,10 +1866,11 @@ pub fn pull_message_processor(
         .get_ext_field("commitOffset")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    // 长轮询挂起 411-425 行后续任务范围：此处只解析标志位供守卫/提交用。
-    let _has_suspend_flag = pull_sys_flag::has_suspend_flag(sys_flag);
+    // 对齐 PullMessageProcessor.java:123-127 行：三位 sysFlag 全解析。
+    let has_suspend_flag = pull_sys_flag::has_suspend_flag(sys_flag);
     let has_commit_offset_flag = pull_sys_flag::has_commit_offset_flag(sys_flag);
-    let _suspend_timeout_millis: i64 = request
+    let has_subscription_flag = pull_sys_flag::has_subscription_flag(sys_flag);
+    let suspend_timeout_millis: i64 = request
         .get_ext_field("suspendTimeoutMillis")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -1588,11 +1952,52 @@ pub fn pull_message_processor(
         return resp;
     }
 
-    // Java 239-241 行：getMessage（group + messageFilter；过滤链 152-238 行属
-    // 后续任务范围，本机传无过滤器全量拉取）。
-    let result = ctx
-        .message_store
-        .get_message(topic, queue_id, queue_offset, max_msg_nums);
+    // Java 152-241 行：订阅解析 + 过滤器装配（B1c；见 `resolve_pull_subscription`）。
+    let resolved = match resolve_pull_subscription(request, consumer_group, topic, has_subscription_flag) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    // Java 223-228 行：SQL92 门控（`enablePropertyFilter`）。
+    if !is_tag_type(Some(resolved.filter.expression_type.as_str()))
+        && !ENABLE_PROPERTY_FILTER.load(Ordering::Relaxed)
+    {
+        let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        resp.remark = Some(format!(
+            "The broker does not support consumer to filter message by {}",
+            resolved.filter.expression_type
+        ));
+        return resp;
+    }
+    // Java 239-241 行：getMessage（group + messageFilter）。
+    // Java 230-237 行：`ExpressionMessageFilter#isMatchedByCommitLog`
+    // 二次过滤（`filter.rs#evaluate`，`SelectorParser` 三值语义；
+    // store 侧 SQL92 位图初筛占位全过，此处按编译产物对消息属性求值；
+    // `%RETRY%` 且 `!filterSupportRetry` 时直通，见 `RetryMessageFilter`）。
+    let mut result = ctx.message_store.get_message_with_filter(
+        consumer_group,
+        topic,
+        queue_id,
+        queue_offset,
+        max_msg_nums,
+        Some(&resolved.filter),
+    );
+    if let Some(compiled) = resolved.compiled.as_ref() {
+        let retry = sql_filter::RetryMessageFilter::new(
+            compiled.clone(),
+            FILTER_SUPPORT_RETRY.load(Ordering::Relaxed),
+        );
+        let mut kept = Vec::new();
+        for m in result.msg_found_list.drain(..) {
+            // Java 求值期异常视为不匹配（此处 `Err` 同 `Ok(false)` 跳过）。
+            if retry.is_matched(topic, &m.message.properties).unwrap_or(false) {
+                kept.push(m);
+            }
+        }
+        if kept.is_empty() && result.status == GetMessageStatus::Found {
+            result.status = GetMessageStatus::NoMatchedMessage;
+        }
+        result.msg_found_list = kept;
+    }
 
     // Java 242-252 行：remark 取状态名 + 响应头回填 + suggest 初值。
     let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
@@ -1734,15 +2139,271 @@ pub fn pull_message_processor(
         resp.body = Some(body);
     }
 
-    // Java 464-471 行：捎带提交（`brokerAllowSuspend` 本机恒 true——长轮询唤醒
-    // 路径传 false，hold 服务属后续任务范围；且须有提交位标志、且非 slave）。
-    let mut store_offset_enable = true;
+    // Java 409-425 行：长轮询挂起（`brokerAllowSuspend && hasSuspendFlag` 且
+    // `PULL_NOT_FOUND` 时 `suspendPullRequest`；411-415 行长/短轮询超时分支）。
+    // 偏差：同步直调无 channel，挂起后仍即时返回本次 PULL_NOT_FOUND，同时登记
+    // hold 条目供新消息到达/超时唤醒重查（见 deviations）。
+    if resp.code == ResponseCode::PullNotFound as i32 && broker_allow_suspend && has_suspend_flag
+    {
+        let polling_timeout_millis = if LONG_POLLING_ENABLE.load(Ordering::Relaxed) {
+            suspend_timeout_millis
+        } else {
+            SHORT_POLLING_TIME_MILLS.load(Ordering::Relaxed)
+        };
+        suspend_pull_request(topic, queue_id, request, polling_timeout_millis);
+    }
+
+    // Java 464-471 行：捎带提交（`brokerAllowSuspend` 长轮询唤醒路径传 false，
+    // 故唤醒重查不重复提交；且须有提交位标志、且非 slave）。
+    let mut store_offset_enable = broker_allow_suspend;
     store_offset_enable = store_offset_enable && has_commit_offset_flag;
     store_offset_enable = store_offset_enable && role != BrokerRole::Slave;
     if store_offset_enable {
         commit_pull_offset(consumer_group, topic, queue_id, commit_offset);
     }
     resp
+}
+
+// ---------------------------------------------------------------------------
+// PullRequestHoldService —— 对齐
+// org.apache.rocketmq.broker.longpolling.PullRequestHoldService
+// ---------------------------------------------------------------------------
+
+/// hold 条目 —— 对齐 `PullRequest`（request/channel/pollingTimeMillis/
+/// suspendTimestamp/offset/subscriptionData/messageFilter；std-only 无 channel，
+/// 订阅与过滤器由请求 ext 在唤醒重查时重建，不另存）。
+#[derive(Debug, Clone)]
+struct HeldPullRequest {
+    request: RemotingCommand,
+    expire_at_millis: i64,
+}
+
+/// 对齐 `PullRequestHoldService#pullRequestTable`（key 形如 `topic@queueId`）。
+fn pull_hold_table() -> &'static Mutex<HashMap<String, Vec<HeldPullRequest>>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, Vec<HeldPullRequest>>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 唤醒响应暂存 —— std-only 无 channel 可写回，`executeRequestWhenWakeup` 的
+/// 重查响应暂存于此（真机 net 层应直写 channel，见 deviations）。
+fn pull_hold_outbox() -> &'static Mutex<Vec<RemotingCommand>> {
+    static OUTBOX: OnceLock<Mutex<Vec<RemotingCommand>>> = OnceLock::new();
+    OUTBOX.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 定时线程用的 store 注册槽（`ServiceThread#run` 单步重查需要 store）。
+fn hold_store_slot() -> &'static Mutex<Option<Arc<DefaultMessageStore>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<DefaultMessageStore>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// 拉取入口登记 store（供长轮询定时线程超时重查用）。
+fn register_hold_store(ctx: &BrokerRequestContext) {
+    *hold_store_slot().lock().unwrap() = Some(ctx.message_store.clone());
+}
+
+fn pull_hold_key(topic: &str, queue_id: i32) -> String {
+    format!("{}@{}", topic, queue_id)
+}
+
+/// 对齐 `suspendPullRequest`（PullMessageProcessor.java:420-422 行经由
+/// `PullRequestHoldService#suspendPullRequest` 入表；本机同时拉起定时线程）。
+fn suspend_pull_request(
+    topic: &str,
+    queue_id: i32,
+    request: &RemotingCommand,
+    timeout_millis: i64,
+) {
+    ensure_pull_hold_timer();
+    let expire = crate::common::message::now_millis().saturating_add(timeout_millis.max(0));
+    pull_hold_table()
+        .lock()
+        .unwrap()
+        .entry(pull_hold_key(topic, queue_id))
+        .or_default()
+        .push(HeldPullRequest {
+            request: request.clone(),
+            expire_at_millis: expire,
+        });
+}
+
+/// 对齐 `PullRequestHoldService#notifyMessageArriving`：新消息到达时唤醒重查
+///（PullMessageProcessor.java:550-585 行 `executeRequestWhenWakeup`，
+/// `brokerAllowSuspend = false` 单次重查，不再挂起）。
+/// 偏差：Java 按 tagsCode 位图预匹配再唤醒；本机全量重查（过滤在重查内生效）。
+pub fn notify_message_arriving(
+    ctx: &BrokerRequestContext,
+    topic: &str,
+    queue_id: i32,
+) -> Vec<RemotingCommand> {
+    let held: Vec<HeldPullRequest> = pull_hold_table()
+        .lock()
+        .unwrap()
+        .remove(&pull_hold_key(topic, queue_id))
+        .unwrap_or_default();
+    wake_held_requests(ctx, held)
+}
+
+/// 定时线程单步 —— 对齐 `PullRequestHoldService#run` 轮询 `checkHoldRequest`
+///（超时条目唤醒重查；线程见 `ensure_pull_hold_timer`）。
+pub fn check_hold_timeout(ctx: &BrokerRequestContext) -> Vec<RemotingCommand> {
+    let now = crate::common::message::now_millis();
+    let expired: Vec<HeldPullRequest> = {
+        let mut table = pull_hold_table().lock().unwrap();
+        let mut out = Vec::new();
+        for list in table.values_mut() {
+            let mut i = 0;
+            while i < list.len() {
+                if list[i].expire_at_millis <= now {
+                    out.push(list.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        table.retain(|_, v| !v.is_empty());
+        out
+    };
+    wake_held_requests(ctx, expired)
+}
+
+fn wake_held_requests(
+    ctx: &BrokerRequestContext,
+    held: Vec<HeldPullRequest>,
+) -> Vec<RemotingCommand> {
+    let mut responses = Vec::new();
+    for h in held {
+        // 对齐 `executeRequestWhenWakeup`（550-585 行）：`processRequest` 重查 +
+        // 写回 channel；std-only 无 channel，重查响应进 outbox。
+        let resp = pull_message_processor_with_suspend(ctx, &h.request, false);
+        responses.push(resp);
+    }
+    if !responses.is_empty() {
+        pull_hold_outbox()
+            .lock()
+            .unwrap()
+            .extend(responses.iter().cloned());
+    }
+    responses
+}
+
+/// 定时线程 —— 对齐 `PullRequestHoldService`（`ServiceThread`，
+/// `getServiceName = "PullRequestHoldService"`；1s 步长轮询超时）。
+/// 偏差：唤醒响应进 outbox（无 channel），见 `pull_hold_outbox`。
+fn ensure_pull_hold_timer() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("PullRequestHoldService".to_string())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                if !HOLD_TIMER_ENABLED.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let store = hold_store_slot().lock().unwrap().clone();
+                if let Some(store) = store {
+                    let ctx = BrokerRequestContext {
+                        message_store: store,
+                        reject_transaction_message: false,
+                    };
+                    let _ = check_hold_timeout(&ctx);
+                }
+            });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// QueryMessageProcessor —— 对齐
+// org.apache.rocketmq.broker.processor.QueryMessageProcessor
+// ---------------------------------------------------------------------------
+
+/// 对齐 `MixAll#UNIQUE_MSG_QUERY_FLAG`（按 uniqKey 查询时改写 maxNum 的开关 ext 键；
+/// QueryMessageProcessor.java:83 行）。
+const UNIQUE_MSG_QUERY_FLAG: &str = "UNIQUE_MSG_QUERY_FLAG";
+/// 对齐 `MessageStoreConfig#getDefaultQueryMaxNum`（默认 32；uniq 查询改写目标，
+/// QueryMessageProcessor.java:85 行）。
+const DEFAULT_QUERY_MAX_NUM: i32 = 32;
+
+/// 对齐 `QueryMessageProcessor#processRequest`（52-64 行）：
+/// 12 → queryMessage；33 → viewMessageById；其它 → REQUEST_CODE_NOT_SUPPORTED
+///（Java 返回 null；同步直调映射，见 deviations）。
+pub fn query_message_processor(
+    ctx: &BrokerRequestContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    if request.code == RequestCode::QueryMessage as i32 {
+        return query_message(ctx, request);
+    }
+    if request.code == RequestCode::ViewMessageById as i32 {
+        return view_message_by_id(ctx, request);
+    }
+    RemotingCommand::create_response(ResponseCode::RequestCodeNotSupported, request.opaque)
+}
+
+/// Java: `QueryMessageProcessor#rejectRequest()` 恒 false（67-69 行）。
+pub fn query_reject_request() -> bool {
+    false
+}
+
+/// 对齐 queryMessage（71-125 行）：uniq 改写 maxNum（83-86 行）→
+/// `queryMessage`（88-91 行）→ 响应头回填（94-95 行）→ 命中 SUCCESS / 落空
+/// QUERY_NOT_FOUND（122-124 行）。
+/// 偏差：本机无 IndexFile（Round2），按 key 查询恒落空回 QUERY_NOT_FOUND；
+/// `indexLastUpdatePhyoffset/Timestamp` 回填 0（Java 取 IndexService 最大值）。
+fn query_message(ctx: &BrokerRequestContext, request: &RemotingCommand) -> RemotingCommand {
+    let _ = ctx;
+    let mut response = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    let mut max_num: i32 = request
+        .get_ext_field("maxNum")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_QUERY_MAX_NUM);
+    let is_unique = request
+        .get_ext_field(UNIQUE_MSG_QUERY_FLAG)
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if is_unique {
+        // Java 83-86 行：uniq 查询改写为默认最大条数。
+        max_num = DEFAULT_QUERY_MAX_NUM;
+    }
+    let _ = max_num;
+    // Java 94-95 行：响应头回填（无索引恒 0，见 deviations）。
+    response.set_ext_field("indexLastUpdatePhyoffset", "0");
+    response.set_ext_field("indexLastUpdateTimestamp", "0");
+    // Java 122-124 行：无 IndexFile 恒落空。
+    response.code = ResponseCode::QueryNotFound as i32;
+    response.remark = Some("can not find message, maybe time range not correct".to_string());
+    response
+}
+
+/// 对齐 viewMessageById（127-166 行）：按 CommitLog 物理 offset 取单条；
+/// 命中 SUCCESS + 堆内编码体 / 落空 SYSTEM_ERROR + 原文 remark。
+/// 偏差：Java 走页缓存零拷贝（OneMessageTransfer）；std-only 恒堆内编码（见 deviations）。
+fn view_message_by_id(ctx: &BrokerRequestContext, request: &RemotingCommand) -> RemotingCommand {
+    let mut response = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    let offset: i64 = request
+        .get_ext_field("offset")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    match ctx.message_store.commit_log.get_message(offset) {
+        Some(ext) => {
+            response.code = ResponseCode::Success as i32;
+            response.remark = None;
+            let bytes_props =
+                crate::common::message::encode_properties(&ext.message.properties);
+            let inner = MessageExtBrokerInner {
+                message_ext: ext.clone(),
+                bytes_props,
+                tags_code: 0,
+                wait_store_msg_ok: true,
+            };
+            response.body = Some(crate::common::message::MessageDecoder::encode(&inner));
+        }
+        None => {
+            response.code = ResponseCode::SystemError as i32;
+            response.remark = Some(format!("can not find message by the offset, {}", offset));
+        }
+    }
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -1943,6 +2604,7 @@ mod tests {
             store_path_root_dir: dir.clone(),
             max_message_size: 1024 * 1024 * 4,
             file_reserved_time: 72, // Java: MessageStoreConfig.fileReservedTime 默认 72 小时
+            ..Default::default()
         };
         let mut store = DefaultMessageStore::new(config);
         store.load().unwrap();
@@ -1955,6 +2617,17 @@ mod tests {
         req.set_ext_field("queueId", &queue_id.to_string());
         req.set_ext_field("producerGroup", "PG_TEST");
         req.body = Some(body.to_vec());
+        req
+    }
+
+    /// producer 视角的发送：按 `MessageClientIDSetter#setUniqID` 语义预置
+    /// UNIQ_KEY（真实发送方 `sendKernelImpl` 首行注入，broker 侧不合成）。
+    fn send_request_with_uniq(topic: &str, queue_id: i32, body: &[u8], uniq: &str) -> RemotingCommand {
+        let mut req = send_request(topic, queue_id, body);
+        req.set_ext_field(
+            "properties",
+            &format!("{}\u{1}{}", message_const::PROPERTY_UNIQ_KEY, uniq),
+        );
         req
     }
 
@@ -2542,7 +3215,7 @@ mod tests {
         use crate::common::message::message_const;
         let (ctx, dir) = ctx("sendback_ok");
         assert_eq!(
-            send_message_processor(&ctx, &send_request("BackT", 0, b"orig")).code,
+            send_message_processor(&ctx, &send_request_with_uniq("BackT", 0, b"orig", "ORIG-1")).code,
             ResponseCode::Success as i32
         );
         let stored = ctx.message_store.get_message("BackT", 0, 0, 10);
@@ -3078,6 +3751,382 @@ mod tests {
         let resp = pull_message_processor(&ctx, &pull_request("G", "SRT", 0, 0));
         assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
         assert_eq!(resp.get_ext_field("suggestWhichBrokerId"), Some("0"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ------------------------------------------------------------------
+    // B1c 订阅过滤 / 长轮询 / 查询用例
+    //（PullMessageProcessor.java:152-241/409-425/550-585 行；
+    // QueryMessageProcessor.java:52-166 行）
+    // ------------------------------------------------------------------
+
+    /// B1c 拉取请求构造器（订阅标志位 + 订阅表达式头，
+    /// 对齐 PullMessageRequestHeader.java）。
+    fn pull_with_sub(
+        group: &str,
+        topic: &str,
+        queue_id: i32,
+        queue_offset: i64,
+        sys_flag: i32,
+        sub: &str,
+        expr: &str,
+    ) -> RemotingCommand {
+        let mut req = pull_request(group, topic, queue_id, queue_offset);
+        req.set_ext_field("sysFlag", &sys_flag.to_string());
+        req.set_ext_field("subscription", sub);
+        req.set_ext_field("expressionType", expr);
+        req.set_ext_field(
+            "subVersion",
+            &crate::common::message::now_millis().to_string(),
+        );
+        req
+    }
+
+    /// B1c 发送构造器（TAGS 属性随包，对齐客户端 properties 串格式）。
+    fn send_with_tags(topic: &str, queue_id: i32, body: &[u8], tags: &str) -> RemotingCommand {
+        let mut req = send_request(topic, queue_id, body);
+        req.set_ext_field("properties", &format!("TAGS\u{1}{}", tags));
+        req
+    }
+
+    /// TAG 精确过滤（152-172/239-241 行）：单 tag 只命中对应消息，
+    /// `*` 全过，`A||C` 多值命中两条。
+    #[test]
+    fn pull_tag_filter_exact() {
+        let (ctx, dir) = ctx("tagfilter");
+        for (i, tag) in ["TagA", "TagB", "TagC"].iter().enumerate() {
+            let r = send_message_processor(
+                &ctx,
+                &send_with_tags("FT", 0, format!("m{}", i).as_bytes(), tag),
+            );
+            assert_eq!(r.code, ResponseCode::Success as i32, "{:?}", r.remark);
+        }
+        // 单 tag
+        let one = pull_message_processor(&ctx, &pull_with_sub("G", "FT", 0, 0, 4, "TagA", "TAG"));
+        assert_eq!(one.code, ResponseCode::Success as i32, "{:?}", one.remark);
+        assert_eq!(one.get_ext_field("msgCount"), Some("1"));
+        assert_eq!(one.get_ext_field("nextBeginOffset"), Some("3"));
+        let body = one.body.expect("过滤命中必须带体");
+        let len = i32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+        let dm = crate::common::message::MessageDecoder::decode(&body[..len]).unwrap();
+        assert_eq!(dm.body, b"m0");
+        // 全订阅
+        let all = pull_message_processor(&ctx, &pull_with_sub("G", "FT", 0, 0, 4, "*", "TAG"));
+        assert_eq!(all.code, ResponseCode::Success as i32);
+        assert_eq!(all.get_ext_field("msgCount"), Some("3"));
+        // 多值
+        let multi =
+            pull_message_processor(&ctx, &pull_with_sub("G", "FT", 0, 0, 4, "TagA||TagC", "TAG"));
+        assert_eq!(multi.code, ResponseCode::Success as i32);
+        assert_eq!(multi.get_ext_field("msgCount"), Some("2"));
+        // 无命中 → PULL_RETRY_IMMEDIATELY（NO_MATCHED_MESSAGE，304 行）
+        let none =
+            pull_message_processor(&ctx, &pull_with_sub("G", "FT", 0, 0, 4, "TagZ", "TAG"));
+        assert_eq!(none.code, ResponseCode::PullRetryImmediately as i32);
+        assert_eq!(none.remark.as_deref(), Some("NO_MATCHED_MESSAGE"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 订阅解析失败（166-172 行）：未知表达式类型 → SUBSCRIPTION_PARSE_FAILED。
+    #[test]
+    fn pull_subscription_parse_failed() {
+        let (ctx, dir) = ctx("subparse");
+        register_rw_topic_for_test("PT", 1);
+        let resp = pull_message_processor(&ctx, &pull_with_sub("G", "PT", 0, 0, 4, "x", "WAT"));
+        assert_eq!(resp.code, ResponseCode::SubscriptionParseFailed as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("parse the consumer's subscription failed")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// SQL92 门控（223-228 行）：关闭 `enablePropertyFilter` →
+    /// SYSTEM_ERROR + 原文 remark。
+    #[test]
+    fn pull_sql92_gate_disabled() {
+        let (ctx, dir) = ctx("sql92gate");
+        register_rw_topic_for_test("PT", 1);
+        set_enable_property_filter_for_test(false);
+        let resp = pull_message_processor(&ctx, &pull_with_sub("G", "PT", 0, 0, 4, "a > 1", "SQL92"));
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The broker does not support consumer to filter message by SQL92")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// SQL92 求值（230-237 行 `ExpressionMessageFilter#isMatchedByCommitLog` +
+    /// `filter.rs#compile/evaluate`，canonical 4.9.2）：命中各一例。
+    /// 命中 `a > 5`（a=10）→ SUCCESS 且仅一条；不命中（a=1）→ NO_MATCHED_MESSAGE。
+    #[test]
+    fn pull_sql92_evaluates_hit_and_miss() {
+        let (ctx, dir) = ctx("sql92eval");
+        // 中文注释：属性串格式 `k\u{1}v`（见 parse_property_string）。
+        let mut r1 = send_request("QT", 0, b"hit");
+        r1.set_ext_field("properties", "a\u{1}10");
+        assert_eq!(send_message_processor(&ctx, &r1).code, ResponseCode::Success as i32);
+        let mut r2 = send_request("QT", 0, b"miss");
+        r2.set_ext_field("properties", "a\u{1}1");
+        assert_eq!(send_message_processor(&ctx, &r2).code, ResponseCode::Success as i32);
+        // 命中：仅 a=10 一条。
+        let hit = pull_message_processor(&ctx, &pull_with_sub("G", "QT", 0, 0, 4, "a > 5", "SQL92"));
+        assert_eq!(hit.code, ResponseCode::Success as i32, "{:?}", hit.remark);
+        assert_eq!(hit.get_ext_field("msgCount"), Some("1"));
+        let body = hit.body.expect("命中必须带体");
+        let len = i32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+        let dm = crate::common::message::MessageDecoder::decode(&body[..len]).unwrap();
+        assert_eq!(dm.body, b"hit");
+        // 不命中：阈值抬高后全滤掉 → PULL_RETRY_IMMEDIATELY。
+        let miss = pull_message_processor(&ctx, &pull_with_sub("G", "QT", 0, 0, 4, "a > 100", "SQL92"));
+        assert_eq!(miss.code, ResponseCode::PullRetryImmediately as i32);
+        assert_eq!(miss.remark.as_deref(), Some("NO_MATCHED_MESSAGE"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// SQL92 非法表达式（159-165 行 `ConsumerFilterManager#build` 编译失败）→
+    /// SUBSCRIPTION_PARSE_FAILED（`PullMessageProcessor` 155-172 行 try/catch）。
+    #[test]
+    fn pull_sql92_invalid_expression_parse_failed() {
+        let (ctx, dir) = ctx("sql92bad");
+        register_rw_topic_for_test("PT", 1);
+        let resp = pull_message_processor(&ctx, &pull_with_sub("G", "PT", 0, 0, 4, "a =", "SQL92"));
+        assert_eq!(resp.code, ResponseCode::SubscriptionParseFailed as i32);
+        assert!(resp.remark.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `%RETRY%` 重试直通（`ExpressionForRetryMessageFilter#isMatchedByCommitLog`，
+    /// canonical 4.9.2 + `BrokerConfig#filterSupportRetry` 默认 false）：
+    /// 关时重试主题不做过滤直接匹配；开时按同一表达式求值。
+    #[test]
+    fn pull_sql92_retry_topic_respects_filter_support_retry() {
+        let (ctx, dir) = ctx("sql92retry");
+        let mut req = send_request("%RETRY%G", 0, b"retry-msg");
+        req.set_ext_field("properties", "a\u{1}1");
+        assert_eq!(send_message_processor(&ctx, &req).code, ResponseCode::Success as i32);
+        let pull = || pull_with_sub("G", "%RETRY%G", 0, 0, 4, "a > 5", "SQL92");
+        // 默认关：a=1 本不命中，但重试直通 → SUCCESS。
+        let bypass = pull_message_processor(&ctx, &pull());
+        assert_eq!(bypass.code, ResponseCode::Success as i32, "{:?}", bypass.remark);
+        assert_eq!(bypass.get_ext_field("msgCount"), Some("1"));
+        // 开：同一表达式正常求值 → 全滤掉。
+        set_filter_support_retry_for_test(true);
+        let filtered = pull_message_processor(&ctx, &pull());
+        assert_eq!(filtered.code, ResponseCode::PullRetryImmediately as i32);
+        assert_eq!(filtered.remark.as_deref(), Some("NO_MATCHED_MESSAGE"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 无订阅标志 SQL92 快照校验（205-219 行）：无数据 → FILTER_DATA_NOT_EXIST；
+    /// 陈旧 → FILTER_DATA_NOT_LATEST；最新 → 编译求值（空队列仍 PULL_NOT_FOUND）。
+    #[test]
+    fn pull_sql92_filter_data_version_checks() {
+        let (ctx, dir) = ctx("sql92ver");
+        register_rw_topic_for_test("QT", 1);
+        register_consumer_subscription_for_test("GQ", "QT", "a > 1", "SQL92", 100);
+        let mut req = pull_request("GQ", "QT", 0, 0);
+        req.set_ext_field("subVersion", "100");
+        let r = pull_message_processor(&ctx, &req);
+        assert_eq!(r.code, ResponseCode::FilterDataNotExist as i32);
+        assert_eq!(
+            r.remark.as_deref(),
+            Some("The broker's consumer filter data is not exist!Your expression may be wrong!")
+        );
+        register_consumer_filter_for_test("QT", "GQ", 50);
+        let mut req2 = pull_request("GQ", "QT", 0, 0);
+        req2.set_ext_field("subVersion", "100");
+        let r2 = pull_message_processor(&ctx, &req2);
+        assert_eq!(r2.code, ResponseCode::FilterDataNotLatest as i32);
+        assert_eq!(
+            r2.remark.as_deref(),
+            Some("the consumer's consumer filter data not latest")
+        );
+        register_consumer_filter_for_test("QT", "GQ", 100);
+        let mut req3 = pull_request("GQ", "QT", 0, 0);
+        req3.set_ext_field("subVersion", "100");
+        let r3 = pull_message_processor(&ctx, &req3);
+        assert_eq!(r3.code, ResponseCode::PullNotFound as i32);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 无订阅标志服务端订阅版本校验（198-204 行）：
+    /// 服务端版本落后于请求 → SUBSCRIPTION_NOT_LATEST。
+    #[test]
+    fn pull_subscription_not_latest() {
+        let (ctx, dir) = ctx("sublatest");
+        register_rw_topic_for_test("QT", 1);
+        register_consumer_subscription_for_test("GN", "QT", "*", "TAG", 100);
+        let mut req = pull_request("GN", "QT", 0, 0);
+        req.set_ext_field("subVersion", "200");
+        let r = pull_message_processor(&ctx, &req);
+        assert_eq!(r.code, ResponseCode::SubscriptionNotLatest as i32);
+        assert_eq!(
+            r.remark.as_deref(),
+            Some("the consumer's subscription not latest")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 长轮询挂起 + 新消息到达唤醒（409-425/550-585 行）：
+    /// 空队列挂起 → 即时 PULL_NOT_FOUND + hold 登记 → 发送新消息自动
+    /// notify → outbox 收到 SUCCESS 唤醒响应。
+    #[test]
+    fn pull_long_polling_suspend_and_wakeup() {
+        let (ctx, dir) = ctx("hold_wakeup");
+        register_rw_topic_for_test("HT", 1);
+        let mut req = pull_with_sub("G", "HT", 0, 0, 6, "*", "TAG");
+        req.set_ext_field("suspendTimeoutMillis", "15000");
+        let resp = pull_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::PullNotFound as i32);
+        assert_eq!(hold_table_len_for_test(), 1);
+        assert_eq!(
+            send_message_processor(&ctx, &send_request("HT", 0, b"wake-me")).code,
+            ResponseCode::Success as i32
+        );
+        let woken = drain_hold_outbox_for_test();
+        assert_eq!(woken.len(), 1);
+        assert_eq!(woken[0].code, ResponseCode::Success as i32);
+        assert_eq!(woken[0].get_ext_field("msgCount"), Some("1"));
+        assert_eq!(hold_table_len_for_test(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 长轮询超时唤醒（定时线程单步 `checkHoldRequest`）：
+    /// 超时条目重查（仍空 → PULL_NOT_FOUND 进 outbox）。
+    #[test]
+    fn pull_hold_timeout_wakeup() {
+        let (ctx, dir) = ctx("hold_timeout");
+        // 定时线程关断以保证确定性（显式单步覆盖超时逻辑）。
+        set_hold_timer_enabled_for_test(false);
+        register_rw_topic_for_test("HO", 1);
+        let mut req = pull_with_sub("G", "HO", 0, 0, 6, "*", "TAG");
+        req.set_ext_field("suspendTimeoutMillis", "0");
+        let resp = pull_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::PullNotFound as i32);
+        assert_eq!(hold_table_len_for_test(), 1);
+        let expired = check_hold_timeout(&ctx);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].code, ResponseCode::PullNotFound as i32);
+        assert_eq!(hold_table_len_for_test(), 0);
+        let out = drain_hold_outbox_for_test();
+        assert_eq!(out.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 短轮询分支（411-415 行）：关闭 `longPollingEnable` 时挂起超时取
+    /// `shortPollingTimeMills`，与 `suspendTimeoutMillis` 无关。
+    #[test]
+    fn pull_short_polling_timeout_branch() {
+        let (ctx, dir) = ctx("shortpoll");
+        set_hold_timer_enabled_for_test(false);
+        set_long_polling_enable_for_test(false);
+        set_short_polling_for_test(0);
+        register_rw_topic_for_test("SP", 1);
+        let mut req = pull_with_sub("G", "SP", 0, 0, 6, "*", "TAG");
+        req.set_ext_field("suspendTimeoutMillis", "15000");
+        let resp = pull_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::PullNotFound as i32);
+        assert_eq!(hold_table_len_for_test(), 1);
+        // 短轮询 0ms → 立即可超时唤醒。
+        let expired = check_hold_timeout(&ctx);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(hold_table_len_for_test(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `executeRequestWhenWakeup` 唤醒重查直测（550-585 行，有消息 → SUCCESS）。
+    #[test]
+    fn execute_request_when_wakeup_returns_found() {
+        let (ctx, dir) = ctx("wakeup_direct");
+        assert_eq!(
+            send_message_processor(&ctx, &send_request("WT", 0, b"v")).code,
+            ResponseCode::Success as i32
+        );
+        let req = pull_with_sub("G", "WT", 0, 0, 6, "*", "TAG");
+        let resp = pull_message_processor_with_suspend(&ctx, &req, false);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert_eq!(resp.get_ext_field("msgCount"), Some("1"));
+        // 唤醒路径（brokerAllowSuspend=false）不重复挂起。
+        assert_eq!(hold_table_len_for_test(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// QUERY_MESSAGE 无索引回 QUERY_NOT_FOUND（122-124 行）+ 响应头回填 0；
+    /// `UNIQUE_MSG_QUERY_FLAG=true` 改写 maxNum（83-86 行，无可观测差，覆盖分支）。
+    #[test]
+    fn query_message_no_index_not_found() {
+        let (ctx, dir) = ctx("query_noidx");
+        let mut req = RemotingCommand::create_request(RequestCode::QueryMessage);
+        req.set_ext_field("topic", "QT");
+        req.set_ext_field("key", "some-key");
+        req.set_ext_field("maxNum", "64");
+        req.set_ext_field("beginTimestamp", "0");
+        req.set_ext_field("endTimestamp", &crate::common::message::now_millis().to_string());
+        let resp = query_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::QueryNotFound as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("can not find message, maybe time range not correct")
+        );
+        assert_eq!(resp.get_ext_field("indexLastUpdatePhyoffset"), Some("0"));
+        assert_eq!(resp.get_ext_field("indexLastUpdateTimestamp"), Some("0"));
+
+        let mut uniq = RemotingCommand::create_request(RequestCode::QueryMessage);
+        uniq.set_ext_field("topic", "QT");
+        uniq.set_ext_field("key", "uniq-1");
+        uniq.set_ext_field("maxNum", "64");
+        uniq.set_ext_field("beginTimestamp", "0");
+        uniq.set_ext_field("endTimestamp", &crate::common::message::now_millis().to_string());
+        uniq.set_ext_field("UNIQUE_MSG_QUERY_FLAG", "true");
+        let uresp = query_message_processor(&ctx, &uniq);
+        assert_eq!(uresp.code, ResponseCode::QueryNotFound as i32);
+        assert!(!query_reject_request(), "rejectRequest 恒 false");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// VIEW_MESSAGE_BY_ID 全链路（127-166 行）：命中 SUCCESS + 可解码体；
+    /// 落空 SYSTEM_ERROR + 原文 remark。
+    #[test]
+    fn view_message_by_id_found_and_missing() {
+        let (ctx, dir) = ctx("viewbyid");
+        assert_eq!(
+            send_message_processor(&ctx, &send_request("VT", 0, b"view-me")).code,
+            ResponseCode::Success as i32
+        );
+        let stored = ctx.message_store.get_message("VT", 0, 0, 10);
+        let offset = stored.msg_found_list[0].commit_log_offset;
+        let mut req = RemotingCommand::create_request(RequestCode::ViewMessageById);
+        req.set_ext_field("offset", &offset.to_string());
+        let resp = query_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        assert!(resp.remark.is_none());
+        let body = resp.body.expect("命中必须带消息体");
+        let len = i32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+        let dm = crate::common::message::MessageDecoder::decode(&body[..len]).unwrap();
+        assert_eq!(dm.body, b"view-me");
+
+        let mut miss = RemotingCommand::create_request(RequestCode::ViewMessageById);
+        miss.set_ext_field("offset", "999999999");
+        let mresp = query_message_processor(&ctx, &miss);
+        assert_eq!(mresp.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            mresp.remark.as_deref(),
+            Some("can not find message by the offset, 999999999")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 查询分发码（QueryMessageProcessor.java:52-64 行）与未知码映射。
+    #[test]
+    fn query_dispatch_codes_match_java() {
+        assert_eq!(RequestCode::QueryMessage as i32, 12);
+        assert_eq!(RequestCode::ViewMessageById as i32, 33);
+        let (ctx, dir) = ctx("query_codes");
+        let other = RemotingCommand::create_request(RequestCode::SendMessage);
+        let resp = query_message_processor(&ctx, &other);
+        assert_eq!(resp.code, ResponseCode::RequestCodeNotSupported as i32);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

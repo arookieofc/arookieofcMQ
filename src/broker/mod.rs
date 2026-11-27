@@ -12,6 +12,7 @@ pub mod client_manager;
 pub mod in_process;
 pub mod outer_api;
 pub mod processor;
+pub mod query_processor;
 
 pub use broker2client::*;
 pub use check_service::*;
