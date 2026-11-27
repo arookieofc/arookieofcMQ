@@ -619,6 +619,42 @@ pub struct RemotingCommand {
     pub serialize_type_current_rpc: SerializeType,
 }
 
+// ---------------------------------------------------------------------------
+// CommandCustomHeader —— 对齐 `org.apache.rocketmq.remoting.CommandCustomHeader`
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.remoting.CommandCustomHeader`（4.9.2 tag
+/// `remoting/src/main/java/org/apache/rocketmq/remoting/CommandCustomHeader.java`
+/// 全文仅一个方法 `checkFields()`）+ `RemotingCommand#decodeCommandCustomHeader`
+/// 的填充校验语义（`RemotingCommand.java:238-290` 行）。
+///
+/// 统一解码规则（Rust 侧所有 `from_ext_fields` 一律按此执行，替代 Java 反射填充；
+/// Wave C1 收敛口径）：
+/// 1. 缺键：字段带 `@CFNotNull` → `Err("<field> is null")`。
+///    Java 原文（`RemotingCommand.java:256-260`）同样 throw，但该 throw 落在
+///    `try` 内被 `catch (Throwable)` 吞掉只打日志、字段留初值（String=null /
+///    数值=0），随后 `checkFields()` 才真正决定成败 —— 多数 header 的
+///    `checkFields()` 为空实现（如 `SendMessageRequestHeader` /
+///    `PullMessageRequestHeader` / `CheckTransactionStateRequestHeader`），
+///    缺字段的畸形请求在 Java 侧带着 null/0 继续跑（下游 NPE 或 isBlank 兜底）。
+///    Rust 侧直接返回 `Err`（processor 侧映射 `SYSTEM_ERROR`），可观测行为
+///    仅在畸形请求上与 Java 不同 —— 此处取严格口径（fail-fast），偏差已注；
+/// 2. 有值但类型解析失败（整数/地址/属性串）→ `Err("<field> format wrong")`
+///    （Java `field.set` 抛错同样被 catch 吞 + 日志，初值保留；Rust 直接判错，
+///    上层行为一致）；
+/// 3. 填充完后调 [`CommandCustomHeader::check_fields`]（Java
+///    `objectHeader.checkFields()`，`RemotingCommand.java:286` 行），各 header
+///    自带的值校验（如 `EndTransactionRequestHeader` 的 commitOrRollback
+///    精确相等）。
+///
+/// `@CFNullable` / 无注解字段缺失时取类型默认值（数值 `0` / `bool false` /
+/// String 空串 / `Option` 无值），与 Java 字段初值同义。
+pub trait CommandCustomHeader: Sized {
+    /// Java: `checkFields()` —— 值域校验；无校验的 header 返回 `Ok(())`
+    /// （Java 空实现，如 `SendMessageRequestHeader#checkFields(){}`）。
+    fn check_fields(&self) -> Result<(), String>;
+}
+
 impl RemotingCommand {
     pub fn create_request(code: RequestCode) -> Self {
         let mut cmd = Self {

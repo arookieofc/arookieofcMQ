@@ -39,6 +39,7 @@ use crate::common::mix_all::CID_SYS_RMQ_TRANS;
 use crate::common::topic_validator::{
     RMQ_SYS_TRANS_HALF_TOPIC, RMQ_SYS_TRANS_OP_HALF_TOPIC,
 };
+use crate::remoting::command::CommandCustomHeader;
 use super::commit_log::{PutMessageResult, PutMessageStatus};
 use super::default_message_store::{DefaultMessageStore, GetMessageStatus};
 
@@ -166,15 +167,7 @@ impl EndTransactionRequestHeader {
             .parse()
             .map_err(|_| "commitOrRollback format wrong".to_string())?;
         let msg_id = required("msgId")?;
-        // Java: `checkFields()`（47-61 行）—— 精确相等判定
-        // （`== NOT/COMMIT/ROLLBACK`，非掩码读取；99 等非法值抛）。
-        if commit_or_rollback != message_sys_flag::TRANSACTION_NOT_TYPE
-            && commit_or_rollback != message_sys_flag::TRANSACTION_COMMIT_TYPE
-            && commit_or_rollback != message_sys_flag::TRANSACTION_ROLLBACK_TYPE
-        {
-            return Err("commitOrRollback field wrong".to_string());
-        }
-        Ok(Self {
+        let header = Self {
             producer_group,
             tran_state_table_offset,
             commit_log_offset,
@@ -182,7 +175,11 @@ impl EndTransactionRequestHeader {
             from_transaction_check: fields.get("fromTransactionCheck").map(|s| s == "true").unwrap_or(false),
             transaction_id: fields.get("transactionId").cloned().unwrap_or_default(),
             msg_id,
-        })
+        };
+        // Java: decodeCommandCustomHeader 末尾 objectHeader.checkFields()
+        // （RemotingCommand.java:286 行）。
+        header.check_fields()?;
+        Ok(header)
     }
 
     /// Java: `RemotingCommand#createRequestCommand(END_TRANSACTION, header)` 的
@@ -211,6 +208,21 @@ impl EndTransactionRequestHeader {
         fields.insert("transactionId".to_string(), self.transaction_id.clone());
         fields.insert("msgId".to_string(), self.msg_id.clone());
         fields
+    }
+}
+
+impl CommandCustomHeader for EndTransactionRequestHeader {
+    /// Java: `checkFields()`（`EndTransactionRequestHeader.java:47-61` 行）——
+    /// 精确相等判定（`== NOT/COMMIT/ROLLBACK`，非掩码读取；99 等非法值抛
+    /// `RemotingCommandException("commitOrRollback field wrong")`）。
+    fn check_fields(&self) -> Result<(), String> {
+        if self.commit_or_rollback != message_sys_flag::TRANSACTION_NOT_TYPE
+            && self.commit_or_rollback != message_sys_flag::TRANSACTION_COMMIT_TYPE
+            && self.commit_or_rollback != message_sys_flag::TRANSACTION_ROLLBACK_TYPE
+        {
+            return Err("commitOrRollback field wrong".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -276,13 +288,17 @@ impl CheckTransactionStateRequestHeader {
         let commit_log_offset: i64 = required("commitLogOffset")?
             .parse()
             .map_err(|_| "commitLogOffset format wrong".to_string())?;
-        Ok(Self {
+        let header = Self {
             tran_state_table_offset,
             commit_log_offset,
             msg_id: fields.get("msgId").cloned().unwrap_or_default(),
             transaction_id: fields.get("transactionId").cloned().unwrap_or_default(),
             offset_msg_id: fields.get("offsetMsgId").cloned().unwrap_or_default(),
-        })
+        };
+        // Java: decodeCommandCustomHeader 末尾 objectHeader.checkFields()
+        // （空实现，CheckTransactionStateRequestHeader.java:37-38 行）。
+        header.check_fields()?;
+        Ok(header)
     }
 
     /// Java: `createRequestCommand(CHECK_TRANSACTION_STATE, header)` 的反射
@@ -301,6 +317,15 @@ impl CheckTransactionStateRequestHeader {
         fields.insert("transactionId".to_string(), self.transaction_id.clone());
         fields.insert("offsetMsgId".to_string(), self.offset_msg_id.clone());
         fields
+    }
+}
+
+impl CommandCustomHeader for CheckTransactionStateRequestHeader {
+    /// Java: `checkFields()` 为空实现（`CheckTransactionStateRequestHeader.java:37-38`
+    /// 行原文即空方法）—— 不做任何值校验（与 `EndTransactionRequestHeader`
+    /// 的精确相等判定不同）。
+    fn check_fields(&self) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -2278,5 +2303,70 @@ mod tests {
             "每轮 timeout/checkMax 成对重读"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// C1 `@CFNotNull` 统一规则 + `checkFields()`：
+    /// - 缺失 `@CFNotNull` 字段 → `Err("<field> is null")`
+    ///   （Java 反射 throw 被 catch 吞后留初值、`checkFields` 再拦截的
+    ///   可观测结果同义；Rust 在 `from_ext_fields` 侧 fail-fast）；
+    /// - `commitOrRollback ∉ {NOT, COMMIT, ROLLBACK}` →
+    ///   `Err("commitOrRollback field wrong")`
+    ///   （`EndTransactionRequestHeader.java:47-61` 行 `checkFields` 原文）；
+    /// - 数值 present 但非法 → `Err("<field> format wrong")`。
+    #[test]
+    fn end_transaction_check_fields_missing_and_wrong() {
+        use crate::common::message_sys_flag;
+        let mut full = HashMap::new();
+        full.insert("producerGroup".to_string(), "PG".to_string());
+        full.insert("tranStateTableOffset".to_string(), "0".to_string());
+        full.insert("commitLogOffset".to_string(), "123".to_string());
+        full.insert(
+            "commitOrRollback".to_string(),
+            message_sys_flag::TRANSACTION_COMMIT_TYPE.to_string(),
+        );
+        full.insert("msgId".to_string(), "M1".to_string());
+        let ok = EndTransactionRequestHeader::from_ext_fields(&full).unwrap();
+        assert_eq!(ok.msg_id, "M1");
+        assert!(!ok.from_transaction_check);
+
+        // 缺 msgId（@CFNotNull）
+        let mut missing = full.clone();
+        missing.remove("msgId");
+        assert_eq!(
+            EndTransactionRequestHeader::from_ext_fields(&missing).unwrap_err(),
+            "msgId is null"
+        );
+        // 缺 producerGroup（@CFNotNull 首字段）
+        let mut missing_pg = full.clone();
+        missing_pg.remove("producerGroup");
+        assert_eq!(
+            EndTransactionRequestHeader::from_ext_fields(&missing_pg).unwrap_err(),
+            "producerGroup is null"
+        );
+        // 非法取值 99 → checkFields 拦截
+        let mut wrong = full.clone();
+        wrong.insert("commitOrRollback".to_string(), "99".to_string());
+        assert_eq!(
+            EndTransactionRequestHeader::from_ext_fields(&wrong).unwrap_err(),
+            "commitOrRollback field wrong"
+        );
+        // 非法数值 → format wrong
+        let mut bad_num = full.clone();
+        bad_num.insert("commitLogOffset".to_string(), "x".to_string());
+        assert_eq!(
+            EndTransactionRequestHeader::from_ext_fields(&bad_num).unwrap_err(),
+            "commitLogOffset format wrong"
+        );
+    }
+
+    /// `CheckTransactionStateRequestHeader.checkFields()` 为空实现
+    /// （Java 原文空方法）—— 缺字段仍由 `@CFNotNull` 统一规则拦截。
+    #[test]
+    fn check_transaction_state_missing_required_field() {
+        let empty = HashMap::new();
+        assert!(
+            CheckTransactionStateRequestHeader::from_ext_fields(&empty).is_err(),
+            "空表须因 @CFNotNull 缺字段失败"
+        );
     }
 }

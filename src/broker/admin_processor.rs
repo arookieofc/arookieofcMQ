@@ -23,7 +23,9 @@
 //! `response.opaque = cmd.opaque`，此处显式入参不断言）。
 
 use crate::broker::broker2client::{Broker2Client, BrokerClientDeps, CheckSender};
-use crate::remoting::command::{LanguageCode, RemotingCommand, ResponseCode};
+use crate::remoting::command::{
+    CommandCustomHeader, LanguageCode, RemotingCommand, ResponseCode,
+};
 
 // ---------------------------------------------------------------------------
 // 请求头 —— 对齐 `org.apache.rocketmq.common.protocol.header`
@@ -73,12 +75,26 @@ impl ResetOffsetRequestHeader {
             .get_ext_field("isForce")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        Ok(Self {
+        let header = Self {
             topic,
             group,
             timestamp,
             is_force,
-        })
+        };
+        // Java: decodeCommandCustomHeader 末尾 objectHeader.checkFields()
+        // （ResetOffsetRequestHeader.java 空实现）。
+        header.check_fields()?;
+        Ok(header)
+    }
+}
+
+impl CommandCustomHeader for ResetOffsetRequestHeader {
+    /// Java: `checkFields()` 为空实现（`ResetOffsetRequestHeader.java` 原文）
+    /// —— `@CFNotNull` 四字段的缺失已在 `from_ext_fields` 按统一规则判错
+    /// （`topic/group` 缺或空 → Err；`timestamp/isForce` 缺取初值 0/false，
+    /// 与 Java `long`/`boolean` 字段初值同义，见 [`CommandCustomHeader`]）。
+    fn check_fields(&self) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -107,11 +123,24 @@ impl GetConsumerStatusRequestHeader {
         if topic.is_empty() || group.is_empty() {
             return Err("topic or group is null".to_string());
         }
-        Ok(Self {
+        let header = Self {
             topic,
             group,
             client_addr: request.get_ext_field("clientAddr").map(str::to_string),
-        })
+        };
+        // Java: decodeCommandCustomHeader 末尾 objectHeader.checkFields()
+        // （GetConsumerStatusRequestHeader.java 空实现）。
+        header.check_fields()?;
+        Ok(header)
+    }
+}
+
+impl CommandCustomHeader for GetConsumerStatusRequestHeader {
+    /// Java: `checkFields()` 为空实现（`GetConsumerStatusRequestHeader.java` 原文）
+    /// —— `topic/group`（`@CFNotNull`）缺或空 → `from_ext_fields` 判错；
+    /// `clientAddr`（`@CFNullable`）缺 → `None`（Java 留 null 同义）。
+    fn check_fields(&self) -> Result<(), String> {
+        Ok(())
     }
 }
 
