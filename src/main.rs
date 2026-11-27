@@ -19,8 +19,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arookieofcMQ::broker::admin_processor::{
+    handle_get_consumer_status, handle_reset_offset,
+};
+use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::client_manager::{
-    client_manage_processor, consumer_manage_processor, ClientManageContext,
+    client_manage_processor, consumer_manage_processor, ClientManageContext, ConsumerManager,
+    ConsumerOffsetManager, TopicConfigManager,
 };
 use arookieofcMQ::broker::outer_api::BrokerOuterAPI;
 use arookieofcMQ::broker::processor::{
@@ -196,6 +201,28 @@ fn main() {
                 };
                 consumer_manage_processor(&cc5, req, min)
             }));
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag 196-199 行）222 → resetOffset
+        // （998-1013 行）/ 223 → getConsumerStatus（1016-1025 行）：
+        // 直转 Broker2Client#resetOffset / #getConsumeStatus，opaque 透传配对。
+        let admin_client = Arc::new(Broker2Client::new());
+        let admin_deps = Arc::new(BrokerClientStore {
+            broker_name: "broker-a".to_string(),
+            topic_configs: Arc::new(TopicConfigManager::new()),
+            consumer_offsets: Arc::new(ConsumerOffsetManager::new()),
+            consumers: Arc::new(ConsumerManager::new()),
+            message_store: ctx.message_store.clone(),
+        });
+        let ac222 = admin_client.clone();
+        let ad222 = admin_deps.clone();
+        broker.register_processor(RequestCode::InvokeBrokerToResetOffset, Arc::new(move |req| {
+            handle_reset_offset(&ac222, &*ad222, req)
+        }));
+        let ac223 = admin_client.clone();
+        let ad223 = admin_deps.clone();
+        broker.register_processor(
+            RequestCode::InvokeBrokerToGetConsumerStatus,
+            Arc::new(move |req| handle_get_consumer_status(&ac223, &*ad223, req)),
+        );
     }
     let br = broker.clone();
     std::thread::spawn(move || br.run());
