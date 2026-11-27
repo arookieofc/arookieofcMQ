@@ -3069,8 +3069,9 @@ mod tests {
         ]
     }
 
-    /// Java: SendMessage V1 解码 + V1↔V2 翻译（`createSendMessageRequestHeaderV1/V2`，
-    /// `SendMessageRequestHeaderV2.java:57-91`）+ 布尔大小写不敏感。
+    /// Java: SendMessage V1 解码 + V1↔V2 翻译（`createSendMessageRequestHeaderV1`
+    /// `SendMessageRequestHeaderV2.java:57-73` / `createSendMessageRequestHeaderV2`
+    /// `:75-91`，74 行空行分隔）+ 布尔大小写不敏感。
     #[test]
     fn send_message_v1_v2_translation() {
         let v1 = SendMessageRequestHeader::from_ext_fields(&cmd_with(&send_v1_pairs()))
@@ -3241,7 +3242,7 @@ mod tests {
         .expect("update offset");
         assert_eq!(u.commit_offset, 900);
 
-        let q = QueryConsumerOffsetRequestHeader::from_ext_fields(&cmd_with(&[
+        let _q = QueryConsumerOffsetRequestHeader::from_ext_fields(&cmd_with(&[
             ("consumerGroup", "CG"),
             ("topic", "T"),
             ("queueId", "2"),

@@ -98,7 +98,6 @@ pub mod message_sys_flag {
 
 /// 消息属性 Key —— 对齐 org.apache.rocketmq.common.message.MessageConst（MessageConst.java:22-56）
 pub mod message_const {
-    pub const PROPERTY_TRACE_CONTEXT: &str = "TRACE_CONTEXT";
     /// Rust 侧别名（Java 原文仅 `MessageConst#PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX="UNIQ_KEY"`，
     /// MessageConst.java:41；本别名供 broker/store/client 现有调用沿用）
     pub const PROPERTY_UNIQ_KEY: &str = "UNIQ_KEY";
@@ -108,9 +107,7 @@ pub mod message_const {
     pub const PROPERTY_PRODUCER_GROUP: &str = "PGROUP";
     pub const PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS: &str = "CHECK_IMMUNITY_TIME_IN_SECONDS";
     pub const PROPERTY_DELAY_TIME_LEVEL: &str = "DELAY";
-    pub const PROPERTY_BORN_TIMESTAMP: &str = "BORN_TIMESTAMP";
     pub const PROPERTY_RECONSUME_TIME: &str = "RECONSUME_TIME";
-    pub const PROPERTY_START_OFF_SET: &str = "START_OFF";
     pub const PROPERTY_KEYS: &str = "KEYS";
     pub const PROPERTY_TAGS: &str = "TAGS";
     pub const PROPERTY_WAIT_STORE_MSG_OK: &str = "WAIT";
@@ -395,27 +392,27 @@ impl Message {
         self.properties = properties;
     }
 
-    /// Java: `MessageAccessor#setTransferFlag`（MessageAccessor.java:37-39）。
+    /// Java: `MessageAccessor#setTransferFlag`（MessageAccessor.java:32-34）。
     pub fn set_transfer_flag(&mut self, unit: &str) {
         self.put_property(message_const::PROPERTY_TRANSFER_FLAG, unit);
     }
 
-    /// Java: `MessageAccessor#getTransferFlag`（MessageAccessor.java:45-47）。
+    /// Java: `MessageAccessor#getTransferFlag`（MessageAccessor.java:40-42）。
     pub fn get_transfer_flag(&self) -> Option<&String> {
         self.get_property(message_const::PROPERTY_TRANSFER_FLAG)
     }
 
-    /// Java: `MessageAccessor#setCorrectionFlag`（MessageAccessor.java:49-51）。
+    /// Java: `MessageAccessor#setCorrectionFlag`（MessageAccessor.java:44-46）。
     pub fn set_correction_flag(&mut self, unit: &str) {
         self.put_property(message_const::PROPERTY_CORRECTION_FLAG, unit);
     }
 
-    /// Java: `MessageAccessor#getCorrectionFlag`（MessageAccessor.java:53-55）。
+    /// Java: `MessageAccessor#getCorrectionFlag`（MessageAccessor.java:48-50）。
     pub fn get_correction_flag(&self) -> Option<&String> {
         self.get_property(message_const::PROPERTY_CORRECTION_FLAG)
     }
 
-    /// Java: `MessageAccessor#setOriginMessageId`（MessageAccessor.java:57-59）。
+    /// Java: `MessageAccessor#setOriginMessageId`（MessageAccessor.java:52-54）。
     pub fn set_origin_message_id(&mut self, origin_message_id: &str) {
         self.put_property(
             message_const::PROPERTY_ORIGIN_MESSAGE_ID,
@@ -423,32 +420,32 @@ impl Message {
         );
     }
 
-    /// Java: `MessageAccessor#getOriginMessageId`（MessageAccessor.java:61-63）。
+    /// Java: `MessageAccessor#getOriginMessageId`（MessageAccessor.java:56-58）。
     pub fn get_origin_message_id(&self) -> Option<&String> {
         self.get_property(message_const::PROPERTY_ORIGIN_MESSAGE_ID)
     }
 
-    /// Java: `MessageAccessor#setMQ2Flag`（MessageAccessor.java:65-67）。
+    /// Java: `MessageAccessor#setMQ2Flag`（MessageAccessor.java:60-62）。
     pub fn set_mq2_flag(&mut self, flag: &str) {
         self.put_property(message_const::PROPERTY_MQ2_FLAG, flag);
     }
 
-    /// Java: `MessageAccessor#getMQ2Flag`（MessageAccessor.java:69-71）。
+    /// Java: `MessageAccessor#getMQ2Flag`（MessageAccessor.java:64-66）。
     pub fn get_mq2_flag(&self) -> Option<&String> {
         self.get_property(message_const::PROPERTY_MQ2_FLAG)
     }
 
-    /// Java: `MessageAccessor#setReconsumeTime`（MessageAccessor.java:73-75）。
+    /// Java: `MessageAccessor#setReconsumeTime`（MessageAccessor.java:68-70）。
     pub fn set_reconsume_time(&mut self, reconsume_times: &str) {
         self.put_property(message_const::PROPERTY_RECONSUME_TIME, reconsume_times);
     }
 
-    /// Java: `MessageAccessor#getReconsumeTime`（MessageAccessor.java:77-79）。
+    /// Java: `MessageAccessor#getReconsumeTime`（MessageAccessor.java:72-74）。
     pub fn get_reconsume_time(&self) -> Option<&String> {
         self.get_property(message_const::PROPERTY_RECONSUME_TIME)
     }
 
-    /// Java: `MessageAccessor#setMaxReconsumeTimes`（MessageAccessor.java:81-83）。
+    /// Java: `MessageAccessor#setMaxReconsumeTimes`（MessageAccessor.java:76-78）。
     pub fn set_max_reconsume_times(&mut self, max_reconsume_times: &str) {
         self.put_property(
             message_const::PROPERTY_MAX_RECONSUME_TIMES,
@@ -456,12 +453,12 @@ impl Message {
         );
     }
 
-    /// Java: `MessageAccessor#getMaxReconsumeTimes`（MessageAccessor.java:85-87）。
+    /// Java: `MessageAccessor#getMaxReconsumeTimes`（MessageAccessor.java:80-82）。
     pub fn get_max_reconsume_times(&self) -> Option<&String> {
         self.get_property(message_const::PROPERTY_MAX_RECONSUME_TIMES)
     }
 
-    /// Java: `MessageAccessor#setConsumeStartTimeStamp`（MessageAccessor.java:89-91）。
+    /// Java: `MessageAccessor#setConsumeStartTimeStamp`（MessageAccessor.java:84-86）。
     pub fn set_consume_start_timestamp(&mut self, timestamp: &str) {
         self.put_property(
             message_const::PROPERTY_CONSUME_START_TIMESTAMP,
@@ -469,12 +466,12 @@ impl Message {
         );
     }
 
-    /// Java: `MessageAccessor#getConsumeStartTimeStamp`（MessageAccessor.java:93-95）。
+    /// Java: `MessageAccessor#getConsumeStartTimeStamp`（MessageAccessor.java:88-90）。
     pub fn get_consume_start_timestamp(&self) -> Option<&String> {
         self.get_property(message_const::PROPERTY_CONSUME_START_TIMESTAMP)
     }
 
-    /// Java: `MessageAccessor#cloneMessage`（MessageAccessor.java:117-123）——
+    /// Java: `MessageAccessor#cloneMessage`（MessageAccessor.java:92-97）——
     /// `new Message(topic, body)` + `setFlag` + `setProperties`。
     /// 偏差上报：Java `setProperties` 为引用赋值（新旧消息共享同一 map）；
     /// 此处克隆属性表，无别名；`transactionId` 内存字段按原文不复制
@@ -1884,7 +1881,7 @@ pub fn create_fake_ip() -> [u8; 4] {
     [b[4], b[5], b[6], b[7]]
 }
 
-/// Java: `getIPFromID`（100-107 行）——hex 解码后取前 `ipLength` 字节；
+/// Java: `getIPFromID`（99-105 行）——hex 解码后取前 `ipLength` 字节；
 /// 解码后 28 字节（56 hex 字符，IPv6）取 16，否则取 4（IPv4）。
 /// 过短/非法 hex → `Err`（Java 侧抛错）。
 pub fn get_ip_from_id(msg_id: &str) -> Result<Vec<u8>, String> {
@@ -1896,7 +1893,7 @@ pub fn get_ip_from_id(msg_id: &str) -> Result<Vec<u8>, String> {
     Ok(bytes[..ip_len].to_vec())
 }
 
-/// Java: `getPidFromID`（109-114 行）——`getShort(len-2-4-4-2)` 即 FIX 段内
+/// Java: `getPidFromID`（107-112 行）——`getShort(len-2-4-4-2)` 即 FIX 段内
 /// pid 位置（ip + 2 + 4 之後的可变段之前），`& 0xFFFF` 取无符号值。
 pub fn get_pid_from_id(msg_id: &str) -> Result<u16, String> {
     let bytes = hex_to_bytes(msg_id).map_err(|e| format!("uniqID hex 非法：{}", e))?;
@@ -2862,7 +2859,7 @@ mod tests {
 
     // ---- Wave C2：MessageAccessor / ClientIDSetter 余部 / MessageExt 读面 ----
 
-    /// Java: `MessageAccessor` 全面（MessageAccessor.java:29-123）——
+    /// Java: `MessageAccessor` 全面（MessageAccessor.java:22-99）——
     /// set/clearProperties + 标志位存取 + cloneMessage。
     #[test]
     fn message_accessor_surface_matches_java() {
@@ -2916,10 +2913,9 @@ mod tests {
     }
 
     /// Java: `getUniqID`（138-140 行）+ 字节布局三件套
-    /// （`getIPFromID` 100-107 / `getPidFromID` 109-114 / `createFakeIP` 142-149）。
+    /// （`getIPFromID` 99-105 / `getPidFromID` 107-112 / `createFakeIP` 142-149）。
     #[test]
     fn uniq_id_parse_matches_java_layout() {
-        use super::message_const::*;
         let mut m = super::Message::new("T", None, None, b"x".to_vec());
         assert_eq!(super::get_uniq_id(&m), None);
         super::set_uniq_id(&mut m);
