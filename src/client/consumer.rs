@@ -3042,6 +3042,23 @@ impl PullAPIWrapper {
                 }
                 for m in &mut out.msg_found_list {
                     m.broker_name = Some(mq.broker_name.clone());
+                    // Java: `PullAPIWrapper.java:96-100` —— `TRANSACTION_PREPARED=true` 的
+                    // 半消息回填 `transactionId = UNIQ_KEY`（回查链按此找事务）。
+                    // `FilterMessageHook#executeHook`（91-95）无 hook 基础设施，不移植。
+                    if m.message
+                        .get_property(
+                            crate::common::message::message_const::PROPERTY_TRANSACTION_PREPARED,
+                        )
+                        .map(|v| v.parse::<bool>().unwrap_or(false))
+                        .unwrap_or(false)
+                    {
+                        m.transaction_id = m
+                            .message
+                            .get_property(
+                                crate::common::message::message_const::PROPERTY_UNIQ_KEY,
+                            )
+                            .cloned();
+                    }
                     m.message.put_property(
                         crate::common::message::message_const::PROPERTY_MIN_OFFSET,
                         &out.min_offset.to_string(),
@@ -3430,8 +3447,13 @@ impl DefaultMQPullConsumer {
             .ok_or_else(|| format!("NO_ROUTE for topic {}", topic))
     }
 
-    /// Java: `updateTopicSubscribeInfoWhenSubscriptionChanged`（路由快照写入）。
+    /// Java: `updateTopicSubscribeInfo(topic, info)`（`DefaultMQPullConsumerImpl.java:398-406`）：
+    /// 仅当 `subscriptionInner` 含该 topic 才写入 `topicSubscribeInfoTable`
+    /// （`containsKey` 守卫；未订阅 topic 的更新直接丢弃），否则无条件插入会凭空建表。
     pub fn update_topic_subscribe_info(&self, topic: &str, mqs: Vec<MessageQueue>) {
+        if !self.subscription_table.lock().unwrap().contains_key(topic) {
+            return;
+        }
         self.topic_subscribe_info
             .lock()
             .unwrap()
@@ -3860,9 +3882,11 @@ mod pull_consumer_tests {
     ) -> DefaultMQPullConsumer {
         let c = DefaultMQPullConsumer::new(group, broker);
         assert!(Arc::ptr_eq(c.broker(), c.broker()));
-        c.update_topic_subscribe_info("T", vec![pull_mq("T", 0)]);
+        c.register_message_queue_listener("T", Arc::new(|_, _, _| {}));
         c.start();
         assert_eq!(c.service_state(), ServiceState::Running);
+        // Java 398-406 守卫：订阅（copySubscription）就绪后写入路由快照才放行。
+        c.update_topic_subscribe_info("T", vec![pull_mq("T", 0)]);
         c
     }
 
@@ -4194,16 +4218,55 @@ mod pull_consumer_tests {
     }
 
     #[test]
+    fn process_pull_result_fills_transaction_id_for_prepared() {
+        // Java `PullAPIWrapper.java:96-100`：TRANSACTION_PREPARED=true → transactionId=UNIQ_KEY。
+        use crate::common::message::message_const as mc;
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        let host = || SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let broker = pull_test_broker("txid");
+        let c = started_pull_consumer("G-txid", broker);
+        let sub = c.get_subscription("T").expect("copy subscription");
+        let mut m = MessageExt::new("T", vec![1], host());
+        m.message
+            .put_property(mc::PROPERTY_TRANSACTION_PREPARED, "true");
+        m.message.put_property(mc::PROPERTY_UNIQ_KEY, "UNIQ-1");
+        let mut plain = MessageExt::new("T", vec![2], host());
+        plain
+            .message
+            .put_property(mc::PROPERTY_UNIQ_KEY, "UNIQ-2");
+        let res = PullResult {
+            pull_status: PullStatus::Found,
+            next_begin_offset: 1,
+            min_offset: 0,
+            max_offset: 2,
+            msg_found_list: vec![m, plain],
+        };
+        let out = c
+            .pull_wrapper()
+            .process_pull_result(&pull_mq("T", 0), res, &sub);
+        assert_eq!(
+            out.msg_found_list[0].transaction_id.as_deref(),
+            Some("UNIQ-1")
+        );
+        assert!(out.msg_found_list[1].transaction_id.is_none());
+    }
+
+    #[test]
     fn fetch_subscribe_listener_lifecycle_check_config() {
         // Java DefaultMQPullConsumer.java:289-312 + start/shutdown + checkConfig。
         let broker = pull_test_broker("life");
         let c = DefaultMQPullConsumer::new("G-life", Arc::clone(&broker));
         assert_eq!(c.service_state(), ServiceState::CreateJust);
+        // Java DefaultMQPullConsumerImpl.java:398-406：未订阅 topic 的路由更新直接丢弃。
         c.update_topic_subscribe_info("T", vec![pull_mq("T", 0), pull_mq("T", 1)]);
         // 未启动 fetch 即 Err（Java isRunning）。
+        // （上条 update 因无订阅被丢弃；订阅经 register+start 的 copySubscription 建立。）
         assert!(c.fetch_subscribe_message_queues("T").is_err());
+        c.register_message_queue_listener("T", Arc::new(|_, _, _| {}));
         c.start();
         assert_eq!(c.service_state(), ServiceState::Running);
+        // 订阅就绪后再写入路由快照（Java 语义：containsKey 守卫放行）。
+        c.update_topic_subscribe_info("T", vec![pull_mq("T", 0), pull_mq("T", 1)]);
         let mqs = c
             .fetch_subscribe_message_queues("T")
             .expect("routing hit");
@@ -4235,6 +4298,11 @@ mod pull_consumer_tests {
         c2.register_message_queue_listener("T", listener);
         c2.start();
         assert_eq!(c2.get_subscription("T").map(|s| s.sub_string), Some("*".to_string()));
+        // start 前的 update 因当时无订阅被丢弃（Java containsKey 守卫）：路由表无 T。
+        assert!(c2.fetch_subscribe_message_queues("T").is_err());
+        // 订阅就绪后再 update 则放行。
+        c2.update_topic_subscribe_info("T", vec![pull_mq("T", 0)]);
+        assert_eq!(c2.fetch_subscribe_message_queues("T").unwrap().len(), 1);
         // 订阅自动补齐（subscriptionAutomatically.java:300-308）。
         c2.subscription_automatically("NEW");
         assert!(c2.get_subscription("NEW").is_some());
