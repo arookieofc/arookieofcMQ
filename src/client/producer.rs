@@ -171,6 +171,11 @@ pub enum SendError {
         reason: String,
         response_code: Option<i32>,
     },
+    /// Java: selector 抛错（L1163-1165 `catch (Throwable)` → `MQClientException`
+    /// `"select message queue threw exception."`）/ 返回 null（L1171-1175 →
+    /// `"select message queue return null."`）。`sendSelectImpl` 面专用；
+    /// `sendDefaultImpl` 面不可达。
+    Selector { reason: String },
 }
 
 impl SendError {
@@ -182,6 +187,8 @@ impl SendError {
             SendError::Broker { code, .. } => Some(*code),
             SendError::Interrupted { .. } => None,
             SendError::Exhausted { response_code, .. } => *response_code,
+            // Java: selector 侧抛的是无 responseCode 的 MQClientException（L1163-1175）。
+            SendError::Selector { .. } => None,
         }
     }
 }
@@ -199,6 +206,8 @@ impl std::fmt::Display for SendError {
                 write!(f, "broker 拒绝且不在重试白名单 code={}: {}", code, reason)
             }
             SendError::Interrupted { reason } => write!(f, "发送被中断: {}", reason),
+            // Java 原文即英文句点结尾（"...return null." / "...threw exception."），此处原样透出。
+            SendError::Selector { reason } => write!(f, "选择队列失败: {}", reason),
             SendError::Exhausted {
                 attempts,
                 brokers_sent,
@@ -512,6 +521,9 @@ pub struct DefaultMQProducer {
     routing_broker_names: Mutex<Vec<String>>,
     /// 发送内核替换点（默认 `None` → 走 `InProcessBroker::put_message`）。
     send_kernel_override: Mutex<Option<SendKernel>>,
+    /// Java: `DefaultMQProducer#namespace`（selector 面剥离/重挂用；
+    /// `sendDefaultImpl` 面经 `mq_client_api` 层命名空间处理，此处仅 select 面使用）。
+    namespace: Mutex<String>,
     /// 进程内 broker 桥（remoting 层落地前的过渡形态）
     broker: Arc<crate::broker::in_process::InProcessBroker>,
 }
@@ -533,6 +545,7 @@ impl DefaultMQProducer {
             round_robin: AtomicUsize::new(0),
             routing_broker_names: Mutex::new(vec![IN_PROCESS_BROKER_NAME.to_string()]),
             send_kernel_override: Mutex::new(None),
+            namespace: Mutex::new(String::new()),
             broker,
         }
     }
@@ -607,6 +620,16 @@ impl DefaultMQProducer {
         *self.send_kernel_override.lock().unwrap() = kernel;
     }
 
+    /// Java: `DefaultMQProducer#setNamespace`（selector 面剥离/重挂用）。
+    pub fn set_namespace(&self, namespace: &str) {
+        *self.namespace.lock().unwrap() = namespace.to_string();
+    }
+
+    /// Java: `DefaultMQProducer#getNamespace`。
+    pub fn get_namespace(&self) -> String {
+        self.namespace.lock().unwrap().clone()
+    }
+
     /// Java: `send(Message msg)` → `sendDefaultImpl(msg, SYNC, null, sendMsgTimeout)`
     /// （`DefaultMQProducerImpl:1333-1336`）。失败返回结构化 `SendError`，不再 panic。
     pub fn send(&self, msg: &mut Message) -> Result<SendResult, SendError> {
@@ -633,6 +656,220 @@ impl DefaultMQProducer {
         match self.send(msg) {
             Ok(result) => result,
             Err(e) => panic!("发送失败: {}", e),
+        }
+    }
+
+    /// Java: `send(Message msg, MessageQueueSelector selector, Object arg)`
+    /// → `send(msg, selector, arg, sendMsgTimeout)`（`DefaultMQProducerImpl-tx.java:1131-1134`）。
+    pub fn send_with_selector(
+        &self,
+        msg: &mut Message,
+        selector: &dyn MessageQueueSelector,
+        arg: &str,
+    ) -> Result<SendResult, SendError> {
+        self.send_with_selector_timeout(msg, selector, arg, self.send_msg_timeout_ms)
+    }
+
+    /// Java: `send(Message msg, MessageQueueSelector selector, Object arg, long timeout)`
+    /// → `sendSelectImpl(msg, selector, arg, SYNC, null, timeout)` 同步分支
+    /// （`DefaultMQProducerImpl-tx.java:1136-1139/1152-1184`）：选择阶段走
+    /// `select_route`，命中后单次 `send_kernel_impl`（无 `sendDefaultImpl` 式重试循环）。
+    pub fn send_with_selector_timeout(
+        &self,
+        msg: &mut Message,
+        selector: &dyn MessageQueueSelector,
+        arg: &str,
+        timeout_ms: u64,
+    ) -> Result<SendResult, SendError> {
+        let begin = now_ms();
+        let namespace = self.get_namespace();
+        let user_topic = without_namespace(&msg.topic, &namespace);
+        let routing = self.routing_table(&user_topic);
+        let (user_topic, namespaced_mq, remain) =
+            select_route(&routing, msg, selector, arg, &namespace, begin, timeout_ms)?;
+        // Java L743: uniq 注入在选择之后、进内核之前——选择器永远看不到 UNIQ_KEY。
+        crate::common::message::set_uniq_id(msg);
+        // Java: 内核期间 msg 保持用户态 topic，仅 mq 重挂命名空间
+        // （L1162 `queueWithNamespace`；msg 前缀重挂从未发生，
+        // finally L909-912 只做 `setTopic(withoutNamespace(...))` 剥离还原）。
+        msg.topic = user_topic.clone();
+        let result = self.send_kernel_impl(msg, &namespaced_mq, remain);
+        msg.topic = user_topic;
+        // 偏差：Java `sendSelectImpl` 成功/失败后均不碰 `MQFaultStrategy`
+        // （队列由用户选择器指定，不走故障规避）；此处同样不更新 fault 表。
+        result.map_err(|e| Self::select_kernel_error(e, &namespaced_mq, begin))
+    }
+
+    /// Java: `sendOneway(Message msg, MessageQueueSelector selector, Object arg)`
+    /// → `sendSelectImpl(msg, selector, arg, ONEWAY, null, sendMsgTimeout)`
+    /// （`DefaultMQProducerImpl-tx.java:1239-1246`）。
+    ///
+    /// 进程内形态：经 `send_kernel_impl` 单次发送后丢弃结果（无回包等待，
+    /// 对齐 `sendKernelImpl` ONEWAY 分支 `invokeOneway` 后直接返回 null）。
+    ///
+    /// Java select-oneway L1241-1246 把 `MQBrokerException` 包成
+    /// `MQClientException("unknown exception")` 再抛；见 `wrap_broker_unknown`。
+    pub fn send_oneway_with_selector(
+        &self,
+        msg: &mut Message,
+        selector: &dyn MessageQueueSelector,
+        arg: &str,
+    ) -> Result<(), SendError> {
+        self.send_with_selector_timeout(msg, selector, arg, self.send_msg_timeout_ms)
+            .map(|_| ())
+            .map_err(|e| Self::wrap_broker_unknown(e, false))
+    }
+
+    /// Java: `send(Message msg, MessageQueueSelector selector, Object arg, SendCallback sendCallback)`
+    /// （L1185-1189）经 `getAsyncSenderExecutor().submit(...)`（L1204-1234）：
+    /// 线程内 `sendSelectImpl(..., ASYNC, sendCallback, timeout - cost)`，异常进
+    /// `sendCallback.onException`，超时直接进 `onException("call timeout")`。
+    ///
+    /// std-only 形态：`std::thread` 代替执行器（B1 `send_message_async` 同构）；
+    /// 回调复用 `super::mq_client_api::SendCallback`（与 B1 同一 trait，不另造）。
+    /// 选择/发送失败一律进 `callback.on_exception`，仅线程创建失败同步返回 `Err`。
+    pub fn send_async_with_selector(
+        &self,
+        msg: &Message,
+        selector: Arc<dyn MessageQueueSelector>,
+        arg: &str,
+        callback: Arc<dyn super::mq_client_api::SendCallback>,
+    ) -> Result<(), SendError> {
+        self.send_async_with_selector_timeout(
+            msg,
+            selector,
+            arg,
+            callback,
+            self.send_msg_timeout_ms,
+        )
+    }
+
+    /// `send_async_with_selector` 的 timeout 变体（超时扣减语义，Java L1204-1234 口径）。
+    pub fn send_async_with_selector_timeout(
+        &self,
+        msg: &Message,
+        selector: Arc<dyn MessageQueueSelector>,
+        arg: &str,
+        callback: Arc<dyn super::mq_client_api::SendCallback>,
+        timeout_ms: u64,
+    ) -> Result<(), SendError> {
+        let begin = now_ms();
+        let namespace = self.get_namespace();
+        let user_topic = without_namespace(&msg.topic, &namespace);
+        let routing = self.routing_table(&user_topic);
+        let mut owned = msg.clone();
+        let arg_owned = arg.to_string();
+        // Java select-async L1213-1214: `if (timeout > costTime)` 才 submit，
+        // 否则直接 `onException(call timeout)`（`timeout <= cost` 即超时，
+        // 与 `select_route` 内的 `timeout < cost` 熔断是两道不同的门）。
+        let submit_cost = now_ms().saturating_sub(begin);
+        if timeout_ms <= submit_cost {
+            let e = SendError::CallTimeout {
+                cost_ms: submit_cost,
+                timeout_ms,
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                callback.on_exception(e.to_string())
+            }));
+            return Ok(());
+        }
+        // 线程只带快照（替换内核 + 桥引用 + 消息克隆），不借用 `self`
+        //（Java `getAsyncSenderExecutor().submit(...)` 同为快照语义，L1204-1234）。
+        let kernel_override = self.send_kernel_override.lock().unwrap().clone();
+        let broker = self.broker.clone();
+        std::thread::Builder::new()
+            .name("rmq-select-async".to_string())
+            .spawn(move || {
+                let (user_topic, namespaced_mq, remain) = match select_route(
+                    &routing,
+                    &owned,
+                    &*selector,
+                    &arg_owned,
+                    &namespace,
+                    begin,
+                    timeout_ms,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            callback.on_exception(
+                                Self::wrap_broker_unknown(e, true).to_string(),
+                            )
+                        }));
+                        return;
+                    }
+                };
+                // Java L743 口径：uniq 注入在选择之后；msg 保持用户态 topic，
+                // 仅 mq 重挂（L1162）。选择器看到的永远是无 UNIQ 的用户态消息。
+                crate::common::message::set_uniq_id(&mut owned);
+                owned.topic = user_topic;
+                let result = Self::kernel_send_once(
+                    &kernel_override,
+                    &broker,
+                    &mut owned,
+                    &namespaced_mq,
+                    remain,
+                );
+                let mapped = result
+                    .map_err(|e| Self::select_kernel_error(e, &namespaced_mq, begin))
+                    .map_err(|e| Self::wrap_broker_unknown(e, true));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mapped {
+                    Ok(r) => callback.on_success(r),
+                    Err(e) => callback.on_exception(e.to_string()),
+                }));
+            })
+            .map(|_| ())
+            .map_err(|e| SendError::Selector {
+                reason: format!("async sender executor rejected: {}", e),
+            })
+    }
+
+    /// `sendSelectImpl` 内核错误 → `SendError` 映射（单次发送，无重试循环）。
+    ///
+    /// Java: `sendSelectImpl` 内 kernel 异常直接抛出（`throws MQClientException,`
+    /// `RemotingException, MQBrokerException, InterruptedException`，L1141-1146）；
+    /// Rust 侧 `SendError` 无 `Remoting` 变体，故 `Remoting` 按本文件耗尽分支同构口径
+    /// 折为单次 `Exhausted`（`attempts = 1`，`responseCode` 按 kind 映射，
+    /// 见 `send_default_impl` 耗尽段）。
+    ///
+    /// 偏差：纯函数，不更新 fault 表（见 `send_with_selector_timeout` 注记）。
+    ///
+    /// Java select-async L1216-1221 `catch (MQBrokerException e)`
+    /// → `throw new MQClientException("unknownn exception", e)`（原文双 n 拼写）
+    /// 再进 `onException`；select-oneway L1241-1246 同理单 n `"unknown exception"`。
+    /// SYNC 面直抛 `MQBrokerException`，不包装。Rust 侧折为改写 `reason` 前缀
+    /// （`SendError::Broker` 保留 code 可断言）。
+    fn wrap_broker_unknown(e: SendError, async_mode: bool) -> SendError {
+        match e {
+            SendError::Broker { code, reason } => SendError::Broker {
+                code,
+                reason: if async_mode {
+                    format!("unknownn exception: {}", reason)
+                } else {
+                    format!("unknown exception: {}", reason)
+                },
+            },
+            other => other,
+        }
+    }
+    fn select_kernel_error(e: SendKernelError, mq: &MessageQueue, begin_ms: u64) -> SendError {        match e {
+            SendKernelError::Broker { code, reason } => SendError::Broker { code, reason },
+            SendKernelError::Interrupted { reason } => SendError::Interrupted { reason },
+            SendKernelError::Remoting { kind, reason } => {
+                let cost = now_ms().saturating_sub(begin_ms);
+                let response_code = match kind {
+                    RemotingKind::Connect => client_error_code::CONNECT_BROKER_EXCEPTION,
+                    RemotingKind::Timeout => client_error_code::ACCESS_BROKER_TIMEOUT,
+                    RemotingKind::Other => client_error_code::BROKER_NOT_EXIST_EXCEPTION,
+                };
+                SendError::Exhausted {
+                    attempts: 1,
+                    brokers_sent: vec![mq.broker_name.clone()],
+                    cost_ms: cost,
+                    reason,
+                    response_code: Some(response_code),
+                }
+            }
         }
     }
 
@@ -795,6 +1032,23 @@ impl DefaultMQProducer {
         mq: &MessageQueue,
         timeout_remain_ms: u64,
     ) -> Result<SendResult, SendKernelError> {
+        let kernel = self.send_kernel_override.lock().unwrap().clone();
+        Self::kernel_send_once(&kernel, &self.broker, msg, mq, timeout_remain_ms)
+    }
+
+    /// 单次内核发送（`send_kernel_impl` 的 `&self` 无关部 + select-async 线程共享部）。
+    ///
+    /// Java: `sendKernelImpl` 本体（`DefaultMQProducerImpl-tx.java:830-915` 的同步落盘段）。
+    /// `&self` 方法只是转发（取替换内核 + 桥引用），线程内直接调此关联函数，
+    /// 避免 `&self` 借用逃逸进 `std::thread::spawn`（Java 口径 async 线程本就只带
+    /// 快照：`msg` 克隆 + `selector` + `arg` + 剩余超时）。
+    fn kernel_send_once(
+        kernel_override: &Option<SendKernel>,
+        broker: &Arc<crate::broker::in_process::InProcessBroker>,
+        msg: &mut Message,
+        mq: &MessageQueue,
+        timeout_remain_ms: u64,
+    ) -> Result<SendResult, SendKernelError> {
         let begin = now_ms();
         let cost = now_ms().saturating_sub(begin);
         if timeout_remain_ms < cost {
@@ -803,10 +1057,10 @@ impl DefaultMQProducer {
                 reason: "sendKernelImpl call timeout".to_string(),
             });
         }
-        if let Some(kernel) = self.send_kernel_override.lock().unwrap().clone() {
+        if let Some(kernel) = kernel_override.clone() {
             return kernel(msg, mq, timeout_remain_ms.saturating_sub(cost));
         }
-        match self.broker.put_message(msg, mq.queue_id) {
+        match broker.put_message(msg, mq.queue_id) {
             Ok(result) => Ok(result),
             Err(reason) => Err(SendKernelError::Broker {
                 code: broker_reason_code(&reason),
@@ -814,6 +1068,148 @@ impl DefaultMQProducer {
             }),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// MessageQueueSelector —— 对齐 `org.apache.rocketmq.client.producer`
+// ---------------------------------------------------------------------------
+
+/// Java: `MessageQueueSelector#select(List<MessageQueue> mqs, Message msg, Object arg)`。
+///
+/// - `mqs`：该 topic 的全部可写队列（`TopicPublishInfo.messageQueueList` 等价；
+///   `select_route` 已提前做命名空间剥离，选择器看到的永远是用户态 topic）；
+/// - `msg`：克隆后的用户消息（`MessageAccessor.cloneMessage` 口径，见 `select_route`）；
+/// - `arg`：路由参数（Java `Object`；std-only 取 `&str`，整型 key 传十进制串）。
+///
+/// 返回 `None` 对应 Java 返回 `null` → `MQClientException("select message queue return null.")`；
+/// 方法内 panic 会被捕获并同样转 `SendError::Selector`（Java catch `Throwable` 口径）。
+pub trait MessageQueueSelector: Send + Sync {
+    fn select(&self, mqs: &[MessageQueue], msg: &Message, arg: &str) -> Option<MessageQueue>;
+}
+
+/// Java: `org.apache.rocketmq.client.producer.selector.SelectMessageQueueByHash`。
+///
+/// `arg.hashCode()` 取模（负数先 `Math.abs`）。`arg: &str` 按 Java
+/// `String.hashCode()`（`h = 31 * h + c`，`c` 为 UTF-16 码元）计算以 1:1 对齐；
+/// 空表返回 `None`（Java 侧 `x % 0` 抛错，外层统一转 `MQClientException`）。
+///
+/// 偏差：`Math.abs(Integer.MIN_VALUE)` 仍为负（Java 原样透出负下标越界）；
+/// 此处按 `i64` 取绝对值，恒落到合法下标（fail-open，见单测）。
+pub struct SelectMessageQueueByHash;
+
+impl SelectMessageQueueByHash {
+    /// Java `String.hashCode()`（`String.java`）：`h = 31 * h + c`，`c` 为 UTF-16 码元，
+    /// `int` 溢出回绕（此处 `wrapping_*` 等价）。
+    pub fn java_string_hash(s: &str) -> i32 {
+        let mut h: i32 = 0;
+        for c in s.encode_utf16() {
+            h = h.wrapping_mul(31).wrapping_add(c as i32);
+        }
+        h
+    }
+}
+
+impl MessageQueueSelector for SelectMessageQueueByHash {
+    fn select(&self, mqs: &[MessageQueue], _msg: &Message, arg: &str) -> Option<MessageQueue> {
+        if mqs.is_empty() {
+            return None;
+        }
+        let v = Self::java_string_hash(arg) as i64;
+        Some(mqs[v.abs() as usize % mqs.len()].clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 命名空间 —— `NamespaceUtil#withNamespace / withoutNamespace` 口径
+// ---------------------------------------------------------------------------
+
+/// 非空命名空间且 topic 未带 `namespace%` 前缀时拼接；已带则原样返回。
+pub fn with_namespace(topic: &str, namespace: &str) -> String {
+    if namespace.is_empty() || topic.is_empty() {
+        return topic.to_string();
+    }
+    let prefix = format!("{}%", namespace);
+    if topic == namespace || topic.starts_with(&prefix) {
+        topic.to_string()
+    } else {
+        format!("{}{}", prefix, topic)
+    }
+}
+
+/// 仅当 topic 形如 `namespace%xxx`（前缀精确等于命名空间）时剥离，否则原样返回；
+/// 命名空间或 topic 为空时直接返回 topic。
+pub fn without_namespace(topic: &str, namespace: &str) -> String {
+    if namespace.is_empty() || topic.is_empty() {
+        return topic.to_string();
+    }
+    let prefix = format!("{}%", namespace);
+    match topic.strip_prefix(&prefix) {
+        Some(rest) => rest.to_string(),
+        None => topic.to_string(),
+    }
+}
+
+/// 选择阶段（SYNC / ASYNC / ONEWAY 共用；Java `sendSelectImpl` 的 L1152-1175 段）。
+///
+/// - 空路由 → `NoRoute`（Java L1177-1180 `validateNameServerSetting + "No route info..."`）；
+/// - 选择器抛错/panic → `Selector("select message queue threw exception.")`（L1163-1165）；
+/// - 选择耗时耗尽 `timeout` → `CallTimeout("sendSelectImpl call timeout")`（L1167-1170，
+///   先于 null 判定，超时与 null 并发时 Java 抛超时）；
+/// - 选择器返回 `None` → `Selector("select message queue return null.")`（L1171-1175）；
+/// - 成功返回 `(用户态 topic, 命名空间重挂后的目标队列, 剩余超时)`
+///   （L1162 `queueWithNamespace` + L1172 `timeout - costTime`）；
+/// - 偏差：`makeSureStateOK / Validators.checkMessage / parsePublishMessageQueues`
+///   在本仓无对应（无启停门禁、消息校验层与读写队列区分），与 `send_default_impl` 同口径省略。
+fn select_route(
+    routing: &[MessageQueue],
+    msg: &Message,
+    selector: &dyn MessageQueueSelector,
+    arg: &str,
+    namespace: &str,
+    begin_ms: u64,
+    timeout_ms: u64,
+) -> Result<(String, MessageQueue, u64), SendError> {
+    if routing.is_empty() {
+        return Err(SendError::NoRoute {
+            topic: msg.topic.clone(),
+        });
+    }
+    // Java: `Message userMessage = MessageAccessor.cloneMessage(msg)` + `setTopic(userTopic)`（L1158-1160）
+    let mut user_msg = msg.clone();
+    user_msg.topic = without_namespace(&msg.topic, namespace);
+    let user_topic = user_msg.topic.clone();
+    // Java 执行顺序：L1163-1165 selector 先执行（抛错即抛）→ L1167-1170 `timeout < costTime`
+    // 熔断 → L1171-1175 `mq == null → return null`。超时与 null 并发时 Java 抛超时，
+    // 故此处同样先熔断后判 null（4 票 verify must_fix #3）。
+    let selected = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        selector.select(routing, &user_msg, arg)
+    })) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(SendError::Selector {
+                reason: "select message queue threw exception.".to_string(),
+            });
+        }
+    };
+    let cost = now_ms().saturating_sub(begin_ms);
+    if timeout_ms < cost {
+        return Err(SendError::CallTimeout {
+            cost_ms: cost,
+            timeout_ms,
+        });
+    }
+    let selected = match selected {
+        Some(mq) => mq,
+        None => {
+            return Err(SendError::Selector {
+                reason: "select message queue return null.".to_string(),
+            });
+        }
+    };
+    // Java: `mq = queueWithNamespace(selector.select(...))`（L1162）
+    let mut namespaced = selected.clone();
+    namespaced.topic = with_namespace(&selected.topic, &namespace);
+    Ok((user_topic, namespaced, timeout_ms.saturating_sub(cost)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,6 +1532,366 @@ mod tests {
         #[allow(deprecated)]
         let r = p.send_or_panic(&mut msg);
         assert_eq!(r.send_status, SendStatus::SendOk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // select 面单测 —— 对齐 `sendSelectImpl`（L1152-1184）与 B2 旧基线 8 项
+    // ------------------------------------------------------------------
+
+    /// 固定下标选择器（测试桩）：返回第 `index` 个队列；越界返回 `None`
+    ///（模拟 Java 返回 null）。
+    struct FixedSelector(Option<usize>);
+
+    impl MessageQueueSelector for FixedSelector {
+        fn select(&self, mqs: &[MessageQueue], _msg: &Message, _arg: &str) -> Option<MessageQueue> {
+            self.0.and_then(|i| mqs.get(i).cloned())
+        }
+    }
+
+    /// 抛错选择器（模拟 Java selector 抛异常，L1163-1165）。
+    struct PanicSelector;
+
+    impl MessageQueueSelector for PanicSelector {
+        fn select(&self, _mqs: &[MessageQueue], _msg: &Message, _arg: &str) -> Option<MessageQueue> {
+            panic!("boom");
+        }
+    }
+
+    fn select_producer(name: &str, queues: usize) -> (DefaultMQProducer, std::path::PathBuf) {
+        test_producer(name, queues)
+    }
+
+    fn select_msg(topic: &str) -> Message {
+        Message::new(topic, None, None, b"select-body".to_vec())
+    }
+
+    /// hash 分布：外部已知向量 `java("hello") == 99162322`（非循环论证），
+    /// 4 队列下落到 `99162322 % 4 == 2`，且同一 arg 多次选择稳定。
+    #[test]
+    fn select_by_hash_distribution() {
+        assert_eq!(SelectMessageQueueByHash::java_string_hash("hello"), 99_162_322);
+        let sel = SelectMessageQueueByHash;
+        let mqs: Vec<MessageQueue> = (0..4)
+            .map(|i| MessageQueue {
+                topic: "tp-select".to_string(),
+                broker_name: "b0".to_string(),
+                queue_id: i,
+            })
+            .collect();
+        let msg = select_msg("tp-select");
+        let a = sel.select(&mqs, &msg, "hello").expect("应选中");
+        let b = sel.select(&mqs, &msg, "hello").expect("应选中");
+        assert_eq!(a.queue_id, 2, "99162322 % 4 == 2");
+        assert_eq!(b.queue_id, a.queue_id, "同一 arg 应稳定");
+    }
+
+    /// select 路由到预期队列：桩选第 1 个，直发成功且落到 queue 1。
+    #[test]
+    fn select_routes_to_expected_queue() {
+        let (p, dir) = select_producer("sel_route", 4);
+        let mut msg = select_msg("tp-a4");
+        let r = p
+            .send_with_selector(&mut msg, &FixedSelector(Some(1)), "k")
+            .expect("应发送成功");
+        assert_eq!(r.send_status, SendStatus::SendOk);
+        assert_eq!(r.message_queue_id, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 空路由 → NoRoute（Java L1177-1180）。
+    #[test]
+    fn select_empty_routing_maps_to_no_route() {
+        let (p, dir) = select_producer("sel_noroute", 2);
+        p.set_routing_broker_names(vec![]);
+        let mut msg = select_msg("tp-a4");
+        let err = p
+            .send_with_selector(&mut msg, &FixedSelector(Some(0)), "k")
+            .expect_err("空路由应失败");
+        assert!(matches!(err, SendError::NoRoute { .. }), "实际: {}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 选择器返回 None → Selector("...return null.")（Java L1171-1175）；
+    /// 选择器 panic → Selector("...threw exception.")（Java L1163-1165）。
+    #[test]
+    fn select_null_maps_to_selector_error() {
+        let (p, dir) = select_producer("sel_null", 2);
+        let mut msg = select_msg("tp-a4");
+        let err = p
+            .send_with_selector(&mut msg, &FixedSelector(Some(99)), "k")
+            .expect_err("越界应视同 null");
+        match &err {
+            SendError::Selector { reason } => {
+                assert_eq!(reason, "select message queue return null.")
+            }
+            other => panic!("期望 Selector，实际: {}", other),
+        }
+        let mut msg2 = select_msg("tp-a4");
+        let err2 = p
+            .send_with_selector(&mut msg2, &PanicSelector, "k")
+            .expect_err("panic 应被捕获");
+        match &err2 {
+            SendError::Selector { reason } => {
+                assert_eq!(reason, "select message queue threw exception.")
+            }
+            other => panic!("期望 Selector，实际: {}", other),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 选择耗时耗尽 timeout → CallTimeout，且内核未被调用（Java L1167-1170 熔断在发送前）。
+    #[test]
+    fn select_timeout_fuses_before_kernel() {
+        let (p, dir) = select_producer("sel_timeout", 2);
+        struct SlowSelector;
+        impl MessageQueueSelector for SlowSelector {
+            fn select(
+                &self,
+                mqs: &[MessageQueue],
+                _msg: &Message,
+                _arg: &str,
+            ) -> Option<MessageQueue> {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                mqs.first().cloned()
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        p.set_send_kernel(Some(Arc::new(move |_m, mq, _remain| {
+            c.fetch_add(1, Ordering::SeqCst);
+            Ok(SendResult {
+                send_status: SendStatus::SendOk,
+                msg_id: "ID-SEL".to_string(),
+                message_queue_topic: mq.topic.clone(),
+                message_queue_id: mq.queue_id,
+                queue_offset: 0,
+                queue_commit_log_offset: 0,
+            })
+        })));
+        let mut msg = select_msg("tp-a4");
+        let err = p
+            .send_with_selector_timeout(&mut msg, &SlowSelector, "k", 0)
+            .expect_err("timeout=0 且选择耗时 15ms 应熔断");
+        assert!(
+            matches!(err, SendError::CallTimeout { .. }),
+            "实际: {}",
+            err
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "熔断后不得进内核");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 命名空间剥离与重挂：`set_namespace("NS1")` 后选择器看到用户态 topic，
+    /// 内核收到的队列 topic 为 `NS1%tp-a4`，返回后消息 topic 还原。
+    #[test]
+    fn select_namespace_strip_and_rehang() {
+        let (p, dir) = select_producer("sel_ns", 2);
+        p.set_namespace("NS1");
+        let seen_topic = Arc::new(Mutex::new(String::new()));
+        let seen_mq_topic = Arc::new(Mutex::new(String::new()));
+        let st = seen_topic.clone();
+        let sm = seen_mq_topic.clone();
+        struct TopicPeekSelector {
+            seen: Arc<Mutex<String>>,
+        }
+        impl MessageQueueSelector for TopicPeekSelector {
+            fn select(
+                &self,
+                mqs: &[MessageQueue],
+                msg: &Message,
+                _arg: &str,
+            ) -> Option<MessageQueue> {
+                *self.seen.lock().unwrap() = msg.topic.clone();
+                mqs.first().cloned()
+            }
+        }
+        let c = sm.clone();
+        p.set_send_kernel(Some(Arc::new(move |_m, mq, _remain| {
+            *c.lock().unwrap() = mq.topic.clone();
+            Ok(SendResult {
+                send_status: SendStatus::SendOk,
+                msg_id: "ID-NS".to_string(),
+                message_queue_topic: mq.topic.clone(),
+                message_queue_id: mq.queue_id,
+                queue_offset: 0,
+                queue_commit_log_offset: 0,
+            })
+        })));
+        let mut msg = select_msg("tp-a4");
+        p.send_with_selector(&mut msg, &TopicPeekSelector { seen: st }, "k")
+            .expect("应发送成功");
+        assert_eq!(*seen_topic.lock().unwrap(), "tp-a4", "选择器应看到用户态 topic");
+        assert_eq!(
+            *seen_mq_topic.lock().unwrap(),
+            "NS1%tp-a4",
+            "内核应收到重挂后的队列"
+        );
+        assert_eq!(msg.topic, "tp-a4", "返回后消息 topic 应还原");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// oneway 走选中队列：成功不返回值，内核恰调一次且队列正确。
+    #[test]
+    fn select_oneway_uses_selected_queue() {
+        let (p, dir) = select_producer("sel_oneway", 4);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let got_qid = Arc::new(AtomicUsize::new(usize::MAX));
+        let g = got_qid.clone();
+        p.set_send_kernel(Some(Arc::new(move |_m, mq, _remain| {
+            c.fetch_add(1, Ordering::SeqCst);
+            g.store(mq.queue_id as usize, Ordering::SeqCst);
+            Ok(SendResult {
+                send_status: SendStatus::SendOk,
+                msg_id: "ID-OW".to_string(),
+                message_queue_topic: mq.topic.clone(),
+                message_queue_id: mq.queue_id,
+                queue_offset: 0,
+                queue_commit_log_offset: 0,
+            })
+        })));
+        let mut msg = select_msg("tp-a4");
+        p.send_oneway_with_selector(&mut msg, &FixedSelector(Some(3)), "k")
+            .expect("oneway 应成功");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(got_qid.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// async 前置超时：`timeout <= cost` 直接进 on_exception（Java L1213-1214），
+    /// 不 submit 线程（`timeout=0` 时主线程 cost 必为 0，`0 <= 0` 即超时）。
+    #[test]
+    fn select_async_presubmit_timeout_short_circuits() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (p, dir) = select_producer("sel_async_pre", 2);
+        struct ChanCallback {
+            tx: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+        }
+        impl super::super::mq_client_api::SendCallback for ChanCallback {
+            fn on_success(&self, r: SendResult) {
+                if let Some(tx) = self.tx.lock().unwrap().take() {
+                    let _ = tx.send(format!("ok:{}", r.message_queue_id));
+                }
+            }
+            fn on_exception(&self, err: String) {
+                if let Some(tx) = self.tx.lock().unwrap().take() {
+                    let _ = tx.send(format!("err:{}", err));
+                }
+            }
+        }
+        let (tx, rx) = channel();
+        let cb = Arc::new(ChanCallback {
+            tx: Mutex::new(Some(tx)),
+        });
+        let msg = select_msg("tp-a4");
+        // PanicSelector 证明线程根本没跑（跑了会 panic，回调收到的只能是前置熔断）。
+        p.send_async_with_selector_timeout(&msg, Arc::new(PanicSelector), "k", cb, 0)
+            .expect("前置熔断仍返回 Ok（错误走回调）");
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("回调应触发");
+        assert!(got.contains("call timeout"), "实际: {}", got);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Broker 包装：oneway 面 `Broker` 折为 `"unknown exception: ..."`
+    ///（Java L1241-1246 单 n）；async 面折为 `"unknownn exception: ..."`
+    ///（Java L1216-1221 原文双 n）；SYNC 面直透（见 `select_routes_to_expected_queue` 反例）。
+    #[test]
+    fn select_broker_error_wrapped_per_mode() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        fn broker_kernel() -> SendKernel {
+            Arc::new(move |_m: &mut Message, _mq: &MessageQueue, _remain: u64| {
+                Err(SendKernelError::Broker {
+                    code: RESPONSE_MESSAGE_ILLEGAL,
+                    reason: "illegal".to_string(),
+                })
+            })
+        }
+        // oneway：同步 Err 文案带包装前缀。
+        let (p, dir) = select_producer("sel_wrap_ow", 2);
+        p.set_send_kernel(Some(broker_kernel()));
+        let mut msg = select_msg("tp-a4");
+        let err = p
+            .send_oneway_with_selector(&mut msg, &FixedSelector(Some(0)), "k")
+            .expect_err("应失败");
+        match &err {
+            SendError::Broker { code, reason } => {
+                assert_eq!(*code, RESPONSE_MESSAGE_ILLEGAL);
+                assert!(reason.starts_with("unknown exception: "), "实际: {}", reason);
+            }
+            other => panic!("期望 Broker，实际: {}", other),
+        }
+        // SYNC 面直透无包装。
+        let mut msg2 = select_msg("tp-a4");
+        let err2 = p
+            .send_with_selector(&mut msg2, &FixedSelector(Some(0)), "k")
+            .expect_err("应失败");
+        match &err2 {
+            SendError::Broker { reason, .. } => {
+                assert_eq!(reason, "illegal");
+            }
+            other => panic!("期望直透 Broker，实际: {}", other),
+        }
+        // async：回调文案带双 n 包装前缀。
+        struct ChanCallback {
+            tx: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+        }
+        impl super::super::mq_client_api::SendCallback for ChanCallback {
+            fn on_success(&self, r: SendResult) {
+                if let Some(tx) = self.tx.lock().unwrap().take() {
+                    let _ = tx.send(format!("ok:{}", r.message_queue_id));
+                }
+            }
+            fn on_exception(&self, err: String) {
+                if let Some(tx) = self.tx.lock().unwrap().take() {
+                    let _ = tx.send(format!("err:{}", err));
+                }
+            }
+        }
+        let (tx, rx) = channel();
+        let cb = Arc::new(ChanCallback {
+            tx: Mutex::new(Some(tx)),
+        });
+        let msg3 = select_msg("tp-a4");
+        p.send_async_with_selector(&msg3, Arc::new(FixedSelector(Some(0))), "k", cb)
+            .expect("线程应创建成功");
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("回调应触发");
+        assert!(got.contains("unknownn exception: "), "实际: {}", got);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// async 回调：成功进 on_success（mpsc 等待，最长 5s）。
+    #[test]
+    fn select_async_invokes_callback() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (p, dir) = select_producer("sel_async", 4);
+        struct ChanCallback {
+            tx: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+        }
+        impl super::super::mq_client_api::SendCallback for ChanCallback {
+            fn on_success(&self, r: SendResult) {
+                if let Some(tx) = self.tx.lock().unwrap().take() {
+                    let _ = tx.send(format!("ok:{}", r.message_queue_id));
+                }
+            }
+            fn on_exception(&self, err: String) {
+                if let Some(tx) = self.tx.lock().unwrap().take() {
+                    let _ = tx.send(format!("err:{}", err));
+                }
+            }
+        }
+        let (tx, rx) = channel();
+        let cb = Arc::new(ChanCallback {
+            tx: Mutex::new(Some(tx)),
+        });
+        let msg = select_msg("tp-a4");
+        p.send_async_with_selector(&msg, Arc::new(FixedSelector(Some(2))), "k", cb)
+            .expect("线程应创建成功");
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("回调应触发");
+        assert_eq!(got, "ok:2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
