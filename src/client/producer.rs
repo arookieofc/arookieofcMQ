@@ -19,12 +19,12 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::mq_client_api::EndTransactionSender;
+use super::mq_client_api::{EndTransactionSender, MQClientAPIImpl};
 use super::rebalance::MessageQueue;
 use super::transaction::{
     LocalTransactionExecuter, LocalTransactionState, TransactionListener, TransactionSendResult,
 };
-use crate::common::message::{Message, message_const, message_sys_flag};
+use crate::common::message::{Message, MessageDecoder, MessageExt, message_const, message_sys_flag};
 use crate::store::transaction::EndTransactionRequestHeader;
 
 // ResponseCode / ClientErrorCode 常量 —— 对齐 Java 常量值
@@ -528,6 +528,19 @@ pub struct DefaultMQProducer {
     pub create_topic_key: String,
     /// Java: retryTimesWhenSendFailed（默认 2）
     pub retry_times_when_send_failed: u32,
+    /// Java: `retryTimesWhenSendAsyncFailed` (default 2, DefaultMQProducer.java).
+    pub retry_times_when_send_async_failed: u32,
+    /// Java: `compressMsgBodyOverHowmuch` (default 4K, DefaultMQProducer.java).
+    /// Deviation: retained as config only; see `compress_msg_body_over_howmuch` docs on D1 send path.
+    pub compress_msg_body_over_howmuch: usize,
+    /// Java: `maxMessageSize` (default 4M, DefaultMQProducer.java); `check_message` limit.
+    pub max_message_size: usize,
+    /// Java: `defaultTopicQueueNums` (default 4, DefaultMQProducer.java).
+    pub default_topic_queue_nums: u32,
+    /// Java: `ClientConfig#vipChannelEnabled` (default false, ClientConfig.java).
+    vip_channel_enabled: AtomicBool,
+    /// Java: `MQClientFactory#getMQClientAPIImpl()` (D1; None = in-process only).
+    client_api: Mutex<Option<Arc<MQClientAPIImpl>>>,
     /// Java: sendMsgTimeout（默认 3000ms）
     pub send_msg_timeout_ms: u64,
     /// Java: retryAnotherBrokerWhenNotStoreOK（默认 false）
@@ -578,6 +591,12 @@ impl DefaultMQProducer {
             producer_group: producer_group.to_string(),
             create_topic_key: crate::common::mix_all::DEFAULT_TOPIC.to_string(),
             retry_times_when_send_failed: 2,
+            retry_times_when_send_async_failed: 2,
+            compress_msg_body_over_howmuch: 4 * 1024,
+            max_message_size: 1024 * 1024 * 4,
+            default_topic_queue_nums: 4,
+            vip_channel_enabled: AtomicBool::new(false),
+            client_api: Mutex::new(None),
             send_msg_timeout_ms: 3000,
             retry_another_broker_when_not_store_ok: false,
             retry_response_codes: default_retry_response_codes(),
@@ -775,6 +794,16 @@ impl DefaultMQProducer {
         arg: &str,
         timeout_ms: u64,
     ) -> Result<SendResult, SendError> {
+        // Java `sendSelectImpl:1148`（SYNC 入口 :574 同理）：路由查找前先
+        // `Validators.checkMessage(msg, defaultMQProducer)`；非法消息直接
+        // `MQClientException(MESSAGE_ILLEGAL)`，不触路由/选择器。口径与
+        // `send_default_impl_with_retries` 同构（`Broker{MESSAGE_ILLEGAL}`）。
+        if let Err(reason) = check_message(msg, self.max_message_size) {
+            return Err(SendError::Broker {
+                code: RESPONSE_MESSAGE_ILLEGAL,
+                reason,
+            });
+        }
         let begin = now_ms();
         let namespace = self.get_namespace();
         let user_topic = without_namespace(&msg.topic, &namespace);
@@ -1000,6 +1029,33 @@ impl DefaultMQProducer {
         msg: &mut Message,
         timeout_ms: u64,
     ) -> Result<SendResult, SendError> {
+        self.send_default_impl_with_retries(msg, timeout_ms, self.retry_times_when_send_failed)
+    }
+
+    /// Retry-count-parameterized core of `send_default_impl`.
+    ///
+    /// Java: `sendDefaultImpl(msg, SYNC, null, timeout)` uses
+    /// `timesTotal = 1 + retryTimesWhenSendFailed`; the ASYNC path
+    /// (`DefaultMQProducerImpl:522`, `sendDefaultImpl(msg, ASYNC, sendCallback, ...)`)
+    /// uses `1 + retryTimesWhenSendAsyncFailed`. Plain `send_async` runs this
+    /// core on a snapshot thread; SYNC keeps fault-table updates inline.
+    fn send_default_impl_with_retries(
+        &self,
+        msg: &mut Message,
+        timeout_ms: u64,
+        retry_times: u32,
+    ) -> Result<SendResult, SendError> {
+        // D1: Java `sendDefaultImpl:578-582` runs
+        // `Validators.checkMessage(msg, defaultMQProducer)` before routing.
+        // Deviation: Java topic/group-side failures carry no response code;
+        // here all validation failures map to `Broker{MESSAGE_ILLEGAL}`
+        // so `SendError` keeps a single code-carrying variant.
+        if let Err(reason) = check_message(msg, self.max_message_size) {
+            return Err(SendError::Broker {
+                code: RESPONSE_MESSAGE_ILLEGAL,
+                reason,
+            });
+        }
         // Java: `DefaultMQProducerImpl#sendKernelImpl` 首行 `MessageClientIDSetter.setUniqID(msg)`
         //（事务半消息经同一发送口，见 `DefaultMQProducerImpl-tx.java:743`）——
         // 仅缺失时注入，重试不覆盖；属性随请求头 properties 串进 broker（见 processor 侧解析）。
@@ -1013,7 +1069,7 @@ impl DefaultMQProducer {
             });
         }
         // 偏差：Java `int timesTotal`；此处 saturating 防极端配置溢出 panic。
-        let times_total = 1u32.saturating_add(self.retry_times_when_send_failed);
+        let times_total = 1u32.saturating_add(retry_times);
         let mut brokers_sent: Vec<String> = Vec::new();
         let mut last_error: Option<SendKernelError> = None;
         let mut last_not_store_ok: Option<SendResult> = None;
@@ -1174,7 +1230,1079 @@ impl DefaultMQProducer {
         }
     }
 
+    /// Shared single-queue kernel path behind `send_to_queue_with_timeout` and
+    /// the batch-async thread (which cannot borrow `&self`; same snapshot rule
+    /// as the select-async thread).
+    fn single_queue_send_once(
+        kernel_override: &Option<SendKernel>,
+        broker: &Arc<crate::broker::in_process::InProcessBroker>,
+        msg: &mut Message,
+        mq: &MessageQueue,
+        namespace: &str,
+        max_message_size: usize,
+        timeout_ms: u64,
+        begin_ms: u64,
+    ) -> Result<SendResult, SendError> {
+        if let Err(reason) = check_message(msg, max_message_size) {
+            return Err(SendError::Broker {
+                code: RESPONSE_MESSAGE_ILLEGAL,
+                reason,
+            });
+        }
+        // Java: facade prefixes the message topic, kernel works on
+        // `queueWithNamespace(mq)`; equality is checked post-prefix
+        // (`DefaultMQProducer.java:1010-1013`, `DefaultMQProducerImpl:1033-1037`).
+        let mut namespaced_mq = mq.clone();
+        namespaced_mq.topic = with_namespace(&mq.topic, namespace);
+        let effective_topic = with_namespace(&msg.topic, namespace);
+        if effective_topic != namespaced_mq.topic {
+            // Java: `throw new MQClientException("message's topic not equal mq's topic", null)`
+            // (no response code; Broker{13} mapping per deviation note).
+            return Err(SendError::Broker {
+                code: RESPONSE_MESSAGE_ILLEGAL,
+                reason: "message's topic not equal mq's topic".to_string(),
+            });
+        }
+        let cost = now_ms().saturating_sub(begin_ms);
+        if timeout_ms < cost {
+            return Err(SendError::CallTimeout {
+                cost_ms: cost,
+                timeout_ms,
+            });
+        }
+        crate::common::message::set_uniq_id(msg);
+        // Java mutates the caller's topic to the namespaced form on this path
+        // (no restore); keep the mutation so stored topic == result queue topic.
+        msg.topic = effective_topic;
+        Self::kernel_send_once(
+            kernel_override,
+            broker,
+            msg,
+            &namespaced_mq,
+            timeout_ms.saturating_sub(cost),
+        )
+        .map_err(|e| Self::select_kernel_error(e, &namespaced_mq, begin_ms))
+    }
+}
+
 // ---------------------------------------------------------------------------
+// Wave D1 —— Validators / 发送旋钮 / 单队列 / plain async+oneway（port items 1, 2, 9）
+// ---------------------------------------------------------------------------
+
+/// Java: `Validators#CHARACTER_MAX_LENGTH = 255`（`Validators.java:36`）。
+pub const VALIDATOR_CHARACTER_MAX_LENGTH: usize = 255;
+/// Java: `Validators#TOPIC_MAX_LENGTH = 127`（`Validators.java:37`）。
+pub const VALIDATOR_TOPIC_MAX_LENGTH: usize = 127;
+
+/// Java: `Validators#VALID_PATTERN_STR = "^[%|a-zA-Z0-9_-]+$"`（`Validators.java:34`）
+/// 的无正则等价判定（std-only；与 broker 侧 `topic_validator` 共用同一字符集谓词）。
+fn validator_pattern_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c == '%' || c == '|' || c == '-' || c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Java: `Validators#checkGroup`（`Validators.java:53-68`）。
+///
+/// 偏差：Java 抛无回码 `MQClientException`；此处收敛为 `Err(String)`，
+/// 发送面再包成 `Broker{MESSAGE_ILLEGAL}`（见 `send_default_impl_with_retries` 注记）。
+pub fn check_group(group: &str) -> Result<(), String> {
+    if group.trim().is_empty() {
+        return Err("the specified group is blank".to_string());
+    }
+    if group.len() > VALIDATOR_CHARACTER_MAX_LENGTH {
+        return Err("the specified group is longer than group max length 255.".to_string());
+    }
+    if !validator_pattern_ok(group) {
+        return Err(format!(
+            "the specified group[{}] contains illegal characters, allowing only ^[%|a-zA-Z0-9_-]+$",
+            group
+        ));
+    }
+    Ok(())
+}
+
+/// Java: `Validators#checkTopic`（`Validators.java:105-119`；回码注记同 `check_group`）。
+pub fn check_topic(topic: &str) -> Result<(), String> {
+    if topic.trim().is_empty() {
+        return Err("The specified topic is blank".to_string());
+    }
+    if !validator_pattern_ok(topic) {
+        return Err(format!(
+            "The specified topic[{}] contains illegal characters, allowing only ^[%|a-zA-Z0-9_-]+$",
+            topic
+        ));
+    }
+    if topic.len() > VALIDATOR_TOPIC_MAX_LENGTH {
+        return Err(format!(
+            "The specified topic is longer than topic max length {}.",
+            VALIDATOR_TOPIC_MAX_LENGTH
+        ));
+    }
+    Ok(())
+}
+
+/// Java: `Validators#checkMessage(msg, defaultMQProducer)`（`Validators.java:81-104`）。
+///
+/// - Rust 无 null `Message`，null 分支不可达；
+/// - `isNotAllowedSendTopic` 复用 `topic_validator::is_not_allowed_send_topic`
+///  （`SCHEDULE_TOPIC_XXXX` 禁发）；
+/// - Java body 侧失败带 `MESSAGE_ILLEGAL` 回码，topic 侧无回码——统一收敛见上。
+pub fn check_message(msg: &Message, max_message_size: usize) -> Result<(), String> {
+    check_topic(&msg.topic)?;
+    if crate::common::topic_validator::is_not_allowed_send_topic(&msg.topic) {
+        return Err(format!(
+            "Sending message to topic[{}] is forbidden.",
+            msg.topic
+        ));
+    }
+    if msg.body.is_empty() {
+        return Err("the message body length is zero".to_string());
+    }
+    if msg.body.len() > max_message_size {
+        return Err(format!(
+            "the message body size over max value, MAX: {}",
+            max_message_size
+        ));
+    }
+    Ok(())
+}
+
+impl DefaultMQProducer {
+    /// Java: `DefaultMQProducer#setSendMessageWithVIPChannel`
+    /// → `ClientConfig#setVipChannelEnabled`（`DefaultMQProducer.java:1073-1074`）。
+    ///
+    /// 偏差：单通道进程内传输无 VIP 端口；flag 仅保留做线兼容记录。
+    pub fn set_send_message_with_vip_channel(&self, vip_channel_enabled: bool) {
+        self.vip_channel_enabled
+            .store(vip_channel_enabled, Ordering::SeqCst);
+    }
+
+    /// Java: `ClientConfig#isVipChannelEnabled`（`ClientConfig.java:255`）。
+    pub fn is_vip_channel_enabled(&self) -> bool {
+        self.vip_channel_enabled.load(Ordering::SeqCst)
+    }
+
+    /// 绑定网络 Admin/发送口（D1 MQAdmin 双路径；pull 侧 `bind_broker_api` 同构）。
+    pub fn bind_client_api(&self, api: Arc<MQClientAPIImpl>) {
+        *self.client_api.lock().unwrap() = Some(api);
+    }
+
+    fn bound_client_api(&self) -> Option<Arc<MQClientAPIImpl>> {
+        self.client_api.lock().unwrap().clone()
+    }
+
+    /// Java: `DefaultMQProducer#send(Message, MessageQueue)`
+    ///（`DefaultMQProducer.java:1005-1013`，facade 做 `withNamespace` 前缀重挂）→
+    /// `DefaultMQProducerImpl#send(Message, MessageQueue)`（1030-1054）：
+    /// topic 相等判定（1033-1037）+ `Validators.checkMessage`（1039）+
+    /// `timeout < costTime` 熔断（1042-1044）+ 单次 SYNC `sendKernelImpl`
+    ///（1046-1053，异常直接抛，不包装）。
+    pub fn send_to_queue(
+        &self,
+        msg: &mut Message,
+        mq: &MessageQueue,
+    ) -> Result<SendResult, SendError> {
+        self.send_to_queue_with_timeout(msg, mq, self.send_msg_timeout_ms)
+    }
+
+    /// `send_to_queue` 的 timeout 变体（Java facade 无此重载，Rust 侧扩展；
+    /// 超时口径与 `send_with_selector_timeout` 一致）。
+    pub fn send_to_queue_with_timeout(
+        &self,
+        msg: &mut Message,
+        mq: &MessageQueue,
+        timeout_ms: u64,
+    ) -> Result<SendResult, SendError> {
+        let kernel = self.send_kernel_override.lock().unwrap().clone();
+        Self::single_queue_send_once(
+            &kernel,
+            &self.broker,
+            msg,
+            mq,
+            &self.get_namespace(),
+            self.max_message_size,
+            timeout_ms,
+            now_ms(),
+        )
+    }
+
+    /// Java: `DefaultMQProducer#sendOneway(Message, MessageQueue)`
+    /// → KERNEL ONEWAY `DefaultMQProducerImpl:1116-1130`
+    ///（与 SYNC 单队列同校验，`MQBrokerException` → `MQClientException("unknown exception")`）。
+    pub fn send_to_queue_oneway(
+        &self,
+        msg: &mut Message,
+        mq: &MessageQueue,
+    ) -> Result<(), SendError> {
+        self.send_to_queue_with_timeout(msg, mq, self.send_msg_timeout_ms)
+            .map(|_| ())
+            .map_err(|e| Self::wrap_broker_unknown(e, false))
+    }
+
+    /// Java: `DefaultMQProducerImpl#sendOneway(Message)`（1016-1028）→
+    /// `sendDefaultImpl(msg, ONEWAY, null, sendMsgTimeout)`（`timesTotal = 1`，
+    /// 无重试）+ `MQBrokerException` → `"unknown exception"` 包装。
+    ///
+    /// 进程内形态：经故障策略选首队列后单次内核发送（无回包等待）。
+    /// Remoting 侧按本仓惯例折为单次 `Exhausted`（`attempts = 1`），再做 Broker 包装。
+    pub fn send_oneway(&self, msg: &mut Message) -> Result<(), SendError> {
+        if let Err(reason) = check_message(msg, self.max_message_size) {
+            return Err(SendError::Broker {
+                code: RESPONSE_MESSAGE_ILLEGAL,
+                reason,
+            });
+        }
+        crate::common::message::set_uniq_id(msg);
+        let routing = self.routing_table(&msg.topic.clone());
+        if routing.is_empty() {
+            return Err(SendError::NoRoute {
+                topic: msg.topic.clone(),
+            });
+        }
+        let begin = now_ms();
+        let timeout_ms = self.send_msg_timeout_ms;
+        let mq = match self
+            .fault_strategy
+            .select_one_message_queue(&routing, None, &self.round_robin)
+        {
+            Some(mq) => mq,
+            None => {
+                return Err(SendError::Exhausted {
+                    attempts: 0,
+                    brokers_sent: Vec::new(),
+                    cost_ms: now_ms().saturating_sub(begin),
+                    reason: "no available queue".to_string(),
+                    response_code: None,
+                });
+            }
+        };
+        let cost = now_ms().saturating_sub(begin);
+        if timeout_ms < cost {
+            return Err(SendError::CallTimeout {
+                cost_ms: cost,
+                timeout_ms,
+            });
+        }
+        self.send_kernel_impl(msg, &mq, timeout_ms.saturating_sub(cost))
+            .map(|_| ())
+            .map_err(|e| Self::wrap_broker_unknown(Self::select_kernel_error(e, &mq, begin), false))
+    }
+
+    /// Java: `DefaultMQProducerImpl#send(Message, SendCallback)`
+    ///（DEFAULT ASYNC，505-548）：提交前 `timeout > costTime` 门控（531-545，
+    /// 否则 `onException("DEFAULT ASYNC send call timeout")`），线程内跑
+    /// `sendDefaultImpl(msg, ASYNC, sendCallback, timeout - costTime)`，
+    /// 重试次数取 `retryTimesWhenSendAsyncFailed`（ASYNC 分支 `timesTotal`
+    /// 口径，见 `sendDefaultImpl` L585 注释），异常进 `onException`。
+    /// 线程创建失败同步返回 `Err`（Java `RejectedExecutionException`
+    /// → `MQClientException("executor rejected ")`）。
+    ///
+    /// 偏差：提交前超时此处同步返回 `Err(CallTimeout)`（无 ambient executor
+    /// 可投递）；线程内为快照循环，不读写共享容错表（select-async 同构，
+    /// 见 `default_async_send`）。
+    pub fn send_async(
+        &self,
+        msg: &Message,
+        callback: Arc<dyn super::mq_client_api::SendCallback>,
+    ) -> Result<(), SendError> {
+        self.send_async_with_timeout(msg, callback, self.send_msg_timeout_ms)
+    }
+
+    /// `send_async` 的 timeout 变体（Java `@Deprecated send(msg, sendCallback, timeout)` 口径）。
+    pub fn send_async_with_timeout(
+        &self,
+        msg: &Message,
+        callback: Arc<dyn super::mq_client_api::SendCallback>,
+        timeout_ms: u64,
+    ) -> Result<(), SendError> {
+        let begin = now_ms();
+        let submit_cost = now_ms().saturating_sub(begin);
+        if timeout_ms <= submit_cost {
+            return Err(SendError::CallTimeout {
+                cost_ms: submit_cost,
+                timeout_ms,
+            });
+        }
+        let remain = timeout_ms.saturating_sub(submit_cost);
+        let mut owned = msg.clone();
+        let routing = self.routing_table(&owned.topic.clone());
+        let kernel_override = self.send_kernel_override.lock().unwrap().clone();
+        let broker = self.broker.clone();
+        let retry_async = self.retry_times_when_send_async_failed;
+        let retry_codes = self.retry_response_codes.clone();
+        let max_size = self.max_message_size;
+        std::thread::Builder::new()
+            .name("rmq-default-async".to_string())
+            .spawn(move || {
+                let mapped = Self::default_async_send(
+                    &kernel_override,
+                    &broker,
+                    &mut owned,
+                    &routing,
+                    retry_async,
+                    &retry_codes,
+                    max_size,
+                    remain,
+                    begin,
+                );
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mapped {
+                    Ok(r) => callback.on_success(r),
+                    Err(e) => callback.on_exception(e.to_string()),
+                }));
+            })
+            .map(|_| ())
+            .map_err(|e| SendError::Selector {
+                reason: format!("async sender executor rejected: {}", e),
+            })
+    }
+
+    /// 线程内 plain-async 核心：本地轮询重试循环（`1 + retry_async` 次），
+    /// 白名单 Broker 码与 Remoting 错误重试后耗尽；非白名单 Broker /
+    /// Interrupted 直接返回。超时熔断进 `CallTimeout`（Java ASYNC
+    /// `sendDefaultImpl` L600-604 熔断后抛 `RemotingTooMuchRequestException`
+    /// 再进 `onException` 的等价落点）。
+    fn default_async_send(
+        kernel_override: &Option<SendKernel>,
+        broker: &Arc<crate::broker::in_process::InProcessBroker>,
+        msg: &mut Message,
+        routing: &[MessageQueue],
+        retry_times: u32,
+        retry_codes: &HashSet<i32>,
+        max_message_size: usize,
+        timeout_ms: u64,
+        begin_ms: u64,
+    ) -> Result<SendResult, SendError> {
+        if let Err(reason) = check_message(msg, max_message_size) {
+            return Err(SendError::Broker {
+                code: RESPONSE_MESSAGE_ILLEGAL,
+                reason,
+            });
+        }
+        crate::common::message::set_uniq_id(msg);
+        if routing.is_empty() {
+            return Err(SendError::NoRoute {
+                topic: msg.topic.clone(),
+            });
+        }
+        let mut brokers_sent: Vec<String> = Vec::new();
+        let mut last_error: Option<SendKernelError> = None;
+        let times_total = 1u32.saturating_add(retry_times);
+        for attempt in 0..times_total {
+            let mq = &routing[(attempt as usize) % routing.len()];
+            brokers_sent.push(mq.broker_name.clone());
+            let cost = now_ms().saturating_sub(begin_ms);
+            if timeout_ms < cost {
+                return Err(SendError::CallTimeout {
+                    cost_ms: cost,
+                    timeout_ms,
+                });
+            }
+            match Self::kernel_send_once(
+                kernel_override,
+                broker,
+                msg,
+                mq,
+                timeout_ms.saturating_sub(cost),
+            ) {
+                Ok(result) => return Ok(result),
+                Err(SendKernelError::Broker { code, reason }) => {
+                    if retry_codes.contains(&code) {
+                        last_error = Some(SendKernelError::Broker { code, reason });
+                        continue;
+                    }
+                    return Err(SendError::Broker { code, reason });
+                }
+                Err(e @ SendKernelError::Remoting { .. }) => {
+                    last_error = Some(e);
+                    continue;
+                }
+                Err(SendKernelError::Interrupted { reason }) => {
+                    return Err(SendError::Interrupted { reason });
+                }
+            }
+        }
+        let cost = now_ms().saturating_sub(begin_ms);
+        let response_code = match &last_error {
+            Some(SendKernelError::Broker { code, .. }) => Some(*code),
+            Some(SendKernelError::Remoting {
+                kind: RemotingKind::Connect,
+                ..
+            }) => Some(client_error_code::CONNECT_BROKER_EXCEPTION),
+            Some(SendKernelError::Remoting {
+                kind: RemotingKind::Timeout,
+                ..
+            }) => Some(client_error_code::ACCESS_BROKER_TIMEOUT),
+            Some(SendKernelError::Remoting {
+                kind: RemotingKind::Other,
+                ..
+            }) => Some(client_error_code::BROKER_NOT_EXIST_EXCEPTION),
+            Some(SendKernelError::Interrupted { .. }) | None => None,
+        };
+        Err(SendError::Exhausted {
+            attempts: brokers_sent.len() as u32,
+            brokers_sent,
+            cost_ms: cost,
+            reason: match last_error {
+                Some(e) => e.to_string(),
+                None => "no available queue".to_string(),
+            },
+            response_code,
+        })
+    }
+
+    /// Java: `DefaultMQProducerImpl#send(Message, MessageQueue, SendCallback)`
+    ///（KERNEL ASYNC，1074-1112）：校验 + topic 相等判定后单次 ASYNC
+    /// `sendKernelImpl`（无 `sendDefaultImpl` 式重试），异常进 `onException`
+    ///（Broker 侧按 select-async 口径包 `"unknownn exception"` 双 n 拼写，
+    /// 见 `wrap_broker_unknown`）。
+    pub fn send_to_queue_async(
+        &self,
+        msg: &Message,
+        mq: &MessageQueue,
+        callback: Arc<dyn super::mq_client_api::SendCallback>,
+    ) -> Result<(), SendError> {
+        self.send_to_queue_async_with_timeout(msg, mq, callback, self.send_msg_timeout_ms)
+    }
+
+    /// `send_to_queue_async` 的 timeout 变体（超时扣减口径同 select-async）。
+    pub fn send_to_queue_async_with_timeout(
+        &self,
+        msg: &Message,
+        mq: &MessageQueue,
+        callback: Arc<dyn super::mq_client_api::SendCallback>,
+        timeout_ms: u64,
+    ) -> Result<(), SendError> {
+        let begin = now_ms();
+        let submit_cost = now_ms().saturating_sub(begin);
+        if timeout_ms <= submit_cost {
+            return Err(SendError::CallTimeout {
+                cost_ms: submit_cost,
+                timeout_ms,
+            });
+        }
+        let remain = timeout_ms.saturating_sub(submit_cost);
+        let mut owned = msg.clone();
+        let mq_owned = mq.clone();
+        let namespace = self.get_namespace();
+        let kernel_override = self.send_kernel_override.lock().unwrap().clone();
+        let broker = self.broker.clone();
+        let max_size = self.max_message_size;
+        std::thread::Builder::new()
+            .name("rmq-single-async".to_string())
+            .spawn(move || {
+                let mapped = Self::single_queue_send_once(
+                    &kernel_override,
+                    &broker,
+                    &mut owned,
+                    &mq_owned,
+                    &namespace,
+                    max_size,
+                    remain,
+                    begin,
+                )
+                .map_err(|e| Self::wrap_broker_unknown(e, true));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mapped {
+                    Ok(r) => callback.on_success(r),
+                    Err(e) => callback.on_exception(e.to_string()),
+                }));
+            })
+            .map(|_| ())
+            .map_err(|e| SendError::Selector {
+                reason: format!("async sender executor rejected: {}", e),
+            })
+    }
+
+    /// Shared batch core: sequential single sends over one timeout budget,
+    /// returning the LAST `SendResult`; first failure aborts (fail-fast).
+    ///
+    /// Java: `DefaultMQProducer#send(Collection)`（908-949）+ private
+    /// `batch()`——非空判定、逐条 `checkMessage` + `setUniqID` +
+    /// `withNamespace`（`MessageBatch.generateFromList`），单次 MessageBatch
+    /// encode + 单次内核发送。
+    /// 偏差：进程内无 MessageBatch 线格式（`put_message` 逐条落盘），batch
+    /// 退化为顺序单发（默认路由或指定队列），返回末条结果。
+    fn send_batch_inner(
+        &self,
+        msgs: Vec<Message>,
+        mq: Option<&MessageQueue>,
+        timeout_ms: u64,
+    ) -> Result<SendResult, SendError> {
+        if msgs.is_empty() {
+            return Err(SendError::Broker {
+                code: RESPONSE_MESSAGE_ILLEGAL,
+                reason: "the messages is empty".to_string(),
+            });
+        }
+        let begin = now_ms();
+        let mut last: Option<SendResult> = None;
+        for mut m in msgs {
+            let cost = now_ms().saturating_sub(begin);
+            if timeout_ms < cost {
+                return Err(SendError::CallTimeout {
+                    cost_ms: cost,
+                    timeout_ms,
+                });
+            }
+            let remain = timeout_ms.saturating_sub(cost);
+            let r = match mq {
+                Some(q) => self.send_to_queue_with_timeout(&mut m, q, remain),
+                None => self.send_default_impl_with_retries(
+                    &mut m,
+                    remain,
+                    self.retry_times_when_send_failed,
+                ),
+            }?;
+            last = Some(r);
+        }
+        last.ok_or_else(|| SendError::Exhausted {
+            attempts: 0,
+            brokers_sent: Vec::new(),
+            cost_ms: now_ms().saturating_sub(begin),
+            reason: "the messages is empty".to_string(),
+            response_code: None,
+        })
+    }
+
+    /// Java: `DefaultMQProducer#send(Collection<Message>)`（`DefaultMQProducer.java:908-913`）。
+    pub fn send_batch(&self, msgs: Vec<Message>) -> Result<SendResult, SendError> {
+        self.send_batch_with_timeout(msgs, self.send_msg_timeout_ms)
+    }
+
+    /// `send_batch` 的 timeout 变体（Java facade 无此重载，Rust 侧扩展）。
+    pub fn send_batch_with_timeout(
+        &self,
+        msgs: Vec<Message>,
+        timeout_ms: u64,
+    ) -> Result<SendResult, SendError> {
+        self.send_batch_inner(msgs, None, timeout_ms)
+    }
+
+    /// Java: `DefaultMQProducer#send(Collection<Message>, MessageQueue)`（914-919）。
+    pub fn send_batch_to_queue(
+        &self,
+        msgs: Vec<Message>,
+        mq: &MessageQueue,
+    ) -> Result<SendResult, SendError> {
+        self.send_batch_to_queue_with_timeout(msgs, mq, self.send_msg_timeout_ms)
+    }
+
+    /// `send_batch_to_queue` 的 timeout 变体（Java facade 无此重载，Rust 侧扩展）。
+    pub fn send_batch_to_queue_with_timeout(
+        &self,
+        msgs: Vec<Message>,
+        mq: &MessageQueue,
+        timeout_ms: u64,
+    ) -> Result<SendResult, SendError> {
+        self.send_batch_inner(msgs, Some(mq), timeout_ms)
+    }
+
+    /// Batch-async thread core (snapshot-only; `&self` never crosses the thread
+    /// boundary). Default path reuses `default_async_send` per message (async
+    /// retry knob honored); queue path reuses `single_queue_send_once` once per
+    /// message (KERNEL ASYNC single-shot, no retry).
+    fn batch_async_send(
+        kernel_override: &Option<SendKernel>,
+        broker: &Arc<crate::broker::in_process::InProcessBroker>,
+        msgs: Vec<Message>,
+        mq: Option<MessageQueue>,
+        namespace: &str,
+        routing: &[MessageQueue],
+        retry_async: u32,
+        retry_codes: &HashSet<i32>,
+        max_size: usize,
+        timeout_ms: u64,
+        begin_ms: u64,
+    ) -> Result<SendResult, SendError> {
+        if msgs.is_empty() {
+            return Err(SendError::Broker {
+                code: RESPONSE_MESSAGE_ILLEGAL,
+                reason: "the messages is empty".to_string(),
+            });
+        }
+        let mut last: Option<SendResult> = None;
+        for mut m in msgs {
+            let cost = now_ms().saturating_sub(begin_ms);
+            if timeout_ms < cost {
+                return Err(SendError::CallTimeout {
+                    cost_ms: cost,
+                    timeout_ms,
+                });
+            }
+            let remain = timeout_ms.saturating_sub(cost);
+            let r = match &mq {
+                Some(q) => Self::single_queue_send_once(
+                    kernel_override,
+                    broker,
+                    &mut m,
+                    q,
+                    namespace,
+                    max_size,
+                    remain,
+                    begin_ms,
+                ),
+                None => Self::default_async_send(
+                    kernel_override,
+                    broker,
+                    &mut m,
+                    routing,
+                    retry_async,
+                    retry_codes,
+                    max_size,
+                    remain,
+                    begin_ms,
+                ),
+            }?;
+            // SYNC-path `retryAnotherBrokerWhenNotStoreOK` has no async
+            // counterpart in Java (`sendDefaultImpl` ASYNC L615-619 still
+            // applies it; non-SEND_OK results flow to `onSuccess` as-is here,
+            // matching the wire result Java would deliver).
+            last = Some(r);
+        }
+        last.ok_or_else(|| SendError::Exhausted {
+            attempts: 0,
+            brokers_sent: Vec::new(),
+            cost_ms: now_ms().saturating_sub(begin_ms),
+            reason: "the messages is empty".to_string(),
+            response_code: None,
+        })
+    }
+
+    /// Spawn helper for the four batch-async variants.
+    fn spawn_batch_async(
+        &self,
+        msgs: Vec<Message>,
+        mq: Option<MessageQueue>,
+        callback: Arc<dyn super::mq_client_api::SendCallback>,
+        timeout_ms: u64,
+    ) -> Result<(), SendError> {
+        let begin = now_ms();
+        let submit_cost = now_ms().saturating_sub(begin);
+        if timeout_ms <= submit_cost {
+            return Err(SendError::CallTimeout {
+                cost_ms: submit_cost,
+                timeout_ms,
+            });
+        }
+        let remain = timeout_ms.saturating_sub(submit_cost);
+        let namespace = self.get_namespace();
+        let routing = match &mq {
+            Some(_) => Vec::new(),
+            None => self.routing_table(
+                &msgs
+                    .first()
+                    .map(|m| m.topic.clone())
+                    .unwrap_or_default(),
+            ),
+        };
+        let kernel_override = self.send_kernel_override.lock().unwrap().clone();
+        let broker = self.broker.clone();
+        let retry_async = self.retry_times_when_send_async_failed;
+        let retry_codes = self.retry_response_codes.clone();
+        let max_size = self.max_message_size;
+        std::thread::Builder::new()
+            .name("rmq-batch-async".to_string())
+            .spawn(move || {
+                let mapped = Self::batch_async_send(
+                    &kernel_override,
+                    &broker,
+                    msgs,
+                    mq,
+                    &namespace,
+                    &routing,
+                    retry_async,
+                    &retry_codes,
+                    max_size,
+                    remain,
+                    begin,
+                );
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mapped {
+                    Ok(r) => callback.on_success(r),
+                    Err(e) => callback.on_exception(e.to_string()),
+                }));
+            })
+            .map(|_| ())
+            .map_err(|e| SendError::Selector {
+                reason: format!("async sender executor rejected: {}", e),
+            })
+    }
+
+    /// Java: `DefaultMQProducer#send(Collection, SendCallback)`（920-925）。
+    pub fn send_batch_async(
+        &self,
+        msgs: Vec<Message>,
+        callback: Arc<dyn super::mq_client_api::SendCallback>,
+    ) -> Result<(), SendError> {
+        self.spawn_batch_async(msgs, None, callback, self.send_msg_timeout_ms)
+    }
+
+    /// `send_batch_async` 的 timeout 变体（Java facade 无此重载，Rust 侧扩展）。
+    pub fn send_batch_async_with_timeout(
+        &self,
+        msgs: Vec<Message>,
+        callback: Arc<dyn super::mq_client_api::SendCallback>,
+        timeout_ms: u64,
+    ) -> Result<(), SendError> {
+        self.spawn_batch_async(msgs, None, callback, timeout_ms)
+    }
+
+    /// Java: `DefaultMQProducer#send(Collection, MessageQueue, SendCallback)`（926-931）。
+    pub fn send_batch_to_queue_async(
+        &self,
+        msgs: Vec<Message>,
+        mq: &MessageQueue,
+        callback: Arc<dyn super::mq_client_api::SendCallback>,
+    ) -> Result<(), SendError> {
+        self.spawn_batch_async(msgs, Some(mq.clone()), callback, self.send_msg_timeout_ms)
+    }
+
+    /// `send_batch_to_queue_async` 的 timeout 变体（Java facade 无此重载，Rust 侧扩展）。
+    pub fn send_batch_to_queue_async_with_timeout(
+        &self,
+        msgs: Vec<Message>,
+        mq: &MessageQueue,
+        callback: Arc<dyn super::mq_client_api::SendCallback>,
+        timeout_ms: u64,
+    ) -> Result<(), SendError> {
+        self.spawn_batch_async(msgs, Some(mq.clone()), callback, timeout_ms)
+    }
+
+    // ------------------------------------------------------------------
+    // D1 MQAdmin facade（port item 4）：绑定 api 时走网络传输，否则进程内回退。
+    // ------------------------------------------------------------------
+
+    /// Java: `DefaultMQProducerImpl#fetchPublishMessageQueues`（460-462）→
+    /// `MQAdminImpl#fetchPublishMessageQueues`（138-162）→
+    /// `MQClientInstance#topicRouteData2TopicPublishInfo`（160-204）+
+    /// `parsePublishMessageQueues`（150-162）。
+    /// 路由转换：`orderTopicConf` 非空走 order 分支（`broker:nums;` 展开）；
+    /// 否则 `QueueData` 需 `PermName.isWriteable`（:179）+ 对应 `BrokerData`
+    /// 存在且含 `MASTER_ID`（:192）才按 `writeQueueNums`（:196）展开；
+    /// 最后 `parsePublishMessageQueues` 对每队列做
+    /// `withoutNamespace(topic, namespace)` 剥离。绑定 api 时查 NameServer；
+    /// 否则返回本地路由表（空表 → `Err`，无路由口径）。
+    pub fn fetch_publish_message_queues(
+        &self,
+        topic: &str,
+    ) -> Result<Vec<MessageQueue>, String> {
+        if let Some(api) = self.bound_client_api() {
+            let route = api
+                .get_topic_route_info_from_name_server(topic, false)?
+                .ok_or_else(|| format!("no route info of topic: {}", topic))?;
+            let out = Self::topic_route_to_publish(&route, topic, &self.get_namespace());
+            if out.is_empty() {
+                return Err(format!("no route info of topic: {}", topic));
+            }
+            return Ok(out);
+        }
+        let routing = self.routing_table(topic);
+        if routing.is_empty() {
+            return Err(format!("no route info of topic: {}", topic));
+        }
+        Ok(routing)
+    }
+
+    /// Java: `MQClientInstance#topicRouteData2TopicPublishInfo(topic, route)`
+    /// （160-204）+ `MQAdminImpl#parsePublishMessageQueues`（150-162）的
+    /// 纯函数形态：路由 → 可发布队列（topic 已做命名空间剥离）。
+    fn topic_route_to_publish(
+        route: &crate::namesrv::route::TopicRouteData,
+        topic: &str,
+        namespace: &str,
+    ) -> Vec<MessageQueue> {
+        // Java :163 order 分支：orderTopicConf 非空（`length() > 0`）时
+        // 按 `broker:nums;` 展开，不看 QueueData/BrokerData。
+        if let Some(conf) = route.order_topic_conf.as_ref() {
+            if !conf.is_empty() {
+                let mut out = Vec::new();
+                for broker in conf.split(';') {
+                    if broker.is_empty() {
+                        continue;
+                    }
+                    let mut item = broker.splitn(2, ':');
+                    let (name, nums) = match (item.next(), item.next()) {
+                        (Some(n), Some(q)) => (n, q),
+                        _ => continue,
+                    };
+                    let nums: i32 = nums.parse().unwrap_or(0);
+                    for i in 0..nums {
+                        out.push(MessageQueue {
+                            topic: without_namespace(topic, namespace),
+                            broker_name: name.to_string(),
+                            queue_id: i,
+                        });
+                    }
+                }
+                return out;
+            }
+        }
+        // Java :176-202 非 order 分支：QueueData 按 brokerName 排序
+        //（`Collections.sort(qds)`），`PermName.isWriteable`（:179），
+        // 对应 BrokerData 存在（:184-189）且含 MASTER_ID（:192），
+        // 按 writeQueueNums 展开（:196）。
+        let mut qds = route.queue_datas.clone();
+        qds.sort_by(|a, b| a.broker_name.cmp(&b.broker_name));
+        let mut out = Vec::new();
+        for qd in &qds {
+            if !crate::common::perm_name::is_writable(qd.perm) {
+                continue;
+            }
+            let broker = route
+                .broker_datas
+                .iter()
+                .find(|bd| bd.broker_name == qd.broker_name);
+            let broker = match broker {
+                Some(b) => b,
+                None => continue,
+            };
+            if !broker
+                .broker_addrs
+                .contains_key(&crate::common::mix_all::MASTER_ID)
+            {
+                continue;
+            }
+            for i in 0..qd.write_queue_nums {
+                // Java `parsePublishMessageQueues:150-162`：每队列
+                // `withoutNamespace(queue.getTopic(), namespace)`。
+                out.push(MessageQueue {
+                    topic: without_namespace(topic, namespace),
+                    broker_name: qd.broker_name.clone(),
+                    queue_id: i,
+                });
+            }
+        }
+        out
+    }
+
+    /// Java: `DefaultMQProducerImpl#createTopic`（439-448）→
+    /// `MQAdminImpl#createTopic`（78-136）：`checkTopic` 校验后
+    /// `createTopic(key, newTopic, queueNum, queueNum, PERM_READ|PERM_WRITE,
+    /// SINGLE_TAG, topicSysFlag, order=false)`。
+    /// 未绑定 api 时仅做校验（进程内 broker 建 topic 是 put 侧自发的）。
+    pub fn create_topic(
+        &self,
+        key: &str,
+        new_topic: &str,
+        queue_num: i32,
+    ) -> Result<(), String> {
+        self.create_topic_with_sys_flag(key, new_topic, queue_num, 0)
+    }
+
+    /// `create_topic` 的 topicSysFlag 变体（Java:444-448 同名重载）。
+    /// Java:444-446 先 `Validators.checkTopic` 再 `Validators.isSystemTopic`
+    ///（`Validators.java:122-127` → `TopicValidator.isSystemTopic`：
+    /// TBW102 / SCHEDULE_TOPIC_XXXX / BenchmarkTest / RMQ_SYS_TRANS_HALF_TOPIC /
+    /// RMQ_SYS_TRACE_TOPIC / RMQ_SYS_TRANS_OP_HALF_TOPIC /
+    /// TRANS_CHECK_MAX_TIME_TOPIC / SELF_TEST_TOPIC / OFFSET_MOVED_EVENT +
+    /// `rmq_sys_` 前缀）；系统 topic 直接 `Err`，不发网络请求。
+    pub fn create_topic_with_sys_flag(
+        &self,
+        key: &str,
+        new_topic: &str,
+        queue_num: i32,
+        topic_sys_flag: i32,
+    ) -> Result<(), String> {
+        check_topic(new_topic)?;
+        if crate::common::topic_validator::is_system_topic(new_topic) {
+            return Err(format!(
+                "The topic[{}] is conflict with system topic.",
+                new_topic
+            ));
+        }
+        if let Some(api) = self.bound_client_api() {
+            // Java: `TopicConfig(queueNum, queueNum, PERM_READ|PERM_WRITE=6)` +
+            // `TopicFilterType.SINGLE_TAG` + `order=false`.
+            return api.create_topic(
+                new_topic,
+                key,
+                queue_num,
+                queue_num,
+                6,
+                "SINGLE_TAG",
+                topic_sys_flag,
+                false,
+            );
+        }
+        Ok(())
+    }
+
+    /// Java: `DefaultMQProducerImpl#searchOffset`（465-467）→
+    /// `MQAdminImpl#searchOffset`（184-201）。未绑定时回退为 max offset
+    ///（进程内 store 无时间戳索引；见偏差注记）。
+    pub fn search_offset(&self, mq: &MessageQueue, timestamp: i64) -> Result<i64, String> {
+        if let Some(api) = self.bound_client_api() {
+            return api.search_offset_by_timestamp(&mq.topic, mq.queue_id, timestamp);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_max_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `DefaultMQProducerImpl#maxOffset`（470-472）→
+    /// `MQAdminImpl#maxOffset`（203-219）。未绑定时读进程内 store。
+    pub fn max_offset(&self, mq: &MessageQueue) -> Result<i64, String> {
+        if let Some(api) = self.bound_client_api() {
+            return api.get_max_offset(&mq.topic, mq.queue_id);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_max_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `DefaultMQProducerImpl#minOffset`（475-477）→
+    /// `MQAdminImpl#minOffset`（221-237）。未绑定时读进程内 store。
+    pub fn min_offset(&self, mq: &MessageQueue) -> Result<i64, String> {
+        if let Some(api) = self.bound_client_api() {
+            return api.get_min_offset(&mq.topic, mq.queue_id);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_min_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `DefaultMQProducerImpl#earliestMsgStoreTime`（480-482）→
+    /// `MQAdminImpl#earliestMsgStoreTime`（239-256）。
+    /// 未绑定时 `Err`（进程内 store 无 store-time 索引，无回退口径）。
+    pub fn earliest_msg_store_time(&self, mq: &MessageQueue) -> Result<i64, String> {
+        match self.bound_client_api() {
+            Some(api) => api.get_earliest_msg_storetime(&mq.topic, mq.queue_id),
+            None => Err("no client api bound: earliest message store time needs a broker query".to_string()),
+        }
+    }
+
+    /// Java: `DefaultMQProducerImpl#viewMessage`（485-489）→
+    /// `MQAdminImpl#viewMessage`（258-269）：`MessageDecoder.decodeMessageId`
+    /// 取物理偏移再 `viewMessage(offset)`。未绑定时 `Err`。
+    pub fn view_message(&self, msg_id: &str) -> Result<MessageExt, String> {
+        let api = self.bound_client_api().ok_or_else(|| {
+            "no client api bound: view message needs a broker query".to_string()
+        })?;
+        let decoded = MessageDecoder::decode_message_id(msg_id)?;
+        api.view_message(decoded.offset)
+    }
+
+    /// Java: `DefaultMQProducerImpl#queryMessage`（492-495）→
+    /// `MQAdminImpl#queryMessage`（271-283+）：`isUniqueKey=false`。
+    /// 未绑定时 `Err`；绑定时返回 `QueryMessageResponseBody` 原始 JSON 体。
+    pub fn query_message(
+        &self,
+        topic: &str,
+        key: &str,
+        max_num: i32,
+        begin_timestamp: i64,
+        end_timestamp: i64,
+    ) -> Result<Vec<u8>, String> {
+        match self.bound_client_api() {
+            Some(api) => api.query_message_by_key(
+                topic,
+                key,
+                max_num,
+                begin_timestamp,
+                end_timestamp,
+                false,
+            ),
+            None => Err("no client api bound: query message needs a broker query".to_string()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave D1 —— machine-room / random selectors（port item 10）
+// ---------------------------------------------------------------------------
+
+/// Java: `SelectMessageQueueByMachineRoom`
+///（`selector/SelectMessageQueueByMachineRoom.java:25-42`）。
+///
+/// 原文 `select` 直接 `return null`（机房亲和在该 tag 未实现，外层转
+/// `MQClientException("select message queue return null.")`）；此处等价返回 `None`。
+pub struct SelectMessageQueueByMachineRoom {
+    consumer_idcs: HashSet<String>,
+}
+
+impl SelectMessageQueueByMachineRoom {
+    pub fn new(consumer_idcs: HashSet<String>) -> Self {
+        Self { consumer_idcs }
+    }
+
+    /// Java: `getConsumeridcs`。
+    pub fn get_consumer_idcs(&self) -> &HashSet<String> {
+        &self.consumer_idcs
+    }
+
+    /// Java: `setConsumeridcs`。
+    pub fn set_consumer_idcs(&mut self, consumer_idcs: HashSet<String>) {
+        self.consumer_idcs = consumer_idcs;
+    }
+}
+
+impl MessageQueueSelector for SelectMessageQueueByMachineRoom {
+    fn select(&self, _mqs: &[MessageQueue], _msg: &Message, _arg: &str) -> Option<MessageQueue> {
+        None
+    }
+}
+
+/// Java: `SelectMessageQueueByRandom`
+///（`selector/SelectMessageQueueByRandom.java:25-33`）：
+/// 实例 PRNG 按 `System.currentTimeMillis()` 做种，
+/// `select` 取 `random.nextInt(mqs.size())`。
+///
+/// 此处以 `AtomicU64` 做种 + LCG 推进（std-only 无 `Random`）；
+/// 空表返回 `None`（Java 侧 `nextInt(0)` 抛错，外层统一转 `MQClientException`）。
+pub struct SelectMessageQueueByRandom {
+    seed: AtomicU64,
+}
+
+impl SelectMessageQueueByRandom {
+    pub fn new() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        Self {
+            seed: AtomicU64::new(nanos | 1),
+        }
+    }
+
+    fn next_u64(&self) -> u64 {
+        // LCG（`PCG` 常数系；`&self` 可重入，`AtomicU64` CAS 推进）。
+        let mut current = self.seed.load(Ordering::Relaxed);
+        loop {
+            let next = current
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F);
+            match self.seed.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Default for SelectMessageQueueByRandom {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MessageQueueSelector for SelectMessageQueueByRandom {
+    fn select(&self, mqs: &[MessageQueue], _msg: &Message, _arg: &str) -> Option<MessageQueue> {
+        if mqs.is_empty() {
+            return None;
+        }
+        Some(mqs[(self.next_u64() % mqs.len() as u64) as usize].clone())
+    }
+}
+// ---------------------------------------------------------------------------
+impl DefaultMQProducer {
+
 // 事务发送 —— 对齐 `DefaultMQProducerImpl#sendMessageInTransaction` / `endTransaction`
 // （`DefaultMQProducerImpl-tx.java:1248-1328 / :1338-1375`）
 // ---------------------------------------------------------------------------
@@ -1493,33 +2621,115 @@ impl MessageQueueSelector for SelectMessageQueueByHash {
 }
 
 // ---------------------------------------------------------------------------
-// 命名空间 —— `NamespaceUtil#withNamespace / withoutNamespace` 口径
+// 命名空间 —— `NamespaceUtil#wrapNamespace / withoutNamespace` 口径
+// （`NamespaceUtil.java:43-104`；`isSystemResource` 见同文件 :122-130）
 // ---------------------------------------------------------------------------
 
-/// 非空命名空间且 topic 未带 `namespace%` 前缀时拼接；已带则原样返回。
+/// Java: `NamespaceUtil#isRetryTopic`（:133-135）。
+fn is_retry_topic(resource: &str) -> bool {
+    !resource.is_empty()
+        && resource.starts_with(crate::common::mix_all::RETRY_GROUP_TOPIC_PREFIX)
+}
+
+/// Java: `NamespaceUtil#isDLQTopic`（:137-139）。
+fn is_dlq_topic(resource: &str) -> bool {
+    !resource.is_empty()
+        && resource.starts_with(crate::common::mix_all::DLQ_GROUP_TOPIC_PREFIX)
+}
+
+/// Java: `NamespaceUtil#withOutRetryAndDLQ`（:143-156）。
+fn without_retry_and_dlq(original: &str) -> &str {
+    if original.is_empty() {
+        return "";
+    }
+    if is_retry_topic(original) {
+        return &original[crate::common::mix_all::RETRY_GROUP_TOPIC_PREFIX.len()..];
+    }
+    if is_dlq_topic(original) {
+        return &original[crate::common::mix_all::DLQ_GROUP_TOPIC_PREFIX.len()..];
+    }
+    original
+}
+
+/// Java: `NamespaceUtil#isSystemResource`（:122-130）——
+/// `TopicValidator.isSystemTopic(resource) || MixAll.isSysConsumerGroup(resource)`。
+fn is_system_resource(resource: &str) -> bool {
+    if resource.is_empty() {
+        return false;
+    }
+    crate::common::topic_validator::is_system_topic(resource)
+        || crate::common::mix_all::is_sys_consumer_group(resource)
+}
+
+/// Java: `NamespaceUtil#isAlreadyWithNamespace`（:106-114）。
+pub fn is_already_with_namespace(resource: &str, namespace: &str) -> bool {
+    if namespace.is_empty() || resource.is_empty() || is_system_resource(resource) {
+        return false;
+    }
+    let stripped = without_retry_and_dlq(resource);
+    stripped.starts_with(&format!("{}%", namespace))
+}
+
+/// Java: `NamespaceUtil#wrapNamespace(namespace, resource)`（:84-104）——
+/// 任一为空 → 原样；系统资源或已带命名空间 → 原样（:89）；
+/// 否则 RETRY/DLQ 前缀（:93-104：`withOutRetryAndDLQ` 后重挂，
+/// `%RETRY%g` → `%RETRY%ns%g` 而非 `ns%%RETRY%g`）。
 pub fn with_namespace(topic: &str, namespace: &str) -> String {
     if namespace.is_empty() || topic.is_empty() {
         return topic.to_string();
     }
-    let prefix = format!("{}%", namespace);
-    if topic == namespace || topic.starts_with(&prefix) {
-        topic.to_string()
-    } else {
-        format!("{}{}", prefix, topic)
+    if is_system_resource(topic) || is_already_with_namespace(topic, namespace) {
+        return topic.to_string();
+    }
+    let stripped = without_retry_and_dlq(topic);
+    let mut out = String::new();
+    if is_retry_topic(topic) {
+        out.push_str(crate::common::mix_all::RETRY_GROUP_TOPIC_PREFIX);
+    }
+    if is_dlq_topic(topic) {
+        out.push_str(crate::common::mix_all::DLQ_GROUP_TOPIC_PREFIX);
+    }
+    out.push_str(namespace);
+    out.push('%');
+    out.push_str(stripped);
+    out
+}
+
+/// Java: `NamespaceUtil#withoutNamespace(resource)`（:43-66）——
+/// 空或系统资源 → 原样（:45）；否则 RETRY/DLQ 前缀保留后剥离首个 `%` 前段。
+pub fn without_namespace_single(resource: &str) -> String {
+    if resource.is_empty() || is_system_resource(resource) {
+        return resource.to_string();
+    }
+    let mut out = String::new();
+    if is_retry_topic(resource) {
+        out.push_str(crate::common::mix_all::RETRY_GROUP_TOPIC_PREFIX);
+    }
+    if is_dlq_topic(resource) {
+        out.push_str(crate::common::mix_all::DLQ_GROUP_TOPIC_PREFIX);
+    }
+    let stripped = without_retry_and_dlq(resource);
+    match stripped.find('%') {
+        Some(idx) if idx > 0 => {
+            out.push_str(&stripped[idx + 1..]);
+            out
+        }
+        _ => resource.to_string(),
     }
 }
 
-/// 仅当 topic 形如 `namespace%xxx`（前缀精确等于命名空间）时剥离，否则原样返回；
-/// 命名空间或 topic 为空时直接返回 topic。
+/// Java: `NamespaceUtil#withoutNamespace(resource, namespace)`（:76-89）——
+/// 任一为空 → 原样；`withOutRetryAndDLQ` 后以 `namespace%` 开头才剥离
+///（否则原样，即命名空间不匹配不碰）；剥离走单参口径。
 pub fn without_namespace(topic: &str, namespace: &str) -> String {
-    if namespace.is_empty() || topic.is_empty() {
+    if topic.is_empty() || namespace.is_empty() {
         return topic.to_string();
     }
-    let prefix = format!("{}%", namespace);
-    match topic.strip_prefix(&prefix) {
-        Some(rest) => rest.to_string(),
-        None => topic.to_string(),
+    let stripped = without_retry_and_dlq(topic);
+    if stripped.starts_with(&format!("{}%", namespace)) {
+        return without_namespace_single(topic);
     }
+    topic.to_string()
 }
 
 /// 选择阶段（SYNC / ASYNC / ONEWAY 共用；Java `sendSelectImpl` 的 L1152-1175 段）。
@@ -1531,8 +2741,9 @@ pub fn without_namespace(topic: &str, namespace: &str) -> String {
 /// - 选择器返回 `None` → `Selector("select message queue return null.")`（L1171-1175）；
 /// - 成功返回 `(用户态 topic, 命名空间重挂后的目标队列, 剩余超时)`
 ///   （L1162 `queueWithNamespace` + L1172 `timeout - costTime`）；
-/// - 偏差：`makeSureStateOK / Validators.checkMessage / parsePublishMessageQueues`
-///   在本仓无对应（无启停门禁、消息校验层与读写队列区分），与 `send_default_impl` 同口径省略。
+/// - 偏差：`makeSureStateOK` 在本仓无对应（无启停门禁）；
+///   `Validators.checkMessage` 由 `send_with_selector_timeout` 在路由前执行
+///  （Java `sendSelectImpl:1148` 口径），`select_route` 本体不再重复校验。
 fn select_route(
     routing: &[MessageQueue],
     msg: &Message,
@@ -3715,4 +4926,669 @@ mod request_reply_tests {
 
     // 事务发送面单测 —— 见 `mod tests` 尾部（与发送面同模块；
     // `request_reply_tests` 仅覆盖 request-reply）。
+    // ================= Wave D1 facade tests =================
+
+    use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
+    use crate::remoting::net::{ProcessorFn, RemotingServer};
+
+    struct CapCallback {
+        ok: Mutex<Vec<SendResult>>,
+        err: Mutex<Vec<String>>,
+    }
+
+    impl crate::client::mq_client_api::SendCallback for CapCallback {
+        fn on_success(&self, r: SendResult) {
+            self.ok.lock().unwrap().push(r);
+        }
+        fn on_exception(&self, e: String) {
+            self.err.lock().unwrap().push(e);
+        }
+    }
+
+    impl CapCallback {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                ok: Mutex::new(Vec::new()),
+                err: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    fn wait_until(desc: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !cond() {
+            if std::time::Instant::now() > deadline {
+                panic!("timeout waiting: {}", desc);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// fake TCP server: per-code handlers + captured request frames.
+    fn spawn_admin_fake(
+        handlers: Vec<(RequestCode, ProcessorFn)>,
+    ) -> (String, Arc<Mutex<Vec<RemotingCommand>>>) {
+        let captured: Arc<Mutex<Vec<RemotingCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let server = Arc::new(RemotingServer::bind("127.0.0.1:0").unwrap());
+        let addr = server.local_addr().unwrap().to_string();
+        for (code, h) in handlers {
+            let cloned = Arc::clone(&captured);
+            server.register_processor(
+                code,
+                Arc::new(move |cmd: &RemotingCommand| {
+                    cloned.lock().unwrap().push(cmd.clone());
+                    h(cmd)
+                }),
+            );
+        }
+        std::thread::spawn(move || {
+            server.run();
+        });
+        (addr, captured)
+    }
+
+    fn ok_resp(cmd: &RemotingCommand) -> RemotingCommand {
+        RemotingCommand::create_response(ResponseCode::Success, cmd.opaque)
+    }
+
+    /// D1 validators: group/topic/message checks mirror Validators.java messages.
+    #[test]
+    fn d1_validators_group_topic_message() {
+        assert!(check_group("PG").is_ok());
+        assert!(check_group("  ").is_err());
+        assert!(check_group(&"g".repeat(256)).is_err());
+        assert!(check_group("bad topic!").is_err());
+        assert!(check_topic("T_%|aZ-09").is_ok());
+        assert!(check_topic("").is_err());
+        assert!(check_topic("has space").is_err());
+        assert!(check_topic(&"t".repeat(128)).is_err());
+        let mut m = Message::new("tp", None, None, b"x".to_vec());
+        assert!(check_message(&m, 1024 * 1024 * 4).is_ok());
+        m.body.clear();
+        assert!(check_message(&m, 1024 * 1024 * 4).is_err());
+        m.body = vec![0u8; 5];
+        assert!(check_message(&m, 4).is_err());
+        let forbidden = Message::new("SCHEDULE_TOPIC_XXXX", None, None, b"x".to_vec());
+        assert!(check_message(&forbidden, 1024 * 1024 * 4).is_err());
+        let blank = Message::new("", None, None, b"x".to_vec());
+        assert!(check_message(&blank, 1024 * 1024 * 4).is_err());
+    }
+
+    /// D1 knobs: defaults match DefaultMQProducer.java + ClientConfig.java:59.
+    #[test]
+    fn d1_producer_knob_defaults() {
+        let (p, dir) = test_producer("d1_knob", 1);
+        assert_eq!(p.retry_times_when_send_async_failed, 2);
+        assert_eq!(p.compress_msg_body_over_howmuch, 4 * 1024);
+        assert_eq!(p.max_message_size, 1024 * 1024 * 4);
+        assert_eq!(p.default_topic_queue_nums, 4);
+        assert!(!p.is_vip_channel_enabled());
+        p.set_send_message_with_vip_channel(true);
+        assert!(p.is_vip_channel_enabled());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D1 single-queue sync: routes to the given queue; topic mismatch errors.
+    #[test]
+    fn d1_send_to_queue_sync_and_mismatch() {
+        let (p, dir) = test_producer("d1_single", 2);
+        let mq = MessageQueue {
+            topic: "tp-d1".to_string(),
+            broker_name: IN_PROCESS_BROKER_NAME.to_string(),
+            queue_id: 1,
+        };
+        let mut m = Message::new("tp-d1", None, None, b"q1".to_vec());
+        let r = p.send_to_queue(&mut m, &mq).expect("single-queue send");
+        assert_eq!(r.message_queue_id, 1);
+        assert_eq!(r.message_queue_topic, "tp-d1");
+        let mut bad = Message::new("other", None, None, b"x".to_vec());
+        let e = p.send_to_queue(&mut bad, &mq).unwrap_err();
+        assert!(
+            matches!(e, SendError::Broker { code: 13, .. }),
+            "actual: {}",
+            e
+        );
+        let mut empty = Message::new("tp-d1", None, None, Vec::new());
+        assert!(matches!(
+            p.send_to_queue(&mut empty, &mq).unwrap_err(),
+            SendError::Broker { code: 13, .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D1 single-queue oneway ok + Broker-error "unknown exception" wrap.
+    #[test]
+    fn d1_single_queue_oneway_wrap() {
+        let (p, dir) = test_producer("d1_1way", 1);
+        let mq = MessageQueue {
+            topic: "tp-1w".to_string(),
+            broker_name: IN_PROCESS_BROKER_NAME.to_string(),
+            queue_id: 0,
+        };
+        let mut m = Message::new("tp-1w", None, None, b"1w".to_vec());
+        p.send_to_queue_oneway(&mut m, &mq).expect("oneway ok");
+        p.set_send_kernel(Some(Arc::new(|_, _, _| {
+            Err(SendKernelError::Broker {
+                code: 1,
+                reason: "boom".to_string(),
+            })
+        })));
+        let mut m2 = Message::new("tp-1w", None, None, b"1w".to_vec());
+        let e = p.send_to_queue_oneway(&mut m2, &mq).unwrap_err();
+        match e {
+            SendError::Broker { code, reason } => {
+                assert_eq!(code, 1);
+                assert!(reason.starts_with("unknown exception"), "actual: {}", reason);
+            }
+            other => panic!("unexpected: {}", other),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D1 plain oneway: ok path persists; Broker error wraps "unknown exception".
+    #[test]
+    fn d1_plain_oneway_ok_and_wrap() {
+        let (p, dir) = test_producer("d1_ow", 1);
+        let mut m = Message::new("tp-ow", None, None, b"ow".to_vec());
+        p.send_oneway(&mut m).expect("oneway ok");
+        p.set_send_kernel(Some(Arc::new(|_, _, _| {
+            Err(SendKernelError::Broker {
+                code: 16,
+                reason: "denied".to_string(),
+            })
+        })));
+        let mut m2 = Message::new("tp-ow", None, None, b"ow".to_vec());
+        let e = p.send_oneway(&mut m2).unwrap_err();
+        match e {
+            SendError::Broker { code, reason } => {
+                assert_eq!(code, 16);
+                assert!(reason.starts_with("unknown exception"), "actual: {}", reason);
+            }
+            other => panic!("unexpected: {}", other),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D1 plain async: success callback + pre-submit timeout sync error.
+    #[test]
+    fn d1_plain_async_success_and_pretimeout() {
+        let (p, dir) = test_producer("d1_async", 2);
+        let cb = CapCallback::new();
+        let m = Message::new("tp-asy", None, None, b"a".to_vec());
+        p.send_async(&m, cb.clone()).expect("submit ok");
+        wait_until("async success", || !cb.ok.lock().unwrap().is_empty());
+        assert_eq!(cb.ok.lock().unwrap()[0].message_queue_topic, "tp-asy");
+        let cb2 = CapCallback::new();
+        let m2 = Message::new("tp-asy", None, None, b"a".to_vec());
+        let e = p.send_async_with_timeout(&m2, cb2, 0).unwrap_err();
+        assert!(matches!(e, SendError::CallTimeout { .. }), "actual: {}", e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D1 async retry knob: Remoting-failing kernel is attempted 1+retry_async times.
+    #[test]
+    fn d1_plain_async_retry_counts() {
+        let (mut p, dir) = test_producer("d1_aretry", 2);
+        p.retry_times_when_send_async_failed = 2;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let cloned = Arc::clone(&attempts);
+        p.set_send_kernel(Some(Arc::new(move |_, _, _| {
+            cloned.fetch_add(1, Ordering::SeqCst);
+            Err(SendKernelError::Remoting {
+                kind: RemotingKind::Connect,
+                reason: "down".to_string(),
+            })
+        })));
+        let cb = CapCallback::new();
+        let m = Message::new("tp-ar", None, None, b"a".to_vec());
+        p.send_async(&m, cb.clone()).expect("submit ok");
+        wait_until("async exhausted", || !cb.err.lock().unwrap().is_empty());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        let first = cb.err.lock().unwrap()[0].clone();
+        assert!(first.contains("Send [3] times"), "actual: {}", first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D1 single-queue async: success + topic-mismatch on_exception.
+    #[test]
+    fn d1_single_queue_async_paths() {
+        let (p, dir) = test_producer("d1_sasy", 1);
+        let mq = MessageQueue {
+            topic: "tp-sa".to_string(),
+            broker_name: IN_PROCESS_BROKER_NAME.to_string(),
+            queue_id: 0,
+        };
+        let cb = CapCallback::new();
+        let m = Message::new("tp-sa", None, None, b"sa".to_vec());
+        p.send_to_queue_async(&m, &mq, cb.clone()).expect("submit ok");
+        wait_until("single async ok", || !cb.ok.lock().unwrap().is_empty());
+        let cb2 = CapCallback::new();
+        let bad = Message::new("nope", None, None, b"x".to_vec());
+        p.send_to_queue_async(&bad, &mq, cb2.clone()).expect("submit ok");
+        wait_until("single async mismatch", || !cb2.err.lock().unwrap().is_empty());
+        let first = cb2.err.lock().unwrap()[0].clone();
+        assert!(first.contains("not equal"), "actual: {}", first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D1 batch: sequential sends share one budget; last result returned.
+    #[test]
+    fn d1_batch_sync_paths() {
+        let (p, dir) = test_producer("d1_batch", 1);
+        let msgs = vec![
+            Message::new("tp-b", None, None, b"b0".to_vec()),
+            Message::new("tp-b", None, None, b"b1".to_vec()),
+            Message::new("tp-b", None, None, b"b2".to_vec()),
+        ];
+        let r = p.send_batch(msgs).expect("batch ok");
+        assert_eq!(r.queue_offset, 2);
+        assert!(p.send_batch(Vec::new()).is_err());
+        let mq = MessageQueue {
+            topic: "tp-bq".to_string(),
+            broker_name: IN_PROCESS_BROKER_NAME.to_string(),
+            queue_id: 0,
+        };
+        let r2 = p
+            .send_batch_to_queue(
+                vec![
+                    Message::new("tp-bq", None, None, b"q0".to_vec()),
+                    Message::new("tp-bq", None, None, b"q1".to_vec()),
+                ],
+                &mq,
+            )
+            .expect("queue batch ok");
+        assert_eq!(r2.queue_offset, 1);
+        assert_eq!(r2.message_queue_id, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D1 batch async: callback receives the last result; queue variant works.
+    #[test]
+    fn d1_batch_async_paths() {
+        let (p, dir) = test_producer("d1_basy", 1);
+        let cb = CapCallback::new();
+        p.send_batch_async(
+            vec![
+                Message::new("tp-ba", None, None, b"a0".to_vec()),
+                Message::new("tp-ba", None, None, b"a1".to_vec()),
+            ],
+            cb.clone(),
+        )
+        .expect("submit ok");
+        wait_until("batch async ok", || !cb.ok.lock().unwrap().is_empty());
+        assert_eq!(cb.ok.lock().unwrap()[0].queue_offset, 1);
+        let cb2 = CapCallback::new();
+        p.send_batch_async(Vec::new(), cb2.clone()).expect("submit ok");
+        wait_until("batch async empty", || !cb2.err.lock().unwrap().is_empty());
+        let mq = MessageQueue {
+            topic: "tp-baq".to_string(),
+            broker_name: IN_PROCESS_BROKER_NAME.to_string(),
+            queue_id: 0,
+        };
+        let cb3 = CapCallback::new();
+        p.send_batch_to_queue_async(
+            vec![Message::new("tp-baq", None, None, b"x".to_vec())],
+            &mq,
+            cb3.clone(),
+        )
+        .expect("submit ok");
+        wait_until("queue batch async ok", || !cb3.ok.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D1 admin in-process fallbacks: publish routes, topic create validation,
+    /// search/max/min against the store, and no-api errors.
+    #[test]
+    fn d1_admin_inprocess_fallbacks() {
+        let (p, dir) = test_producer("d1_admin", 2);
+        let mqs = p.fetch_publish_message_queues("tp-ad").expect("routes");
+        assert_eq!(mqs.len(), 2);
+        assert!(mqs.iter().all(|m| m.topic == "tp-ad"));
+        p.create_topic("TBW102", "tp-new", 4).expect("create ok");
+        assert!(p.create_topic("TBW102", "bad topic!", 4).is_err());
+        let mut m = Message::new("tp-ad", None, None, b"0".to_vec());
+        p.send(&mut m).expect("put 0");
+        let mut m2 = Message::new("tp-ad", None, None, b"1".to_vec());
+        p.send(&mut m2).expect("put 1");
+        let probe = MessageQueue {
+            topic: "tp-ad".to_string(),
+            broker_name: IN_PROCESS_BROKER_NAME.to_string(),
+            queue_id: 0,
+        };
+        let max = p.max_offset(&probe).expect("max");
+        let search = p.search_offset(&probe, 0).expect("search");
+        assert_eq!(search, max, "no timestamp index in-process: search falls back to max");
+        let min = p.min_offset(&probe).expect("min");
+        assert_eq!(min, 0);
+        assert!(p.earliest_msg_store_time(&probe).is_err());
+        assert!(p.view_message("ABC").is_err());
+        assert!(p.query_message("tp-ad", "k", 1, 0, 1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D1 admin via bound api: argument mapping + error propagation.
+    #[test]
+    fn d1_admin_bound_api_mapping() {
+        let (p, dir) = test_producer("d1_bind", 1);
+        let (addr, captured) = spawn_admin_fake(vec![
+            (
+                RequestCode::GetTopicRouteInfo,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = ok_resp(cmd);
+                    r.body = Some(
+                        br#"{"queueDatas":[{"brokerName":"b1","readQueueNums":4,"writeQueueNums":2,"perm":6,"topicSysFlag":0}],"brokerDatas":[{"cluster":"c","brokerName":"b1","brokerAddrs":{"0":"127.0.0.1:10911"}}],"filterServerTable":{}}"#.to_vec(),
+                    );
+                    r
+                }),
+            ),
+            (
+                RequestCode::UpdateAndCreateTopic,
+                Arc::new(|cmd: &RemotingCommand| ok_resp(cmd)),
+            ),
+            (
+                RequestCode::GetMaxOffset,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = ok_resp(cmd);
+                    r.set_ext_field("offset", "77");
+                    r
+                }),
+            ),
+            (
+                RequestCode::GetMinOffset,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = ok_resp(cmd);
+                    r.set_ext_field("offset", "7");
+                    r
+                }),
+            ),
+            (
+                RequestCode::SearchOffsetByTimestamp,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = ok_resp(cmd);
+                    r.set_ext_field("offset", "42");
+                    r
+                }),
+            ),
+            (
+                RequestCode::GetEarliestMsgStoretime,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = ok_resp(cmd);
+                    r.set_ext_field("timestamp", "123456");
+                    r
+                }),
+            ),
+            (
+                RequestCode::ViewMessageById,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = ok_resp(cmd);
+                    r.body = Some(b"junk-not-a-message".to_vec());
+                    r
+                }),
+            ),
+            (
+                RequestCode::QueryMessage,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r =
+                        RemotingCommand::create_response(ResponseCode::TopicNotExist, cmd.opaque);
+                    r.remark = Some("no such topic".to_string());
+                    r
+                }),
+            ),
+        ]);
+        let api = Arc::new(MQClientAPIImpl::new(&addr).expect("connect"));
+        p.bind_client_api(api);
+        let mqs = p.fetch_publish_message_queues("T").expect("fetch");
+        assert_eq!(mqs.len(), 2, "writeQueueNums=2 expands to 2 queues");
+        assert!(mqs.iter().all(|m| m.broker_name == "b1" && m.topic == "T"));
+        p.create_topic("TBW102", "tp-ok", 4).expect("create ok");
+        let probe = MessageQueue {
+            topic: "T".to_string(),
+            broker_name: "b1".to_string(),
+            queue_id: 3,
+        };
+        assert_eq!(p.max_offset(&probe).expect("max"), 77);
+        assert_eq!(p.min_offset(&probe).expect("min"), 7);
+        assert_eq!(p.search_offset(&probe, 999).expect("search"), 42);
+        assert_eq!(p.earliest_msg_store_time(&probe).expect("earliest"), 123456);
+        assert!(p.view_message("ZZ").is_err());
+        let frames_before = captured.lock().unwrap().len();
+        let good_id = crate::common::message::MessageDecoder::create_message_id(
+            &"127.0.0.1:10911".parse().unwrap(),
+            9,
+        );
+        assert!(p.view_message(&good_id).is_err(), "junk body must not decode");
+        assert_eq!(captured.lock().unwrap().len(), frames_before + 1);
+        let view_req = captured.lock().unwrap()[frames_before].clone();
+        assert_eq!(view_req.get_ext_field("offset"), Some("9"));
+        let qe = p.query_message("T", "k", 10, 0, 1).unwrap_err();
+        assert!(qe.contains("no such topic"), "actual: {}", qe);
+        let got = captured.lock().unwrap();
+        let create = got
+            .iter()
+            .find(|c| c.code == RequestCode::UpdateAndCreateTopic as i32)
+            .expect("create frame");
+        assert_eq!(create.get_ext_field("topic"), Some("tp-ok"));
+        assert_eq!(create.get_ext_field("defaultTopic"), Some("TBW102"));
+        assert_eq!(create.get_ext_field("readQueueNums"), Some("4"));
+        assert_eq!(create.get_ext_field("perm"), Some("6"));
+        assert_eq!(create.get_ext_field("topicFilterType"), Some("SINGLE_TAG"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D1 selectors: MachineRoom is a null stub; Random stays in range.
+    #[test]
+    fn d1_selectors_machine_room_and_random() {
+        let (p, dir) = test_producer("d1_sel", 1);
+        let routing = p.fetch_publish_message_queues("tp-s").expect("routes");
+        assert!(!routing.is_empty());
+        let stub = SelectMessageQueueByMachineRoom::new(HashSet::new());
+        assert!(stub.get_consumer_idcs().is_empty());
+        let probe_msg = Message::new("tp-s", None, None, b"x".to_vec());
+        assert!(stub.select(&routing, &probe_msg, "").is_none());
+        let mut m = Message::new("tp-s", None, None, b"x".to_vec());
+        let e = p.send_with_selector(&mut m, &stub, "").unwrap_err();
+        assert!(matches!(e, SendError::Selector { .. }), "actual: {}", e);
+        let rnd = SelectMessageQueueByRandom::default();
+        for _ in 0..50 {
+            let picked = rnd.select(&routing, &m, "").expect("random must pick");
+            assert!(routing.contains(&picked));
+        }
+        assert!(rnd.select(&[], &m, "").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// must_fix #1: `create_topic` 拒绝系统 topic
+    ///（`DefaultMQProducerImpl.java:443-446` + `Validators.isSystemTopic` →
+    /// `TopicValidator` 系统集与 `rmq_sys_` 前缀）。
+    #[test]
+    fn d1_create_topic_rejects_system_topic() {
+        let (p, dir) = test_producer("d1_sys_topic", 1);
+        for sys in [
+            "TBW102",
+            "SCHEDULE_TOPIC_XXXX",
+            "BenchmarkTest",
+            "RMQ_SYS_TRANS_HALF_TOPIC",
+            "RMQ_SYS_TRACE_TOPIC",
+            "RMQ_SYS_TRANS_OP_HALF_TOPIC",
+            "TRANS_CHECK_MAX_TIME_TOPIC",
+            "SELF_TEST_TOPIC",
+            "OFFSET_MOVED_EVENT",
+            "rmq_sys_custom",
+        ] {
+            let e = p
+                .create_topic("TBW102", sys, 4)
+                .expect_err("system topic must fail");
+            assert!(
+                e.contains("conflict with system topic"),
+                "actual: {}",
+                e
+            );
+            let e2 = p
+                .create_topic_with_sys_flag("TBW102", sys, 4, 0)
+                .expect_err("sysflag variant must fail");
+            assert!(
+                e2.contains("conflict with system topic"),
+                "actual: {}",
+                e2
+            );
+        }
+        p.create_topic("TBW102", "tp-user-d1", 4)
+            .expect("normal topic ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// must_fix #2: `fetch_publish_message_queues` 路由过滤 + 命名空间剥离
+    ///（`MQClientInstance.java:160-204` + `MQAdminImpl.java:138-162`）。
+    #[test]
+    fn d1_fetch_publish_filters_and_strips() {
+        fn bound_with_route(
+            name: &str,
+            route_json: &'static str,
+            namespace: &str,
+        ) -> (DefaultMQProducer, std::path::PathBuf) {
+            let (p, dir) = test_producer(name, 1);
+            let body = route_json.as_bytes().to_vec();
+            let (addr, _cap) = spawn_admin_fake(vec![(
+                RequestCode::GetTopicRouteInfo,
+                Arc::new(move |cmd: &RemotingCommand| {
+                    let mut r = ok_resp(cmd);
+                    r.body = Some(body.clone());
+                    r
+                }),
+            )]);
+            let api = Arc::new(MQClientAPIImpl::new(&addr).expect("connect"));
+            p.bind_client_api(api);
+            p.set_namespace(namespace);
+            (p, dir)
+        }
+        // 只读 perm（4，无写位）→ 空 → Err。
+        let (pr, dr) = bound_with_route(
+            "d1_pub_readonly",
+            r#"{"queueDatas":[{"brokerName":"b1","readQueueNums":4,"writeQueueNums":2,"perm":4,"topicSysFlag":0}],"brokerDatas":[{"cluster":"c","brokerName":"b1","brokerAddrs":{"0":"127.0.0.1:10911"}}],"filterServerTable":{}}"#,
+            "",
+        );
+        assert!(pr.fetch_publish_message_queues("T").is_err());
+        let _ = std::fs::remove_dir_all(&dr);
+        // 无 master（brokerAddrs 缺 0）→ 空 → Err。
+        let (pm, dm) = bound_with_route(
+            "d1_pub_nomaster",
+            r#"{"queueDatas":[{"brokerName":"b1","readQueueNums":4,"writeQueueNums":2,"perm":6,"topicSysFlag":0}],"brokerDatas":[{"cluster":"c","brokerName":"b1","brokerAddrs":{"1":"127.0.0.1:10911"}}],"filterServerTable":{}}"#,
+            "",
+        );
+        assert!(pm.fetch_publish_message_queues("T").is_err());
+        let _ = std::fs::remove_dir_all(&dm);
+        // orderTopicConf 分支：不看 QueueData，按 `broker:nums;` 展开。
+        let (po, do_) = bound_with_route(
+            "d1_pub_order",
+            r#"{"queueDatas":[],"brokerDatas":[],"filterServerTable":{},"orderTopicConf":"b1:2;b0:1"}"#,
+            "",
+        );
+        let mqs = po.fetch_publish_message_queues("T").expect("order route");
+        assert_eq!(mqs.len(), 3);
+        assert_eq!(mqs[0].broker_name, "b1");
+        assert_eq!(mqs[0].queue_id, 0);
+        assert_eq!(mqs[1].queue_id, 1);
+        assert_eq!(mqs[2].broker_name, "b0");
+        assert!(mqs.iter().all(|m| m.topic == "T"));
+        let _ = std::fs::remove_dir_all(&do_);
+        // 命名空间剥离：`NS%T` → `T`（parsePublishMessageQueues 口径）。
+        let (pn, dn) = bound_with_route(
+            "d1_pub_ns",
+            r#"{"queueDatas":[{"brokerName":"b1","readQueueNums":4,"writeQueueNums":1,"perm":6,"topicSysFlag":0}],"brokerDatas":[{"cluster":"c","brokerName":"b1","brokerAddrs":{"0":"127.0.0.1:10911"}}],"filterServerTable":{}}"#,
+            "NS",
+        );
+        let mqs = pn.fetch_publish_message_queues("NS%T").expect("ns route");
+        assert_eq!(mqs.len(), 1);
+        assert_eq!(mqs[0].topic, "T");
+        let _ = std::fs::remove_dir_all(&dn);
+    }
+
+    /// must_fix #3: selector 发送面在路由前跑 `checkMessage`
+    ///（`DefaultMQProducerImpl.java:1145-1150`，SYNC 入口 :574 同理）。
+    #[test]
+    fn d1_selector_validates_message_before_routing() {
+        struct FirstQueue;
+        impl MessageQueueSelector for FirstQueue {
+            fn select(
+                &self,
+                mqs: &[MessageQueue],
+                _msg: &Message,
+                _arg: &str,
+            ) -> Option<MessageQueue> {
+                mqs.first().cloned()
+            }
+        }
+        // 空路由 + 空 body：无校验会是 NoRoute，有校验必须是 MESSAGE_ILLEGAL。
+        let (p, dir) = test_producer("sel_check", 0);
+        let mut empty = Message::new("tp-a4", None, None, Vec::new());
+        let err = p
+            .send_with_selector_timeout(&mut empty, &FirstQueue, "k", 3000)
+            .expect_err("empty body must fail");
+        assert_eq!(err.response_code(), Some(RESPONSE_MESSAGE_ILLEGAL));
+        assert!(
+            err.to_string().contains("body length is zero"),
+            "actual: {}",
+            err
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // 超大 body：路由存在也必须先拦（MESSAGE_ILLEGAL），且内核未被调用。
+        let (mut p2, dir2) = test_producer("sel_check2", 2);
+        p2.max_message_size = 4;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        p2.set_send_kernel(Some(Arc::new(move |_m, mq, _remain| {
+            c.fetch_add(1, Ordering::SeqCst);
+            Ok(SendResult {
+                send_status: SendStatus::SendOk,
+                msg_id: "ID-SEL".to_string(),
+                message_queue_topic: mq.topic.clone(),
+                message_queue_broker_name: mq.broker_name.clone(),
+                message_queue_id: mq.queue_id,
+                queue_offset: 0,
+                queue_commit_log_offset: 0,
+            })
+        })));
+        let mut big = Message::new("tp-a4", None, None, vec![0u8; 8]);
+        let err2 = p2
+            .send_with_selector(&mut big, &FirstQueue, "k")
+            .expect_err("oversize must fail");
+        assert_eq!(err2.response_code(), Some(RESPONSE_MESSAGE_ILLEGAL));
+        assert!(
+            err2.to_string().contains("over max value"),
+            "actual: {}",
+            err2
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "checked before kernel");
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// must_fix #4: `wrapNamespace` 系统/已带/RETRY-DLQ 守卫
+    ///（`NamespaceUtil.java:84-104`）与双参 `withoutNamespace`（:76-89）。
+    #[test]
+    fn d1_wrap_namespace_system_and_retry_guards() {
+        // 系统资源原样返回（:89 isSystemResource 早退）。
+        assert_eq!(with_namespace("SCHEDULE_TOPIC_XXXX", "NS"), "SCHEDULE_TOPIC_XXXX");
+        assert_eq!(with_namespace("TBW102", "NS"), "TBW102");
+        assert_eq!(with_namespace("rmq_sys_custom", "NS"), "rmq_sys_custom");
+        // RETRY/DLQ 前缀重挂（:93-104），不是 `NS%%RETRY%`。
+        assert_eq!(with_namespace("%RETRY%g", "NS"), "%RETRY%NS%g");
+        assert_eq!(with_namespace("%DLQ%g", "NS"), "%DLQ%NS%g");
+        // 普通 topic 加前缀；已带不重复；空入参原样。
+        assert_eq!(with_namespace("T", "NS"), "NS%T");
+        assert_eq!(with_namespace("NS%T", "NS"), "NS%T");
+        assert_eq!(with_namespace("T", ""), "T");
+        assert_eq!(with_namespace("", "NS"), "");
+        // 双参剥离：命名空间匹配才剥，不匹配原样。
+        assert_eq!(without_namespace("NS%T", "NS"), "T");
+        assert_eq!(without_namespace("%RETRY%NS%G", "NS"), "%RETRY%G");
+        assert_eq!(without_namespace("%DLQ%NS%G", "NS"), "%DLQ%G");
+        assert_eq!(without_namespace("OTHER%T", "NS"), "OTHER%T");
+        assert_eq!(without_namespace("T", "NS"), "T");
+        assert_eq!(without_namespace("SCHEDULE_TOPIC_XXXX", "NS"), "SCHEDULE_TOPIC_XXXX");
+        // 单参剥离（:43-66）。
+        assert_eq!(without_namespace_single("NS%T"), "T");
+        assert_eq!(without_namespace_single("%RETRY%NS%G"), "%RETRY%G");
+        assert_eq!(without_namespace_single("T"), "T");
+    }
+
 }

@@ -815,6 +815,39 @@ impl MQClientAPIImpl {
             })
     }
 
+    /// Java: `MQClientAPIImpl#getEarliestMsgStoretime` (932-948 行, 任务名 getEarliestMsgStoretime)
+    ///
+    /// GET_EARLIEST_MSG_STORETIME (32) + GetEarliestMsgStoretimeRequestHeader{topic, queueId}
+    /// (extFields `"topic"`/`"queueId"`, `GetEarliestMsgStoretimeRequestHeader.java:3-10`
+    /// 全文对照见 protocol_header.rs) →
+    /// GetEarliestMsgStoretimeResponseHeader{timestamp} (extFields `"timestamp"`,
+    /// `GetEarliestMsgStoretimeResponseHeader.java`) 。语义同 `get_max_offset`。
+    pub fn get_earliest_msg_storetime(
+        &self,
+        topic: &str,
+        queue_id: i32,
+    ) -> Result<i64, String> {
+        let mut request = RemotingCommand::create_request(RequestCode::GetEarliestMsgStoretime);
+        request.set_ext_field("topic", topic);
+        request.set_ext_field("queueId", &queue_id.to_string());
+        let response = self.invoke_sync_request(request)?;
+        if response.code != ResponseCode::Success as i32 {
+            return Err(format!(
+                "get earliest message store time failed, code={}, remark={:?}",
+                response.code, response.remark
+            ));
+        }
+        response
+            .get_ext_field("timestamp")
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or_else(|| {
+                format!(
+                    "get earliest message store time succeeded but timestamp missing/invalid, remark: {:?}",
+                    response.remark
+                )
+            })
+    }
+
     /// Java: `MQClientAPIImpl#searchOffset`（832-855 行，任务名 searchOffsetByTimestamp）
     ///
     /// SEARCH_OFFSET_BY_TIMESTAMP + SearchOffsetRequestHeader{topic, queueId, timestamp} →

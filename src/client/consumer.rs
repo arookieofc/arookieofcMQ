@@ -4,11 +4,11 @@
 //! - `PullResult` / `PullStatus` ↔ `org.apache.rocketmq.client.consumer.PullResult`
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::client::mq_client_api::MQClientAPIImpl;
-use crate::common::message::MessageExt;
+use crate::common::message::{Message, MessageDecoder, MessageExt, message_const};
 
 // ---------------------------------------------------------------------------
 // PullStatus —— 对齐 org.apache.rocketmq.client.consumer.PullStatus
@@ -276,7 +276,7 @@ pub struct DefaultMQPushConsumer {
     /// 置入后提交走 `updateOffset(increaseOnly=true)`，见 `commit_consumed_offset`）。
     remote_offset_store: Mutex<Option<Arc<RemoteBrokerOffsetStore>>>,
     broker: Arc<crate::broker::in_process::InProcessBroker>,
-    listener: Mutex<Option<MessageListenerConcurrently>>,
+    listener: Mutex<Option<Arc<dyn Fn(&[MessageExt]) + Send + Sync>>>,
     /// Java: `registerMessageListener(MessageListenerOrderly)`（顺序监听器）。
     orderly_listener: Mutex<Option<MessageListenerOrderly>>,
     /// Java: `DefaultMQPushConsumerImpl#subscriptionInner`
@@ -298,6 +298,15 @@ pub struct DefaultMQPushConsumer {
     service_state: Mutex<ServiceState>,
     /// Java: `suspend/resume`（`isPause` 位）。
     paused: AtomicBool,
+    /// Java: `mQClientFactory.getMQClientAPIImpl()` 通道（`None` = 纯进程内形态；
+    /// 绑定后管理读操作走网络传输，复用 pull 面 `broker_api` 约定）。
+    client_api: Mutex<Option<Arc<MQClientAPIImpl>>>,
+    /// Java: `allocateMessageQueueStrategy`（`DefaultMQPushConsumer.java:505-511`；
+    /// `Averagely` 初值；`do_rebalance` 消费）。
+    allocate_strategy: Mutex<Arc<dyn AllocateMessageQueueStrategy + Send + Sync>>,
+    /// Java: `consumeTimestamp`（`DefaultMQPushConsumer.java:134`，now-30min；
+    /// 格式门见 `start_checked`）。
+    consume_timestamp: Mutex<String>,
 }
 
 impl DefaultMQPushConsumer {
@@ -319,12 +328,15 @@ impl DefaultMQPushConsumer {
             consume_from_where: Mutex::new(crate::client::rebalance::ConsumeFromWhere::default()),
             service_state: Mutex::new(ServiceState::CreateJust),
             paused: AtomicBool::new(false),
+            client_api: Mutex::new(None),
+            allocate_strategy: Mutex::new(Arc::new(AllocateAveragely)),
+            consume_timestamp: Mutex::new(default_consume_timestamp()),
         }
     }
 
     /// Java: registerMessageListener
     pub fn register_message_listener(&self, listener: MessageListenerConcurrently) {
-        *self.listener.lock().unwrap() = Some(listener);
+        *self.listener.lock().unwrap() = Some(Arc::from(listener));
     }
 
     /// Java: start() —— checkConfig + 订阅复制（%RETRY%）+ 状态机推进。
@@ -402,9 +414,9 @@ use std::time::{Duration, Instant};
 
 use crate::client::process_queue::{ProcessQueue, PULL_MAX_IDLE_TIME_MILLIS};
 use crate::client::rebalance::{
-    AllocateAveragely, ConsumeFromWhere, DelayedPullRequest, MessageModel, MessageQueue,
-    PullRequest, SubscriptionData, PULL_TIME_DELAY_MILLS_WHEN_EXCEPTION,
-    PULL_TIME_DELAY_MILLS_WHEN_FLOW_CONTROL,
+    AllocateAveragely, AllocateMessageQueueStrategy, ConsumeFromWhere, DelayedPullRequest,
+    MessageModel, MessageQueue, PullRequest, SubscriptionData,
+    PULL_TIME_DELAY_MILLS_WHEN_EXCEPTION, PULL_TIME_DELAY_MILLS_WHEN_FLOW_CONTROL,
 };
 
 // ---------------------------------------------------------------------------
@@ -1582,6 +1594,15 @@ impl DefaultMQPushConsumer {
     /// - 路由检查：每个订阅 topic 必须已有 `topicSubscribeInfo`，否则 `Err`。
     pub fn start_checked(&self) -> Result<(), String> {
         self.consumer_config.lock().unwrap().check_config()?;
+        // Java: `DefaultMQPushConsumerImpl.java:693-699` —— `consumeTimestamp`
+        // 非法（`parseDate` null）直接拒绝 start。
+        let ts = self.consume_timestamp.lock().unwrap().clone();
+        if parse_consume_timestamp(&ts).is_none() {
+            return Err(format!(
+                "consumeTimestamp is invalid, the valid format is yyyyMMddHHmmss,but received {}",
+                ts
+            ));
+        }
         if self.message_model_clustering.load(Ordering::SeqCst) {
             let retry = format!("%RETRY%{}", self.consumer_group);
             self.subscription_table.lock().unwrap().entry(retry.clone()).or_insert(
@@ -1642,7 +1663,6 @@ impl DefaultMQPushConsumer {
         let is_order = self.orderly_listener.lock().unwrap().is_some();
         let consume_from_where = self.consume_from_where();
         let group = self.consumer_group.clone();
-        let strategy = AllocateAveragely;
         let mut dispatched = Vec::new();
         let topics: Vec<String> = self
             .subscription_topics()
@@ -1669,9 +1689,13 @@ impl DefaultMQPushConsumer {
                 if cids.is_empty() {
                     continue;
                 }
+                // Java `RebalanceImpl` 排序语义（`rebalance()` helper 同序）＋已装配策略。
+                let strategy = self.allocate_strategy.lock().unwrap().clone();
                 let mut a = mqs.clone();
                 let mut c = cids.clone();
-                crate::client::rebalance::rebalance(&strategy, current_cid, &mut a, &mut c)
+                a.sort();
+                c.sort();
+                strategy.allocate(current_cid, &a, &c)
             };
             // messageQueueChanged：版本刷新 + topic 阈值重算。
             {
@@ -1916,6 +1940,494 @@ impl DefaultMQPushConsumer {
                     corrected_offset: result.min_offset,
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave D1 —— consumeTimestamp 编解码 + sendMessageBack 重试共核
+// ---------------------------------------------------------------------------
+
+/// days-from-civil（Howard Hinnant 算法；std-only，无 chrono）。
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// civil-from-days（days-from-civil 逆运算）→ (year, month, day)。
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Java: `UtilAll#parseDate(s, YYYYMMDDHHMMSS)`（`common/.../UtilAll.java`）——
+/// `yyyyMMddHHmmss` → epoch millis；非法返回 `None`（Java 返回 null，
+/// `DefaultMQPushConsumerImpl.java:693-699` 以此判定 `consumeTimestamp` 非法）。
+pub fn parse_consume_timestamp(s: &str) -> Option<i64> {
+    if s.len() != 14 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut num: i64 = s.parse().ok()?;
+    let sec = num % 100;
+    num /= 100;
+    let min = num % 100;
+    num /= 100;
+    let hour = num % 100;
+    num /= 100;
+    let day = num % 100;
+    num /= 100;
+    let month = num % 100;
+    let year = num / 100;
+    if !(1..=12).contains(&month)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&min)
+        || !(0..60).contains(&sec)
+    {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let dim = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    if day < 1 || day > dim {
+        return None;
+    }
+    Some(
+        days_from_civil(year, month, day) * 86_400_000
+            + hour * 3_600_000
+            + min * 60_000
+            + sec * 1000,
+    )
+}
+
+/// Java: `UtilAll#timeMillisToHumanString3`（`common/.../UtilAll.java`）——
+/// epoch millis → `yyyyMMddHHmmss`。
+pub fn format_consume_timestamp(millis: i64) -> String {
+    let days = millis.div_euclid(86_400_000);
+    let tod = millis.rem_euclid(86_400_000);
+    let (y, mo, d) = civil_from_days(days);
+    format!(
+        "{:04}{:02}{:02}{:02}{:02}{:02}",
+        y,
+        mo,
+        d,
+        tod / 3_600_000,
+        (tod / 60_000) % 60,
+        (tod / 1000) % 60
+    )
+}
+
+/// 默认 `consumeTimestamp`（`DefaultMQPushConsumer.java:134`）：
+/// `timeMillisToHumanString3(now - 1000*60*30)`。
+pub(crate) fn default_consume_timestamp() -> String {
+    format_consume_timestamp(crate::client::process_queue::now_millis() - 30 * 60 * 1000)
+}
+
+/// Java `sendMessageBack` catch 回退共核（push `DefaultMQPushConsumerImpl.java:522-539` /
+/// pull `DefaultMQPullConsumerImpl.java:578-594`）：`%RETRY%group` 新消息＋原
+/// body/flag/properties，`RETRY_TOPIC`＝原 topic，`RECONSUME_TIME`＝reconsume+1，
+/// `MAX_RECONSUME_TIMES` 回写，`ORIGIN_MESSAGE_ID` 回写（无则用 `msgId`），
+/// 清 `TRAN_MSG`（`MessageConst#clearProperty`…`PROPERTY_TRANSACTION_PREPARED`）。
+/// `delayLevel`（Java `setDelayTimeLevel(3 + reconsumeTimes)`）由 broker 侧重投延迟
+/// 消费；进程内无延迟 infra，立即重投（偏差注记）。
+pub(crate) fn build_retry_message_back(
+    consumer_group: &str,
+    msg: &MessageExt,
+    max_reconsume_times: i32,
+) -> Message {
+    let mut retry = Message::new(
+        &crate::common::mix_all::get_retry_topic(consumer_group),
+        None,
+        None,
+        msg.message.body.clone(),
+    );
+    retry.flag = msg.message.flag;
+    for (k, v) in &msg.message.properties {
+        retry.properties.insert(k.clone(), v.clone());
+    }
+    let origin_id = msg
+        .message
+        .properties
+        .get(message_const::PROPERTY_ORIGIN_MESSAGE_ID)
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| msg.msg_id.clone());
+    retry.properties.insert(
+        message_const::PROPERTY_ORIGIN_MESSAGE_ID.to_string(),
+        origin_id,
+    );
+    retry.properties.insert(
+        message_const::PROPERTY_RETRY_TOPIC.to_string(),
+        msg.message.topic.clone(),
+    );
+    retry.properties.insert(
+        message_const::PROPERTY_RECONSUME_TIME.to_string(),
+        (msg.reconsume_times + 1).to_string(),
+    );
+    retry.properties.insert(
+        message_const::PROPERTY_MAX_RECONSUME_TIMES.to_string(),
+        max_reconsume_times.to_string(),
+    );
+    retry
+        .properties
+        .remove(message_const::PROPERTY_TRANSACTION_PREPARED);
+    retry
+}
+
+// ---------------------------------------------------------------------------
+// Wave D1 —— push facades（port items 5/7/8）
+// ---------------------------------------------------------------------------
+
+impl DefaultMQPushConsumer {
+    /// 绑定网络通道（`broker_api` 复用 `DefaultMQPullConsumer::bind_broker_api`
+    /// 约定：存 `MQClientAPIImpl`；管理读操作切网络传输）。
+    pub fn bind_client_api(&self, api: Arc<MQClientAPIImpl>) {
+        *self.client_api.lock().unwrap() = Some(api);
+    }
+
+    /// 已绑定通道（`producer.rs` 同名 test seam 先例；`pub(crate)`）。
+    pub(crate) fn bound_client_api(&self) -> Option<Arc<MQClientAPIImpl>> {
+        self.client_api.lock().unwrap().clone()
+    }
+
+    /// Java: `getAllocateMessageQueueStrategy`
+    /// （`consumer/DefaultMQPushConsumer.java:505-507`）。
+    pub fn get_allocate_message_queue_strategy(
+        &self,
+    ) -> Arc<dyn AllocateMessageQueueStrategy + Send + Sync> {
+        self.allocate_strategy.lock().unwrap().clone()
+    }
+
+    /// Java: `setAllocateMessageQueueStrategy`
+    /// （`consumer/DefaultMQPushConsumer.java:509-511`）；生效于下一次
+    /// `do_rebalance`（排序＋`allocate`，与 `rebalance()` helper 同序）。
+    pub fn set_allocate_message_queue_strategy(
+        &self,
+        strategy: Arc<dyn AllocateMessageQueueStrategy + Send + Sync>,
+    ) {
+        *self.allocate_strategy.lock().unwrap() = strategy;
+    }
+
+    /// Java: `getMaxReconsumeTimes`
+    /// （`consumer/DefaultMQPushConsumer.java:878-880`）。
+    pub fn get_max_reconsume_times(&self) -> i32 {
+        self.consumer_config.lock().unwrap().max_reconsume_times
+    }
+
+    /// Java: `setMaxReconsumeTimes`
+    /// （`consumer/DefaultMQPushConsumer.java:882-884`）。
+    pub fn set_max_reconsume_times(&self, v: i32) {
+        self.consumer_config.lock().unwrap().max_reconsume_times = v;
+    }
+
+    /// Java: `getConsumeTimestamp`
+    /// （`consumer/DefaultMQPushConsumer.java:846-848`）。
+    pub fn get_consume_timestamp(&self) -> String {
+        self.consume_timestamp.lock().unwrap().clone()
+    }
+
+    /// Java: `setConsumeTimestamp`
+    /// （`consumer/DefaultMQPushConsumer.java:850-852`）；格式门在
+    /// `start_checked`（`DefaultMQPushConsumerImpl.java:693-699`）。
+    pub fn set_consume_timestamp(&self, v: &str) {
+        *self.consume_timestamp.lock().unwrap() = v.to_string();
+    }
+
+    /// Java: `getSubscription`
+    /// （`consumer/DefaultMQPushConsumer.java:633-635`）：topic → subString。
+    pub fn get_subscription_map(&self) -> HashMap<String, String> {
+        self.subscription_table
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.sub_string.clone()))
+            .collect()
+    }
+
+    /// Java: `getMessageListener`
+    /// （`consumer/DefaultMQPushConsumer.java:569-571`）并发侧。
+    /// 存储由 `Box` 换 `Arc`（`register_message_listener` 签名与
+    /// `MessageListenerConcurrently` 别名不变，内部 `Arc::from` 装箱）。
+    pub fn message_listener(&self) -> Option<Arc<dyn Fn(&[MessageExt]) + Send + Sync>> {
+        self.listener.lock().unwrap().clone()
+    }
+
+    /// 顺序监听器访问器（`register_message_listener_orderly` 对应面；
+    /// Java 单 `messageListener` 字段此处按并发/顺序双槽位拆分）。
+    pub fn message_listener_orderly(&self) -> Option<MessageListenerOrderly> {
+        self.orderly_listener.lock().unwrap().clone()
+    }
+
+    /// Java: `sendMessageBack(msg, delayLevel)`
+    /// （`consumer/DefaultMQPushConsumer.java:664-668` →
+    /// `impl/.../DefaultMQPushConsumerImpl.java:512-542`）。
+    ///
+    /// 绑定 api 时走 `consumerSendMessageBack`
+    /// （group/topic/commitLogOffset/delay/originMsgId/maxReconsumeTimes）；
+    /// 异常或未绑定时回退 `%RETRY%` 重投（Java catch 块 522-539 语义，
+    /// 见 [`build_retry_message_back`]）。命名空间剥离（finally 块）无命名空间
+    /// 支持，空操作。
+    pub fn send_message_back(&self, msg: &MessageExt, delay_level: i32) -> Result<(), String> {
+        self.send_message_back_with_broker(msg, delay_level, None)
+    }
+
+    /// Java: `sendMessageBack(msg, delayLevel, brokerName)`
+    /// （`consumer/DefaultMQPushConsumer.java:687-692`）：`brokerName` 仅用于
+    /// `findBrokerAddressInPublish` 选址；std-only 直连单 broker，该参数保留签名位，
+    /// 实际不参与选址。
+    pub fn send_message_back_with_broker(
+        &self,
+        msg: &MessageExt,
+        delay_level: i32,
+        _broker_name: Option<&str>,
+    ) -> Result<(), String> {
+        let group = self.consumer_group.clone();
+        let max_reconsume = self.consumer_config.lock().unwrap().max_reconsume_times;
+        if let Some(api) = self.bound_client_api() {
+            match api.consumer_send_message_back(
+                &group,
+                &msg.message.topic,
+                msg.commit_log_offset,
+                delay_level,
+                &msg.msg_id,
+                max_reconsume,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    eprintln!(
+                        "sendMessageBack to broker failed, fallback to retry topic: {}",
+                        e
+                    );
+                }
+            }
+        }
+        let mut retry = build_retry_message_back(&group, msg, max_reconsume);
+        let qid = msg.queue_id;
+        self.broker
+            .put_message(&mut retry, qid)
+            .map(|_| ())
+            .map_err(|e| format!("sendMessageBack retry put failed: {}", e))
+    }
+
+    /// Java 对等体仅见于 pull 侧
+    /// （`impl/.../DefaultMQPullConsumerImpl.java:120-132`，按 topic 过滤
+    /// `processQueueTable`）；push 面取 `owned_queues`
+    /// （`RebalanceImpl#processQueueTable` 本实例分片）同形过滤。
+    /// 偏差：pull 侧要求 RUNNING（`isRunning`）；进程内 rebalance 显式触发，
+    /// 此处不做状态门。
+    pub fn fetch_message_queues_in_balance(&self, topic: &str) -> Vec<MessageQueue> {
+        self.owned_queues
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|mq| mq.topic == topic)
+            .cloned()
+            .collect()
+    }
+
+    /// Java: `searchOffset`（`consumer/DefaultMQPushConsumer.java:438-440` →
+    /// `impl/.../DefaultMQPushConsumerImpl.java:976-978` →
+    /// `impl/MQAdminImpl.java:184-201`）。未绑定回退 max
+    /// （与 producer `search_offset` 同约定：进程内 store 无时间戳索引）。
+    pub fn search_offset(&self, mq: &MessageQueue, timestamp: i64) -> Result<i64, String> {
+        if let Some(api) = self.bound_client_api() {
+            return api.search_offset_by_timestamp(&mq.topic, mq.queue_id, timestamp);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_max_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `maxOffset`（`consumer/DefaultMQPushConsumer.java:447-449` →
+    /// `impl/.../DefaultMQPushConsumerImpl.java:197-199` →
+    /// `impl/MQAdminImpl.java:203-219`）。未绑定读进程内 store。
+    pub fn max_offset(&self, mq: &MessageQueue) -> Result<i64, String> {
+        if let Some(api) = self.bound_client_api() {
+            return api.get_max_offset(&mq.topic, mq.queue_id);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_max_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `minOffset`（`consumer/DefaultMQPushConsumer.java:456-458` →
+    /// `impl/.../DefaultMQPushConsumerImpl.java:201-203` →
+    /// `impl/MQAdminImpl.java:221-237`）。未绑定读进程内 store。
+    pub fn min_offset(&self, mq: &MessageQueue) -> Result<i64, String> {
+        if let Some(api) = self.bound_client_api() {
+            return api.get_min_offset(&mq.topic, mq.queue_id);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_min_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `earliestMsgStoreTime`（`consumer/DefaultMQPushConsumer.java:465-467` →
+    /// `impl/.../DefaultMQPushConsumerImpl.java:193-195` →
+    /// `impl/MQAdminImpl.java:239-241`）。
+    /// 未绑定 `Err`（进程内 store 无 store-time 索引，与 producer 同约定）。
+    pub fn earliest_msg_store_time(&self, mq: &MessageQueue) -> Result<i64, String> {
+        match self.bound_client_api() {
+            Some(api) => api.get_earliest_msg_storetime(&mq.topic, mq.queue_id),
+            None => Err(
+                "no client api bound: earliest message store time needs a broker query".to_string(),
+            ),
+        }
+    }
+
+    /// Java: `viewMessage`（`consumer/DefaultMQPushConsumer.java:474-477` →
+    /// `impl/.../DefaultMQPushConsumerImpl.java:944-947` →
+    /// `impl/MQAdminImpl.java:258-269`）：`decodeMessageId` 取物理偏移再查。
+    /// 未绑定 `Err`。
+    pub fn view_message(&self, msg_id: &str) -> Result<MessageExt, String> {
+        let api = self.bound_client_api().ok_or_else(|| {
+            "no client api bound: view message needs a broker query".to_string()
+        })?;
+        let decoded = MessageDecoder::decode_message_id(msg_id)?;
+        api.view_message(decoded.offset)
+    }
+
+    /// Java: `viewMessage(topic, msgId)`
+    /// （`consumer/DefaultMQPushConsumer.java:494-502`）：`decodeMessageId` 成功走
+    /// `viewMessage(msgId)`，否则 `queryMessageByUniqKey`。
+    /// 偏差：`QueryResult → MessageExt` 解码尚未移植，uniq-key 回退为 `Err`。
+    pub fn view_message_by_topic(&self, topic: &str, msg_id: &str) -> Result<MessageExt, String> {
+        match MessageDecoder::decode_message_id(msg_id) {
+            Ok(_) => self.view_message(msg_id),
+            Err(_) => Err(format!(
+                "view message by topic {} needs uniq-key query decode, not ported: {}",
+                topic, msg_id
+            )),
+        }
+    }
+
+    /// Java: `queryMessage`（`consumer/DefaultMQPushConsumer.java:484-487` →
+    /// `impl/.../DefaultMQPushConsumerImpl.java:492-495` →
+    /// `impl/MQAdminImpl.java:271-283`，`isUniqueKey=false`）。
+    /// 未绑定 `Err`；绑定返回 `QueryMessageResponseBody` 原始 JSON 体。
+    pub fn query_message(
+        &self,
+        topic: &str,
+        key: &str,
+        max_num: i32,
+        begin_timestamp: i64,
+        end_timestamp: i64,
+    ) -> Result<Vec<u8>, String> {
+        match self.bound_client_api() {
+            Some(api) => api.query_message_by_key(
+                topic,
+                key,
+                max_num,
+                begin_timestamp,
+                end_timestamp,
+                false,
+            ),
+            None => Err("no client api bound: query message needs a broker query".to_string()),
+        }
+    }
+
+    /// Java: `resetOffsetByTimeStamp`
+    /// （`impl/.../DefaultMQPushConsumerImpl.java:961-975`）→
+    /// `MQClientInstance#resetOffset`
+    /// （`impl/factory/MQClientInstance.java:1090-1136`）。
+    ///
+    /// 逐订阅 topic：`topicSubscribeInfoTable` 取队列 → `searchOffset` 定新位点 →
+    /// `suspend` → 内存进度覆盖＋摘除归属队列（`removeUnnecessaryMessageQueue` 的
+    /// persist/removeOffset/drop 语义）→ `resume`。
+    /// 偏差：无 10s sleep（Java 等待拉取线程收敛；std-only 无后台拉取线程），
+    /// 无 `ProcessQueue.clear`（`set_dropped` 已使在途任务失效）。
+    pub fn reset_offset_by_timestamp(&self, timestamp: i64) -> Result<(), String> {
+        let topics: Vec<String> = self
+            .subscription_table
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let mut tables: Vec<(String, Vec<(MessageQueue, i64)>)> = Vec::new();
+        for topic in &topics {
+            let mqs = self
+                .topic_subscribe_info
+                .lock()
+                .unwrap()
+                .get(topic)
+                .cloned()
+                .unwrap_or_default();
+            let mut rows = Vec::new();
+            for mq in &mqs {
+                rows.push((mq.clone(), self.search_offset(mq, timestamp)?));
+            }
+            if !rows.is_empty() {
+                tables.push((topic.clone(), rows));
+            }
+        }
+        self.suspend();
+        for (topic, rows) in &tables {
+            for (mq, offset) in rows {
+                self.offset_store
+                    .update_offset(&self.consumer_group, topic, mq.queue_id, *offset);
+                if let Some(pq) = self.owned_queues.lock().unwrap().remove(mq) {
+                    pq.set_dropped(true);
+                }
+            }
+        }
+        self.resume();
+        Ok(())
+    }
+
+    /// Java: `MQClientInstance#getConsumerStatus`
+    /// （`impl/factory/MQClientInstance.java:1138-1153`）的 push 分支
+    /// （`getOffsetStore().cloneOffsetTable(topic)`）：路由快照队列 × 内存进度
+    /// （无记录 −1，与 `read_offset` 同口径）。
+    pub fn get_consumer_status(&self, topic: &str) -> BTreeMap<MessageQueue, i64> {
+        let mqs = self
+            .topic_subscribe_info
+            .lock()
+            .unwrap()
+            .get(topic)
+            .cloned()
+            .unwrap_or_default();
+        mqs.into_iter()
+            .map(|mq| {
+                let off =
+                    self.offset_store
+                        .read_offset(&self.consumer_group, &mq.topic, mq.queue_id);
+                (mq, off)
+            })
+            .collect()
+    }
+
+    /// `MQClientAPIImpl#getConsumeStats`（`mq_client_api.rs` GET_CONSUME_STATS 双重载合一）
+    /// 透传；返回 `ConsumeStats` 原始 JSON 体（与 api 层偏差一致）。
+    /// 未绑定 `Err`（无 broker 通道）。
+    pub fn fetch_consume_stats(&self, topic: Option<&str>) -> Result<Vec<u8>, String> {
+        match self.bound_client_api() {
+            Some(api) => api.get_consume_stats(&self.consumer_group, topic),
+            None => Err("no client api bound: fetch consume stats needs a broker query".to_string()),
         }
     }
 }
@@ -3203,6 +3715,11 @@ pub struct DefaultMQPullConsumer {
     consumer_pull_timeout_millis: AtomicI64,
     /// Java: `unitMode`（86 行；同步透传 `pull_wrapper`）。
     unit_mode: AtomicBool,
+    /// Java: `allocateMessageQueueStrategy`（`DefaultMQPullConsumer.java:83`；
+    /// `AllocateMessageQueueAveragely` 初值）。
+    allocate_strategy: Mutex<Arc<dyn AllocateMessageQueueStrategy + Send + Sync>>,
+    /// Java: `maxReconsumeTimes` = 16（`DefaultMQPullConsumer.java:89`）。
+    max_reconsume_times: AtomicI32,
     /// Java: `messageModel`（66 行；`CLUSTERING` 初值）。
     message_model_clustering: AtomicBool,
     /// Java: `ServiceState`（`start/shutdown` 状态机）。
@@ -3233,6 +3750,8 @@ impl DefaultMQPullConsumer {
             consumer_timeout_millis_when_suspend: AtomicI64::new(30_000),
             consumer_pull_timeout_millis: AtomicI64::new(10_000),
             unit_mode: AtomicBool::new(false),
+            allocate_strategy: Mutex::new(Arc::new(AllocateAveragely)),
+            max_reconsume_times: AtomicI32::new(16),
             message_model_clustering: AtomicBool::new(true),
             service_state: Mutex::new(ServiceState::CreateJust),
         }
@@ -3845,6 +4364,255 @@ impl DefaultMQPullConsumer {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wave D1 —— pull facades（port items 6/7/8）
+// ---------------------------------------------------------------------------
+
+impl DefaultMQPullConsumer {
+    /// Java: `getAllocateMessageQueueStrategy`
+    /// （`consumer/DefaultMQPullConsumer.java:196-198`）。
+    pub fn get_allocate_message_queue_strategy(
+        &self,
+    ) -> Arc<dyn AllocateMessageQueueStrategy + Send + Sync> {
+        self.allocate_strategy.lock().unwrap().clone()
+    }
+
+    /// Java: `setAllocateMessageQueueStrategy`
+    /// （`consumer/DefaultMQPullConsumer.java:200-202`）。
+    /// 偏差：`DefaultMQPullConsumerImpl.java:634-640` 在 `start` 时装配进
+    /// `rebalanceImpl`；本树 pull 面无 `doRebalance`（按需 `pull`），此处仅存储，
+    /// 装配点待 rebalance 落地（deferred）。
+    pub fn set_allocate_message_queue_strategy(
+        &self,
+        strategy: Arc<dyn AllocateMessageQueueStrategy + Send + Sync>,
+    ) {
+        *self.allocate_strategy.lock().unwrap() = strategy;
+    }
+
+    /// Java: `getMaxReconsumeTimes`
+    /// （`consumer/DefaultMQPullConsumer.java:444-446`；初值 16，见 :89）。
+    pub fn get_max_reconsume_times(&self) -> i32 {
+        self.max_reconsume_times.load(Ordering::SeqCst)
+    }
+
+    /// Java: `setMaxReconsumeTimes`
+    /// （`consumer/DefaultMQPullConsumer.java:448-449`）。
+    pub fn set_max_reconsume_times(&self, v: i32) {
+        self.max_reconsume_times.store(v, Ordering::SeqCst);
+    }
+
+    /// Java: `setRegisterTopics`
+    /// （`consumer/DefaultMQPullConsumer.java:260-262`）；`withNamespace`
+    /// 无命名空间支持，直存。
+    pub fn set_register_topics(&self, topics: HashSet<String>) {
+        *self.register_topics.lock().unwrap() = topics;
+    }
+
+    /// Java: `DefaultMQPullConsumerImpl#getOffsetStore`（`impl/...:768-770`；
+    /// facade `consumer/DefaultMQPullConsumer.java:416-418`）：内存形态引用。
+    pub fn offset_store(&self) -> &OffsetStore {
+        &self.offset_store
+    }
+
+    /// Java: `DefaultMQPullConsumerImpl#setOffsetStore`（`impl/...:772-773`；
+    /// facade `consumer/DefaultMQPullConsumer.java:425-428`）：`&mut self` 替换
+    /// （Java 引用语义；Rust 字段非 interior-mutable，直换）。
+    pub fn set_offset_store(&mut self, store: OffsetStore) {
+        self.offset_store = store;
+    }
+
+    /// Java: `sendMessageBack(msg, delayLevel)`
+    /// （`consumer/DefaultMQPullConsumer.java:270-274` →
+    /// `impl/.../DefaultMQPullConsumerImpl.java:564-567`）。
+    /// 语义同 push 面（绑定走 `consumerSendMessageBack`，异常回退 `%RETRY%` 重投；
+    /// pull 侧 Java 超时 3000 vs push 5000，同步形态无此参数）。
+    pub fn send_message_back(&self, msg: &MessageExt, delay_level: i32) -> Result<(), String> {
+        self.send_message_back_with_group(msg, delay_level, None, None)
+    }
+
+    /// Java: `sendMessageBack(msg, delayLevel, brokerName)`
+    /// （`consumer/DefaultMQPullConsumer.java:282-286`）：`brokerName` 保留签名位，
+    /// 实际不参与选址（与 push 面同约定）。
+    pub fn send_message_back_with_broker(
+        &self,
+        msg: &MessageExt,
+        delay_level: i32,
+        broker_name: Option<&str>,
+    ) -> Result<(), String> {
+        self.send_message_back_with_group(msg, delay_level, broker_name, None)
+    }
+
+    /// Java: `sendMessageBack(msg, delayLevel, brokerName, consumerGroup)`
+    /// （`consumer/DefaultMQPullConsumer.java:406-409` →
+    /// `impl/.../DefaultMQPullConsumerImpl.java:574-599`）：空 group 回退本 group
+    /// （`UtilAll.isBlank` 守卫）；fallback 共核见 [`build_retry_message_back`]。
+    pub fn send_message_back_with_group(
+        &self,
+        msg: &MessageExt,
+        delay_level: i32,
+        _broker_name: Option<&str>,
+        consumer_group: Option<&str>,
+    ) -> Result<(), String> {
+        let group = match consumer_group {
+            Some(g) if !g.is_empty() => g.to_string(),
+            _ => self.consumer_group.clone(),
+        };
+        let max_reconsume = self.max_reconsume_times.load(Ordering::SeqCst);
+        if let Some(api) = self.broker_api.lock().unwrap().clone() {
+            match api.consumer_send_message_back(
+                &group,
+                &msg.message.topic,
+                msg.commit_log_offset,
+                delay_level,
+                &msg.msg_id,
+                max_reconsume,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    eprintln!(
+                        "sendMessageBack to broker failed, fallback to retry topic: {}",
+                        e
+                    );
+                }
+            }
+        }
+        let mut retry = build_retry_message_back(&group, msg, max_reconsume);
+        let qid = msg.queue_id;
+        self.broker
+            .put_message(&mut retry, qid)
+            .map(|_| ())
+            .map_err(|e| format!("sendMessageBack retry put failed: {}", e))
+    }
+
+    /// Java: `searchOffset`（`consumer/DefaultMQPullConsumer.java:145-147` →
+    /// `impl/.../DefaultMQPullConsumerImpl.java:560-562` →
+    /// `impl/MQAdminImpl.java:184-201`）。未绑定回退 max（与 push 面同约定）。
+    pub fn search_offset(&self, mq: &MessageQueue, timestamp: i64) -> Result<i64, String> {
+        if let Some(api) = self.broker_api.lock().unwrap().clone() {
+            return api.search_offset_by_timestamp(&mq.topic, mq.queue_id, timestamp);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_max_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `maxOffset`（`consumer/DefaultMQPullConsumer.java:154-156`）。
+    /// 未绑定读进程内 store。
+    pub fn max_offset(&self, mq: &MessageQueue) -> Result<i64, String> {
+        if let Some(api) = self.broker_api.lock().unwrap().clone() {
+            return api.get_max_offset(&mq.topic, mq.queue_id);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_max_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `minOffset`（`consumer/DefaultMQPullConsumer.java:163-165`）。
+    /// 未绑定读进程内 store。
+    pub fn min_offset(&self, mq: &MessageQueue) -> Result<i64, String> {
+        if let Some(api) = self.broker_api.lock().unwrap().clone() {
+            return api.get_min_offset(&mq.topic, mq.queue_id);
+        }
+        Ok(self
+            .broker
+            .message_store
+            .get_min_offset_in_queue(&mq.topic, mq.queue_id))
+    }
+
+    /// Java: `earliestMsgStoreTime`（`consumer/DefaultMQPullConsumer.java:172-174`）。
+    /// 未绑定 `Err`（与 push 面同约定）。
+    pub fn earliest_msg_store_time(&self, mq: &MessageQueue) -> Result<i64, String> {
+        match self.broker_api.lock().unwrap().clone() {
+            Some(api) => api.get_earliest_msg_storetime(&mq.topic, mq.queue_id),
+            None => Err(
+                "no broker api bound: earliest message store time needs a broker query".to_string(),
+            ),
+        }
+    }
+
+    /// Java: `viewMessage`（`consumer/DefaultMQPullConsumer.java:181-183` →
+    /// `impl/.../DefaultMQPullConsumerImpl.java:775-778` →
+    /// `impl/MQAdminImpl.java:258-269`）。未绑定 `Err`。
+    pub fn view_message(&self, msg_id: &str) -> Result<MessageExt, String> {
+        let api = self.broker_api.lock().unwrap().clone().ok_or_else(|| {
+            "no broker api bound: view message needs a broker query".to_string()
+        })?;
+        let decoded = MessageDecoder::decode_message_id(msg_id)?;
+        api.view_message(decoded.offset)
+    }
+
+    /// Java: `viewMessage(topic, uniqKey)`
+    /// （`consumer/DefaultMQPullConsumer.java:394-403`）：`decodeMessageId` 成功走
+    /// `viewMessage(uniqKey)`，否则 `queryMessageByUniqKey`。
+    /// 偏差：`QueryResult → MessageExt` 解码尚未移植，uniq-key 回退为 `Err`。
+    pub fn view_message_by_topic(&self, topic: &str, msg_id: &str) -> Result<MessageExt, String> {
+        match MessageDecoder::decode_message_id(msg_id) {
+            Ok(_) => self.view_message(msg_id),
+            Err(_) => Err(format!(
+                "view message by topic {} needs uniq-key query decode, not ported: {}",
+                topic, msg_id
+            )),
+        }
+    }
+
+    /// Java: `queryMessage`（`consumer/DefaultMQPullConsumer.java:191-193` →
+    /// `impl/MQAdminImpl.java:271-283`，`isUniqueKey=false`）。
+    /// 未绑定 `Err`；绑定返回 `QueryMessageResponseBody` 原始 JSON 体。
+    pub fn query_message(
+        &self,
+        topic: &str,
+        key: &str,
+        max_num: i32,
+        begin_timestamp: i64,
+        end_timestamp: i64,
+    ) -> Result<Vec<u8>, String> {
+        match self.broker_api.lock().unwrap().clone() {
+            Some(api) => api.query_message_by_key(
+                topic,
+                key,
+                max_num,
+                begin_timestamp,
+                end_timestamp,
+                false,
+            ),
+            None => Err("no broker api bound: query message needs a broker query".to_string()),
+        }
+    }
+
+    /// Java: `MQClientInstance#getConsumerStatus`
+    /// （`impl/factory/MQClientInstance.java:1138-1153`）的 pull 分支
+    /// （`DefaultMQPullConsumerImpl#getOffsetStore().cloneOffsetTable(topic)`）：
+    /// 路由快照队列 × 内存进度。
+    pub fn get_consumer_status(&self, topic: &str) -> BTreeMap<MessageQueue, i64> {
+        let mqs = self
+            .topic_subscribe_info
+            .lock()
+            .unwrap()
+            .get(topic)
+            .cloned()
+            .unwrap_or_default();
+        mqs.into_iter()
+            .map(|mq| {
+                let off =
+                    self.offset_store
+                        .read_offset(&self.consumer_group, &mq.topic, mq.queue_id);
+                (mq, off)
+            })
+            .collect()
+    }
+
+    /// `MQClientAPIImpl#getConsumeStats` 透传（与 push 面
+    /// `fetch_consume_stats` 同约定）；未绑定 `Err`。
+    pub fn fetch_consume_stats(&self, topic: Option<&str>) -> Result<Vec<u8>, String> {
+        match self.broker_api.lock().unwrap().clone() {
+            Some(api) => api.get_consume_stats(&self.consumer_group, topic),
+            None => Err("no broker api bound: fetch consume stats needs a broker query".to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod pull_consumer_tests {
     use super::*;
@@ -4411,5 +5179,469 @@ mod pull_consumer_tests {
         assert_eq!(empty.expression_type, "TAG");
         let star = build_subscription_data("T", "");
         assert_eq!(star.sub_string, "*");
+    }
+}
+
+#[cfg(test)]
+mod d1_consumer_tests {
+    use super::*;
+    use crate::client::rebalance::AllocateAveragelyByCircle;
+    use crate::common::message::MessageDecoder;
+    use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
+    use crate::remoting::net::{ProcessorFn, RemotingServer};
+    use crate::store::commit_log::MessageStoreConfig;
+
+    fn d1_broker(suffix: &str) -> Arc<crate::broker::in_process::InProcessBroker> {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rmq-d1c-{}-{}", std::process::id(), suffix));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 1024,
+            mapped_file_size_consume_queue: 32,
+            max_message_size: 1024 * 1024 * 4,
+            file_reserved_time: 72,
+            store_path_root_dir: dir,
+            ..Default::default()
+        };
+        Arc::new(crate::broker::in_process::InProcessBroker::new(config, 4))
+    }
+
+    fn d1_mq(topic: &str, queue_id: i32) -> MessageQueue {
+        MessageQueue {
+            topic: topic.to_string(),
+            broker_name: "broker-a".to_string(),
+            queue_id,
+        }
+    }
+
+    fn d1_put(
+        broker: &Arc<crate::broker::in_process::InProcessBroker>,
+        topic: &str,
+        queue_id: i32,
+        body: &[u8],
+    ) {
+        let mut m = Message::new(topic, None, None, body.to_vec());
+        broker.put_message(&mut m, queue_id).unwrap();
+    }
+
+    fn d1_push(group: &str, broker: Arc<crate::broker::in_process::InProcessBroker>) -> DefaultMQPushConsumer {
+        DefaultMQPushConsumer::new(group, broker)
+    }
+
+    fn d1_pull_started(
+        group: &str,
+        broker: Arc<crate::broker::in_process::InProcessBroker>,
+        topic: &str,
+    ) -> DefaultMQPullConsumer {
+        let c = DefaultMQPullConsumer::new(group, broker);
+        c.register_message_queue_listener(topic, Arc::new(|_, _, _| {}));
+        c.start();
+        c.update_topic_subscribe_info(topic, vec![d1_mq(topic, 0)]);
+        c
+    }
+
+    fn d1_ext(topic: &str, queue_id: i32, commit_offset: i64, body: &[u8]) -> MessageExt {
+        let host: std::net::SocketAddrV4 = "127.0.0.1:10911".parse().unwrap();
+        let mut e = MessageExt::new(topic, body.to_vec(), host);
+        e.queue_id = queue_id;
+        e.commit_log_offset = commit_offset;
+        e.store_host = host;
+        e.msg_id = "7F00000100002A9F0000000000000001".to_string();
+        e
+    }
+
+    fn ok_resp(cmd: &RemotingCommand) -> RemotingCommand {
+        RemotingCommand::create_response(ResponseCode::Success, cmd.opaque)
+    }
+
+    fn spawn_admin_fake(
+        handlers: Vec<(RequestCode, ProcessorFn)>,
+    ) -> (String, Arc<Mutex<Vec<RemotingCommand>>>) {
+        let captured: Arc<Mutex<Vec<RemotingCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let server = Arc::new(RemotingServer::bind("127.0.0.1:0").unwrap());
+        let addr = server.local_addr().unwrap().to_string();
+        for (code, h) in handlers {
+            let cloned = Arc::clone(&captured);
+            server.register_processor(
+                code,
+                Arc::new(move |cmd: &RemotingCommand| {
+                    cloned.lock().unwrap().push(cmd.clone());
+                    h(cmd)
+                }),
+            );
+        }
+        std::thread::spawn(move || {
+            server.run();
+        });
+        (addr, captured)
+    }
+
+    fn ext_str(cmd: &RemotingCommand, key: &str, val: &str) -> RemotingCommand {
+        let mut r = ok_resp(cmd);
+        r.set_ext_field(key, val);
+        r
+    }
+
+    /// D1 timestamp codec: format/parse roundtrip, leap day, rejections.
+    #[test]
+    fn d1_consume_timestamp_codec() {
+        assert_eq!(format_consume_timestamp(0), "19700101000000");
+        assert_eq!(parse_consume_timestamp("19700101000000"), Some(0));
+        assert_eq!(parse_consume_timestamp("20240229120000").unwrap(), {
+            let back = format_consume_timestamp(parse_consume_timestamp("20240229120000").unwrap());
+            assert_eq!(back, "20240229120000");
+            parse_consume_timestamp("20240229120000").unwrap()
+        });
+        assert_eq!(parse_consume_timestamp("20230229120000"), None);
+        assert_eq!(parse_consume_timestamp("20240102150405").unwrap(), {
+            let v = days_from_civil(2024, 1, 2) * 86_400_000 + 15 * 3_600_000 + 4 * 60_000 + 5 * 1000;
+            assert_eq!(parse_consume_timestamp("20240102150405"), Some(v));
+            v
+        });
+        for bad in ["", "2024010215040", "202401021504050", "2024abcd150405", "20241301120000", "20240101246000"] {
+            assert_eq!(parse_consume_timestamp(bad), None, "input: {}", bad);
+        }
+    }
+
+    /// D1 push strategy: default Averagely, setter swaps to ByCircle; rebalance honors it.
+    #[test]
+    fn d1_push_allocate_strategy() {
+        let broker = d1_broker("strat");
+        let p = d1_push("G-strat", Arc::clone(&broker));
+        for q in 0..4 {
+            d1_put(&broker, "T", q, b"x");
+        }
+        p.subscribe("T", "*");
+        p.update_topic_subscribe_info_when_subscription_changed(
+            "T",
+            (0..4).map(|q| d1_mq("T", q)).collect(),
+        );
+        let mut cids = HashMap::new();
+        cids.insert("T".to_string(), vec!["c0".to_string(), "c1".to_string()]);
+        let got: Vec<i32> = p
+            .do_rebalance("c0", &cids)
+            .iter()
+            .map(|r| r.mq.queue_id)
+            .collect();
+        assert_eq!(got, vec![0, 1], "Averagely 4q/2c: c0 takes [0,1]");
+        p.set_allocate_message_queue_strategy(Arc::new(AllocateAveragelyByCircle));
+        // incremental rebalance only dispatches newly added queues ([2]; [0] already
+        // owned), and drops queues no longer allocated ([1]).
+        let got2: Vec<i32> = p
+            .do_rebalance("c0", &cids)
+            .iter()
+            .map(|r| r.mq.queue_id)
+            .collect();
+        assert_eq!(got2, vec![2]);
+        let mut bal: Vec<i32> = p
+            .fetch_message_queues_in_balance("T")
+            .iter()
+            .map(|m| m.queue_id)
+            .collect();
+        bal.sort();
+        assert_eq!(bal, vec![0,2], "ByCircle 4q/2c: c0 owns [0,2]");
+        let _ = std::fs::remove_dir_all(broker.message_store.config.store_path_root_dir.clone());
+    }
+
+    /// D1 push knobs: maxReconsume default -1, timestamp default ~now-30min, bad ts rejects start.
+    #[test]
+    fn d1_push_reconsume_and_timestamp() {
+        let broker = d1_broker("knob");
+        let p = d1_push("G-knob", Arc::clone(&broker));
+        assert_eq!(p.get_max_reconsume_times(), -1);
+        p.set_max_reconsume_times(7);
+        assert_eq!(p.get_max_reconsume_times(), 7);
+        let ts = p.get_consume_timestamp();
+        let parsed = parse_consume_timestamp(&ts).expect("default timestamp parses");
+        let now = crate::client::process_queue::now_millis();
+        assert!(
+            (now - 30 * 60 * 1000 - parsed).abs() < 120_000,
+            "default ts {} not ~now-30min",
+            ts
+        );
+        p.set_consume_timestamp("20240102150405");
+        assert_eq!(p.get_consume_timestamp(), "20240102150405");
+        let bad = d1_push("G-knob-bad", Arc::clone(&broker));
+        bad.set_consume_timestamp("not-a-timestamp");
+        let e = bad.start_checked().unwrap_err();
+        assert!(e.contains("consumeTimestamp is invalid"), "actual: {}", e);
+        let _ = std::fs::remove_dir_all(broker.message_store.config.store_path_root_dir.clone());
+    }
+
+    /// D1 push subscription map + listener accessors.
+    #[test]
+    fn d1_push_subscription_and_listeners() {
+        let broker = d1_broker("sub");
+        let p = d1_push("G-sub", Arc::clone(&broker));
+        assert!(p.message_listener().is_none());
+        assert!(p.message_listener_orderly().is_none());
+        p.subscribe("T", "TagA || TagB");
+        p.subscribe_with_type("S", "a > 1", "SQL92");
+        let map = p.get_subscription_map();
+        assert_eq!(map.get("T").map(String::as_str), Some("TagA || TagB"));
+        assert_eq!(map.get("S").map(String::as_str), Some("a > 1"));
+        p.register_message_listener(Box::new(|_| {}));
+        assert!(p.message_listener().is_some());
+        p.register_message_listener_orderly(Arc::new(|_| ConsumeOrderlyStatus::Success));
+        assert!(p.message_listener_orderly().is_some());
+        let _ = std::fs::remove_dir_all(broker.message_store.config.store_path_root_dir.clone());
+    }
+
+    /// D1 push sendMessageBack: in-process fallback re-puts to %RETRY%; broker error also falls back.
+    #[test]
+    fn d1_push_send_message_back_fallback() {
+        let broker = d1_broker("back");
+        let p = d1_push("G-back", Arc::clone(&broker));
+        let mut msg = d1_ext("T", 0, 9, b"hi");
+        msg.reconsume_times = 2;
+        p.send_message_back(&msg, 3).expect("fallback ok");
+        let got = broker.get_message("%RETRY%G-back", 0, 0, 32);
+        assert_eq!(got.pull_status, PullStatus::Found);
+        assert_eq!(got.msg_found_list.len(), 1);
+        let back = &got.msg_found_list[0];
+        assert_eq!(back.message.topic, "%RETRY%G-back");
+        assert_eq!(
+            back.message.properties.get("RETRY_TOPIC").map(String::as_str),
+            Some("T")
+        );
+        assert_eq!(
+            back.message.properties.get("RECONSUME_TIME").map(String::as_str),
+            Some("3")
+        );
+        // broker-error path still lands in retry topic.
+        let (addr, _) = spawn_admin_fake(vec![(
+            RequestCode::ConsumerSendMsgBack,
+            Arc::new(|cmd: &RemotingCommand| {
+                RemotingCommand::create_response(ResponseCode::SystemError, cmd.opaque)
+            }),
+        )]);
+        p.bind_client_api(Arc::new(MQClientAPIImpl::new(&addr).expect("connect")));
+        let msg2 = d1_ext("T", 0, 10, b"hi2");
+        p.send_message_back_with_broker(&msg2, 3, Some("broker-a"))
+            .expect("error falls back to retry put");
+        let got2 = broker.get_message("%RETRY%G-back", 0, 1, 32);
+        assert_eq!(got2.pull_status, PullStatus::Found);
+        assert_eq!(got2.msg_found_list.len(), 1);
+        let _ = std::fs::remove_dir_all(broker.message_store.config.store_path_root_dir.clone());
+    }
+
+    /// D1 push balance + status + resetOffsetByTimestamp.
+    #[test]
+    fn d1_push_balance_status_reset() {
+        let broker = d1_broker("bal");
+        let p = d1_push("G-bal", Arc::clone(&broker));
+        d1_put(&broker, "T", 0, b"a");
+        d1_put(&broker, "T", 0, b"b");
+        p.subscribe("T", "*");
+        p.update_topic_subscribe_info_when_subscription_changed("T", vec![d1_mq("T", 0)]);
+        let mut cids = HashMap::new();
+        cids.insert("T".to_string(), vec!["c0".to_string()]);
+        p.do_rebalance("c0", &cids);
+        let bal = p.fetch_message_queues_in_balance("T");
+        assert_eq!(bal, vec![d1_mq("T", 0)]);
+        assert!(p.fetch_message_queues_in_balance("OTHER").is_empty());
+        let st = p.get_consumer_status("T");
+        assert_eq!(st.len(), 1);
+        assert_eq!(st.get(&d1_mq("T", 0)), Some(&-1));
+        assert!(!p.is_paused());
+        p.reset_offset_by_timestamp(0).expect("reset ok");
+        assert!(!p.is_paused(), "resume restores pause flag");
+        let st2 = p.get_consumer_status("T");
+        assert_eq!(st2.get(&d1_mq("T", 0)), Some(&2), "in-process search falls back to max");
+        assert!(p.fetch_message_queues_in_balance("T").is_empty(), "owned queues dropped");
+        let _ = std::fs::remove_dir_all(broker.message_store.config.store_path_root_dir.clone());
+    }
+
+    /// D1 push admin: in-process fallbacks + bound-api mapping.
+    #[test]
+    fn d1_push_admin_paths() {
+        let broker = d1_broker("adm");
+        let p = d1_push("G-adm", Arc::clone(&broker));
+        d1_put(&broker, "T", 0, b"a");
+        let mq = d1_mq("T", 0);
+        assert_eq!(p.max_offset(&mq).expect("max"), 1);
+        assert_eq!(p.min_offset(&mq).expect("min"), 0);
+        assert_eq!(p.search_offset(&mq, 0).expect("search"), 1);
+        assert!(p.earliest_msg_store_time(&mq).is_err());
+        assert!(p.view_message("ZZ").is_err());
+        assert!(p.view_message_by_topic("T", "not-an-id").is_err());
+        assert!(p.query_message("T", "k", 1, 0, 1).is_err());
+        assert!(p.fetch_consume_stats(None).is_err());
+
+        let (addr, captured) = spawn_admin_fake(vec![
+            (RequestCode::SearchOffsetByTimestamp, Arc::new(|cmd: &RemotingCommand| ext_str(cmd, "offset", "42"))),
+            (RequestCode::GetMaxOffset, Arc::new(|cmd: &RemotingCommand| ext_str(cmd, "offset", "77"))),
+            (RequestCode::GetMinOffset, Arc::new(|cmd: &RemotingCommand| ext_str(cmd, "offset", "7"))),
+            (
+                RequestCode::GetEarliestMsgStoretime,
+                Arc::new(|cmd: &RemotingCommand| ext_str(cmd, "timestamp", "123456")),
+            ),
+            (
+                RequestCode::ViewMessageById,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = ok_resp(cmd);
+                    r.body = Some(b"junk-not-a-message".to_vec());
+                    r
+                })),
+            (
+                RequestCode::QueryMessage,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = RemotingCommand::create_response(ResponseCode::TopicNotExist, cmd.opaque);
+                    r.remark = Some("nope".to_string());
+                    r
+                })),
+            (
+                RequestCode::GetConsumeStats,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = ok_resp(cmd);
+                    r.body = Some(br#"{"offsetTable":{}}"#.to_vec());
+                    r
+                })),
+        ]);
+        p.bind_client_api(Arc::new(MQClientAPIImpl::new(&addr).expect("connect")));
+        assert_eq!(p.search_offset(&mq, 9).expect("search"), 42);
+        assert_eq!(p.max_offset(&mq).expect("max"), 77);
+        assert_eq!(p.min_offset(&mq).expect("min"), 7);
+        assert_eq!(p.earliest_msg_store_time(&mq).expect("earliest"), 123456);
+        assert!(p.view_message("ZZ").is_err(), "junk body must not decode");
+        let good_id = MessageDecoder::create_message_id(&"127.0.0.1:10911".parse().unwrap(), 9);
+        assert!(p.view_message(&good_id).is_err());
+        let view_reqs: Vec<_> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.code == RequestCode::ViewMessageById as i32)
+            .cloned()
+            .collect();
+        assert_eq!(view_reqs.len(), 1);
+        assert_eq!(view_reqs[0].get_ext_field("offset"), Some("9"));
+        assert!(p.view_message_by_topic("T", &good_id).is_err());
+        assert!(p.query_message("T", "k", 1, 0, 1).unwrap_err().contains("nope"));
+        let stats = p.fetch_consume_stats(Some("T")).expect("stats");
+        assert_eq!(stats, br#"{"offsetTable":{}}"#.to_vec());
+        let got = captured.lock().unwrap();
+        let search = got.iter().find(|c| c.code == RequestCode::SearchOffsetByTimestamp as i32).expect("search frame");
+        assert_eq!(search.get_ext_field("topic"), Some("T"));
+        assert_eq!(search.get_ext_field("timestamp"), Some("9"));
+        let _ = std::fs::remove_dir_all(broker.message_store.config.store_path_root_dir.clone());
+    }
+
+    /// D1 pull: setRegisterTopics, offset store get/set, strategy, maxReconsume.
+    #[test]
+    fn d1_pull_registers_offsets_strategy_reconsume() {
+        let broker = d1_broker("pull1");
+        let mut c = DefaultMQPullConsumer::new("G-p1", Arc::clone(&broker));
+        c.set_register_topics(["A".to_string(), "B".to_string()].into_iter().collect());
+        let mut topics = c.register_topics();
+        topics.sort();
+        assert_eq!(topics, vec!["A".to_string(), "B".to_string()]);
+        c.offset_store().update_offset("G-p1", "T", 0, 5);
+        assert_eq!(c.offset_store().read_offset("G-p1", "T", 0), 5);
+        c.set_offset_store(OffsetStore::new());
+        assert_eq!(c.offset_store().read_offset("G-p1", "T", 0), -1);
+        assert_eq!(c.get_max_reconsume_times(), 16);
+        c.set_max_reconsume_times(3);
+        assert_eq!(c.get_max_reconsume_times(), 3);
+        let mqs: Vec<MessageQueue> = (0..4).map(|q| d1_mq("T", q)).collect();
+        let got = c.get_allocate_message_queue_strategy().allocate("c0", &mqs, &["c0".to_string(), "c1".to_string()]);
+        assert_eq!(got, mqs[0..2].to_vec());
+        c.set_allocate_message_queue_strategy(Arc::new(AllocateAveragelyByCircle));
+        let got2 = c.get_allocate_message_queue_strategy().allocate("c0", &mqs, &["c0".to_string(), "c1".to_string()]);
+        assert_eq!(got2, vec![mqs[0].clone(), mqs[2].clone()]);
+        let _ = std::fs::remove_dir_all(broker.message_store.config.store_path_root_dir.clone());
+    }
+
+    /// D1 pull sendMessageBack: fallback + group override over bound api.
+    #[test]
+    fn d1_pull_send_message_back() {
+        let broker = d1_broker("pull2");
+        let c = d1_pull_started("G-p2", Arc::clone(&broker), "T");
+        let msg = d1_ext("T", 0, 4, b"back");
+        c.send_message_back(&msg, 1).expect("fallback ok");
+        let got = broker.get_message("%RETRY%G-p2", 0, 0, 32);
+        assert_eq!(got.pull_status, PullStatus::Found);
+        assert_eq!(
+            got.msg_found_list[0].message.properties.get("RETRY_TOPIC").map(String::as_str),
+            Some("T")
+        );
+        assert_eq!(c.get_max_reconsume_times(), 16);
+
+        let (addr, captured) = spawn_admin_fake(vec![(
+            RequestCode::ConsumerSendMsgBack,
+            Arc::new(|cmd: &RemotingCommand| ok_resp(cmd)),
+        )]);
+        c.bind_broker_api(Arc::new(MQClientAPIImpl::new(&addr).expect("connect")));
+        let mut msg2 = d1_ext("T", 0, 5, b"back2");
+        c.send_message_back_with_group(&mut msg2, 2, None, Some("OVERRIDE"))
+            .expect("bound api ok");
+        let frames = captured.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].get_ext_field("group"), Some("OVERRIDE"));
+        assert_eq!(frames[0].get_ext_field("delayLevel"), Some("2"));
+        assert_eq!(frames[0].get_ext_field("maxReconsumeTimes"), Some("16"));
+        let _ = std::fs::remove_dir_all(broker.message_store.config.store_path_root_dir.clone());
+    }
+
+    /// D1 pull admin read ops + status + stats.
+    #[test]
+    fn d1_pull_admin_status_stats() {
+        let broker = d1_broker("pull3");
+        let c = d1_pull_started("G-p3", Arc::clone(&broker), "T");
+        d1_put(&broker, "T", 0, b"a");
+        let mq = d1_mq("T", 0);
+        assert_eq!(c.max_offset(&mq).expect("max"), 1);
+        assert_eq!(c.min_offset(&mq).expect("min"), 0);
+        assert_eq!(c.search_offset(&mq, 0).expect("search"), 1);
+        assert!(c.earliest_msg_store_time(&mq).is_err());
+        assert!(c.view_message("ZZ").is_err());
+        assert!(c.view_message_by_topic("T", "bogus").is_err());
+        assert!(c.query_message("T", "k", 1, 0, 1).is_err());
+        assert!(c.fetch_consume_stats(None).is_err());
+        c.update_consume_offset(&mq, 9).expect("update");
+        let st = c.get_consumer_status("T");
+        assert_eq!(st.get(&mq), Some(&9));
+
+        let (addr, _) = spawn_admin_fake(vec![
+            (RequestCode::SearchOffsetByTimestamp, Arc::new(|cmd: &RemotingCommand| ext_str(cmd, "offset", "42"))),
+            (RequestCode::GetMaxOffset, Arc::new(|cmd: &RemotingCommand| ext_str(cmd, "offset", "77"))),
+            (RequestCode::GetMinOffset, Arc::new(|cmd: &RemotingCommand| ext_str(cmd, "offset", "7"))),
+            (
+                RequestCode::GetEarliestMsgStoretime,
+                Arc::new(|cmd: &RemotingCommand| ext_str(cmd, "timestamp", "123456")),
+            ),
+            (
+                RequestCode::ViewMessageById,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = ok_resp(cmd);
+                    r.body = Some(b"junk-not-a-message".to_vec());
+                    r
+                })),
+            (
+                RequestCode::QueryMessage,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = RemotingCommand::create_response(ResponseCode::TopicNotExist, cmd.opaque);
+                    r.remark = Some("gone".to_string());
+                    r
+                })),
+            (
+                RequestCode::GetConsumeStats,
+                Arc::new(|cmd: &RemotingCommand| {
+                    let mut r = ok_resp(cmd);
+                    r.body = Some(br#"{"offsetTable":{"T@0":1}}"#.to_vec());
+                    r
+                })),
+        ]);
+        c.bind_broker_api(Arc::new(MQClientAPIImpl::new(&addr).expect("connect")));
+        assert_eq!(c.search_offset(&mq, 9).expect("search"), 42);
+        assert_eq!(c.max_offset(&mq).expect("max"), 77);
+        assert_eq!(c.min_offset(&mq).expect("min"), 7);
+        assert_eq!(c.earliest_msg_store_time(&mq).expect("earliest"), 123456);
+        let good_id = MessageDecoder::create_message_id(&"127.0.0.1:10911".parse().unwrap(), 9);
+        assert!(c.view_message(&good_id).is_err(), "junk body must not decode");
+        assert!(c.view_message_by_topic("T", &good_id).is_err());
+        assert!(c.query_message("T", "k", 1, 0, 1).unwrap_err().contains("gone"));
+        let stats = c.fetch_consume_stats(None).expect("stats");
+        assert_eq!(stats, br#"{"offsetTable":{"T@0":1}}"#.to_vec());
+        let _ = std::fs::remove_dir_all(broker.message_store.config.store_path_root_dir.clone());
     }
 }
