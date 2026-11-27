@@ -30,6 +30,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
+use super::zip;
+
 // ---------------------------------------------------------------------------
 // 常量 —— 对齐 org.apache.rocketmq.common.message.MessageDecoder / MessageConst
 // ---------------------------------------------------------------------------
@@ -223,6 +225,9 @@ pub struct Message {
     pub body: Vec<u8>,
     /// RocketMQ 自身不使用，保留给业务
     pub flag: i32,
+    /// Java: `Message#transactionId`（Message.java:32,203-209）——内存字段，
+    /// 从不参与任何线格式序列化（`MessageDecoder#encodeMessage` 亦不写它）。
+    pub transaction_id: Option<String>,
 }
 
 impl Message {
@@ -239,7 +244,127 @@ impl Message {
             properties,
             body,
             flag: 0,
+            transaction_id: None,
         }
+    }
+
+    /// Java: `Message#putProperty`（Message.java:69-75，包内可见；Rust 侧取 `pub` 以便
+    /// 同仓 producer/store 链路复用，语义同为无校验直写）。
+    pub fn put_property(&mut self, name: &str, value: &str) {
+        self.properties.insert(name.to_string(), value.to_string());
+    }
+
+    /// Java: `Message#clearProperty`（Message.java:77-81）。
+    pub fn clear_property(&mut self, name: &str) {
+        self.properties.remove(name);
+    }
+
+    /// Java: `Message#putUserProperty`（Message.java:83-97）——拒绝系统保留键
+    /// （`MessageConst#STRING_HASH_SET`，对齐 `RuntimeException` 面）与空名/空值
+    /// （对齐 `IllegalArgumentException` 面）；Rust 侧以 `Err(String)` 表达两类抛错。
+    pub fn put_user_property(&mut self, name: &str, value: &str) -> Result<(), String> {
+        if message_const::string_hash_set().contains(name) {
+            return Err(format!(
+                "The Property<{}> is used by system, input another please（Message.java:85-86）",
+                name
+            ));
+        }
+        if name.trim().is_empty() || value.trim().is_empty() {
+            return Err(
+                "The name or value of property can not be null or blank string!（Message.java:89-92）"
+                    .to_string(),
+            );
+        }
+        self.put_property(name, value);
+        Ok(())
+    }
+
+    /// Java: `Message#getUserProperty`（Message.java:99-101）。
+    pub fn get_user_property(&self, name: &str) -> Option<&String> {
+        self.properties.get(name)
+    }
+
+    /// Java: `Message#getProperty`（Message.java:103-109，读不到返回 null；
+    /// Rust 侧为 `None`；Java 的懒初始化空 map 此处自然等价）。
+    pub fn get_property(&self, name: &str) -> Option<&String> {
+        self.properties.get(name)
+    }
+
+    /// Java: `Message#getTags`（Message.java:119-121）。
+    pub fn get_tags(&self) -> Option<&String> {
+        self.get_property(message_const::PROPERTY_TAGS)
+    }
+
+    /// Java: `Message#setTags`（Message.java:123-125）。
+    pub fn set_tags(&mut self, tags: &str) {
+        self.put_property(message_const::PROPERTY_TAGS, tags);
+    }
+
+    /// Java: `Message#getKeys`（Message.java:127-129 的 `getProperty(KEYS)` 读面）。
+    pub fn get_keys(&self) -> Option<&String> {
+        self.get_property(message_const::PROPERTY_KEYS)
+    }
+
+    /// Java: `Message#setKeys(String)`（Message.java:65-67）。
+    pub fn set_keys(&mut self, keys: &str) {
+        self.put_property(message_const::PROPERTY_KEYS, keys);
+    }
+
+    /// Java: `Message#setKeys(Collection<String>)`（Message.java:131-139）——
+    /// `KEY_SEPARATOR`（单空格）连接后整体 `trim`（首尾空白与末尾多余分隔符同除）。
+    pub fn set_keys_collection<I, S>(&mut self, keys: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let joined = keys
+            .into_iter()
+            .map(|k| k.as_ref().to_string())
+            .collect::<Vec<_>>()
+            .join(message_const::KEY_SEPARATOR);
+        self.set_keys(joined.trim());
+    }
+
+    /// Java: `Message#getBuyerId`（Message.java:195-197）。
+    pub fn get_buyer_id(&self) -> Option<&String> {
+        self.get_property(message_const::PROPERTY_BUYER_ID)
+    }
+
+    /// Java: `Message#setBuyerId`（Message.java:199-201）。
+    pub fn set_buyer_id(&mut self, buyer_id: &str) {
+        self.put_property(message_const::PROPERTY_BUYER_ID, buyer_id);
+    }
+
+    /// Java: `Message#setInstanceId`（Message.java:167-169）。
+    pub fn set_instance_id(&mut self, instance_id: &str) {
+        self.put_property(message_const::PROPERTY_INSTANCE_ID, instance_id);
+    }
+
+    /// Java: `Message#isWaitStoreMsgOK`（Message.java:154-161）——缺属性默认为 true；
+    /// `Boolean#parseBoolean` 仅 `"true"`（大小写不敏感）为 true。
+    pub fn is_wait_store_msg_ok(&self) -> bool {
+        match self.properties.get(message_const::PROPERTY_WAIT_STORE_MSG_OK) {
+            None => true,
+            Some(v) => v.eq_ignore_ascii_case("true"),
+        }
+    }
+
+    /// Java: `Message#setWaitStoreMsgOK`（Message.java:163-165）。
+    pub fn set_wait_store_msg_ok(&mut self, wait: bool) {
+        self.put_property(
+            message_const::PROPERTY_WAIT_STORE_MSG_OK,
+            if wait { "true" } else { "false" },
+        );
+    }
+
+    /// Java: `Message#getTransactionId`（Message.java:203-205）。
+    pub fn get_transaction_id(&self) -> Option<&String> {
+        self.transaction_id.as_ref()
+    }
+
+    /// Java: `Message#setTransactionId`（Message.java:207-209）。
+    pub fn set_transaction_id(&mut self, transaction_id: String) {
+        self.transaction_id = Some(transaction_id);
     }
 
     pub fn set_property(&mut self, key: &str, value: &str) {
@@ -271,8 +396,15 @@ impl Message {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MessageExt {
     pub message: Message,
+    /// Java: `MessageExt#brokerName`（MessageExt.java:30）——线外字段，
+    /// 从不参与 CommitLog 编解码（decode 置 `None`，由路由层回填）。
+    pub broker_name: Option<String>,
     /// Broker 分配的队列编号
     pub queue_id: i32,
+    /// Java: `MessageExt#storeSize`（MessageExt.java:34,224-230）——CommitLog 记录总长；
+    /// `encode` 在 `>0` 时复用为 TOTALSIZE 与缓冲大小（MessageDecoder.java:171-175），
+    /// `decode` 回填实测总长（MessageDecoder.java:283-284）。
+    pub store_size: i32,
     /// 队列内逻辑序号
     pub queue_offset: i64,
     /// CommitLog 物理偏移（= msgId 中的 offset 部分）
@@ -284,6 +416,13 @@ pub struct MessageExt {
     pub store_timestamp: i64,
     /// V4 主地址（兼容旧链路；V6 消息时为占位，真实值见 `store_host_v6`）。
     pub store_host: SocketAddrV4,
+    /// Java: `MessageExt#msgId`（MessageExt.java:43,180-186）——decode 时由
+    /// storeHost + commitLogOffset 拼出（MessageDecoder.java:377-380）。
+    pub msg_id: String,
+    /// Java: `MessageExt#bodyCRC`（MessageExt.java:45,200-206）——encode 原样写出
+    /// （MessageDecoder.java:203-204），由存储链路按原文设置
+    /// （`CommitLog#putMessage` 调 `UtilAll#crc32(msg.getBody())`，CommitLog.java:594）。
+    pub body_crc: i32,
     pub reconsume_times: i32,
     pub prepared_transaction_offset: i64,
     /// Java: `Message#transactionId` —— 内存字段（`setTransactionId`），
@@ -300,7 +439,9 @@ impl MessageExt {
     pub fn new(topic: &str, body: Vec<u8>, born_host: SocketAddrV4) -> Self {
         Self {
             message: Message::new(topic, None, None, body),
+            broker_name: None,
             queue_id: 0,
+            store_size: 0,
             queue_offset: 0,
             commit_log_offset: 0,
             sys_flag: 0,
@@ -308,6 +449,8 @@ impl MessageExt {
             born_host,
             store_timestamp: 0,
             store_host: born_host,
+            msg_id: String::new(),
+            body_crc: 0,
             reconsume_times: 0,
             prepared_transaction_offset: 0,
             transaction_id: None,
@@ -380,18 +523,56 @@ impl MessageExt {
         }
     }
 
+    /// Java: `MessageExt#setBornHostV6Flag`（MessageExt.java:198）。
+    pub fn set_born_host_v6_flag(&mut self) {
+        self.sys_flag |= message_sys_flag::BORNHOST_V6_FLAG;
+    }
+
+    /// Java: `MessageExt#setStoreHostAddressV6Flag`（MessageExt.java:196）。
+    pub fn set_store_host_address_v6_flag(&mut self) {
+        self.sys_flag |= message_sys_flag::STOREHOSTADDRESS_V6_FLAG;
+    }
+
+    /// Java: `MessageExt#parseTopicFilterType`（MessageExt.java:63-69）——
+    /// `MULTI_TAGS_FLAG` 置位为 MULTI_TAG，否则 SINGLE_TAG。
+    /// 注：`TopicFilterType` 枚举原文在 `org.apache.rocketmq.common` 包
+    /// （`TopicFilterType.java` 未收录于本地 ref，见上报），此处同包定义以补齐调用面。
+    pub fn parse_topic_filter_type(sys_flag: i32) -> TopicFilterType {
+        if (sys_flag & message_sys_flag::MULTI_TAGS_FLAG) == message_sys_flag::MULTI_TAGS_FLAG {
+            TopicFilterType::MultiTag
+        } else {
+            TopicFilterType::SingleTag
+        }
+    }
+
+    /// Java: `MessageExt#getBornHostBytes`（MessageExt.java:96-102）——V4 为 8 字节
+    ///（IP 4 + port 4 大端），V6 为 20 字节（IP 16 + port 4 大端）。
+    pub fn get_born_host_bytes(&self) -> Vec<u8> {
+        socket_address_to_bytes(&self.born_socket_addr())
+    }
+
+    /// Java: `MessageExt#getStoreHostBytes`（MessageExt.java:104-110）。
+    pub fn get_store_host_bytes(&self) -> Vec<u8> {
+        socket_address_to_bytes(&self.store_socket_addr())
+    }
+
     /// Java: `DefaultMQPushConsumerImpl#pullCallback` 的 PullResult 还原与
     /// `EndTransactionProcessor#checkTransactionState` 的半消息还原的同构抽取 ——
     /// 均是 `MessageDecoder#decode` 出 `DecodedMessage` 后逐字段回填 `MessageExt`；
     /// `transactionId` 为 `Message#setTransactionId` 内存字段，从不进 CommitLog，
-    /// 此处恒为 `None`，由调用方回填。
+    /// 此处恒为 `None`，由调用方回填；`brokerName` 同为线外字段，置 `None`。
+    /// `storeSize/bodyCRC/msgId` 按 `MessageDecoder#decode`（266-384 行）回填，
+    /// 使重编码与 `storeSize` 结转与 Java 一致。
     pub fn from_decoded(dm: &DecodedMessage) -> Self {
         let mut message = Message::new(&dm.topic, None, None, dm.body.clone());
         message.properties = dm.properties.clone();
         message.flag = dm.flag;
+        let store_addr = dm.store_socket_addr();
         Self {
             message,
+            broker_name: None,
             queue_id: dm.queue_id,
+            store_size: dm.total_size as i32,
             queue_offset: dm.queue_offset,
             commit_log_offset: dm.physical_offset,
             sys_flag: dm.sys_flag,
@@ -399,6 +580,8 @@ impl MessageExt {
             born_host: dm.born_host,
             store_timestamp: dm.store_timestamp,
             store_host: dm.store_host,
+            msg_id: MessageDecoder::create_message_id(&store_addr, dm.physical_offset),
+            body_crc: dm.body_crc,
             reconsume_times: dm.reconsume_times,
             prepared_transaction_offset: dm.prepared_transaction_offset,
             transaction_id: None,
@@ -424,17 +607,12 @@ pub struct MessageExtBrokerInner {
 }
 
 impl MessageExtBrokerInner {
-    pub fn from_ext(mut ext: MessageExt) -> Self {
-        // Java: producer 侧 MessageClientIDSetter 在发送前注入 UNIQ_KEY
-        // → broker encode 的属性串**包含** UNIQ_KEY。此处补设后再编码，
-        // 保证序列化字节与 Java 一致（此前先编码后插入导致 UNIQ_KEY 丢失）。
-        // V6 时用通用地址拼 uniq（V4 保持旧 `ip:port` 格式以兼容旧单测）。
-        if !ext.message.properties.contains_key(message_const::PROPERTY_UNIQ_KEY) {
-            let uniq = format!("{}#{}", hex_socket_addr(&ext.born_socket_addr()), gen_uniq_seq());
-            ext.message
-                .properties
-                .insert(message_const::PROPERTY_UNIQ_KEY.to_string(), uniq);
-        }
+    pub fn from_ext(ext: MessageExt) -> Self {
+        // Java: `MessageDecoder#encode(MessageExtBrokerInner)`（MessageDecoder.java:156-264）
+        // 编码侧不伪造缺失的 UNIQ_KEY，只透传已有属性（MessageDecoder.java:246-252
+        // 写 propertiesBytes 原样）；uniqID 由 producer 侧 `MessageClientIDSetter#createUniqID`
+        // / `generateOffsetMsgId` 在发送前注入，broker 不补设（此前此处自动合成已删除）。
+        // 解码只做透传，不补不改。
         // Java: MessageExtBrokerInner#init 预先编码 properties 与 tagsCode
         let has_tag = ext
             .message
@@ -480,40 +658,60 @@ impl MessageDecoder {
     /// 若 sysFlag 置压缩位但 needCompress=false，按 Java 直接写原文（不压缩）。
     pub fn encode(inner: &MessageExtBrokerInner) -> Vec<u8> {
         Self::encode_with_compress(inner, false)
-            .expect("encode_with_compress(needCompress=false) 不应失败（std-only 无压缩路径）")
+            .expect("encode_with_compress(needCompress=false) 不应失败")
     }
 
-    /// Java: `MessageDecoder#encode(messageExt, needCompress)`（MessageDecoder.java:156-169）——
-    /// `needCompress && (sysFlag & COMPRESSED_FLAG)==COMPRESSED_FLAG` 时才压缩；
-    /// std-only 无 zip，实现遇到该组合返回明确错误而非静默写原文。
+    /// Java: `MessageDecoder#encode(messageExt, needCompress)`（MessageDecoder.java:156-264）——
+    /// `needCompress && (sysFlag & COMPRESSED_FLAG)==COMPRESSED_FLAG` 时用
+    /// `UtilAll#compress(body, 5)`（`Deflater(5)`）压缩后写压缩体（167-169 行）；
+    /// 否则写原文。BODYCRC 原样写 `messageExt.getBodyCRC()`（203-204 行，
+    /// 由存储链路按原文预设，CommitLog.java:594）；`storeSize>0` 时复用为
+    /// TOTALSIZE 与缓冲大小（171-175 行）。
     pub fn encode_with_compress(
         inner: &MessageExtBrokerInner,
         need_compress: bool,
     ) -> Result<Vec<u8>, String> {
         let ext = &inner.message_ext;
-        // Java 167-169：双条件才压缩；std-only 无法压缩 → 显式报错
-        if need_compress
+        // Java 167-169：双条件才压缩（`UtilAll#compress(body, 5)`）。
+        let new_body: Vec<u8> = if need_compress
             && (ext.sys_flag & message_sys_flag::COMPRESSED_FLAG)
                 == message_sys_flag::COMPRESSED_FLAG
         {
-            return Err("std-only 无 zip：sysFlag 置位 COMPRESSED_FLAG 且 needCompress=true，无法压缩（对齐 MessageDecoder.java:167-169）".to_string());
-        }
-        let body = &ext.message.body;
+            zip::compress_level(&ext.message.body, 5).map_err(|e| {
+                format!("压缩失败（UtilAll.compress(body, 5)，MessageDecoder.java:168）：{}", e)
+            })?
+        } else {
+            ext.message.body.clone()
+        };
+        let body = &new_body;
         let topic = ext.message.topic.as_bytes();
         let props = &inner.bytes_props;
 
         let born_len = bornhost_length(ext.sys_flag);
         let store_len = storehost_length(ext.sys_flag);
         // Java 176-194：storeSize 按变长 host 累加
-        let header_len = 4 + 4 + 4 + 4 + 4 + 8 + 8 + 4 + 8 + born_len + 8 + store_len + 4 + 8;
-        let total = header_len + 4 + body.len() + 1 + topic.len() + 2 + props.len();
+        let computed = 4 + 4 + 4 + 4 + 4 + 8 + 8 + 4 + 8 + born_len + 8 + store_len + 4 + 8
+            + 4
+            + body.len()
+            + 1
+            + topic.len()
+            + 2
+            + props.len();
+        // Java 171-175：storeSize>0 时复用（TOTALSIZE 写该值）。
+        // 偏差说明：storeSize 陈旧偏小时 Java 抛 BufferOverflowException，
+        // 此处 Vec 会自动扩容但仍写陈旧 TOTALSIZE（调用方须保证一致，如 decode 回填值）。
+        let total = if ext.store_size > 0 {
+            ext.store_size as usize
+        } else {
+            computed
+        };
         debug_assert!(topic.len() <= u8::MAX as usize, "topic 超长");
         debug_assert!(props.len() <= u16::MAX as usize, "properties 超长");
 
         let mut buf = Vec::with_capacity(total);
         put_i32(&mut buf, total as i32); // 1 TOTALSIZE
         put_i32(&mut buf, MESSAGE_MAGIC_CODE); // 2 MAGICCODE
-        put_i32(&mut buf, crc32(body)); // 3 BODYCRC（未压缩路径与 Java getBodyCRC 一致）
+        put_i32(&mut buf, ext.body_crc); // 3 BODYCRC（透传，Java 203-204；原文 CRC 由 CommitLog.java:594 预设）
         put_i32(&mut buf, ext.queue_id); // 4 QUEUEID
         put_i32(&mut buf, ext.message.flag); // 5 FLAG
         put_i64(&mut buf, ext.queue_offset); // 6 QUEUEOFFSET
@@ -525,7 +723,7 @@ impl MessageDecoder {
         put_store_host(&mut buf, ext); // 12 STOREHOST（8/20 变长）
         put_i32(&mut buf, ext.reconsume_times); // 13 RECONSUMETIMES
         put_i64(&mut buf, ext.prepared_transaction_offset); // 14 PREPARED_TX_OFFSET
-        put_i32(&mut buf, body.len() as i32); // 15a BODY length
+        put_i32(&mut buf, body.len() as i32); // 15a BODY length（压缩时为压缩体长度，Java 170/252）
         buf.extend_from_slice(body); // 15b body
         buf.push(topic.len() as u8); // 16a TOPIC length (1 字节)
         buf.extend_from_slice(topic); // 16b topic
@@ -536,9 +734,8 @@ impl MessageDecoder {
 
     /// Java: MessageDecoder.decode(ByteBuffer, ...)（MessageDecoder.java:266-392）
     ///
-    /// 从 CommitLog 字节流还原消息。失败返回 None（长度不足 / 魔数不符）。
-    /// 旧签名保留：等价于 readBody=true + deCompress=true；
-    /// 压缩位若置位则返回 None（无法解压，避免静默透传；显式错误见 `decode_with_flags`）。
+    /// 从 CommitLog 字节流还原消息。失败返回 None（长度不足 / 魔数不符 / 解压失败）。
+    /// 旧签名保留：等价于 readBody=true + deCompress=true。
     pub fn decode(bytes: &[u8]) -> Option<DecodedMessage> {
         match Self::decode_with_flags(bytes, true, true) {
             Ok(opt) => opt,
@@ -549,7 +746,8 @@ impl MessageDecoder {
     /// Java: `MessageDecoder#decode(byteBuffer, readBody, deCompressBody[, isClient])`
     /// （MessageDecoder.java:266-392）——
     /// `readBody=false` 跳过 body（置空但仍正确定位 topic/props）；
-    /// `deCompress && 压缩位` 时返回显式 `std-only 无 zip` 错误而非静默透传。
+    /// `deCompress && 压缩位` 时用 `UtilAll#uncompress` 解压（351-353 行）。
+    /// 解压失败返回 `Err`（Java 侧进 catch 返回 null；`decode` 将其映射为 `None`）。
     pub fn decode_with_flags(
         bytes: &[u8],
         read_body: bool,
@@ -558,10 +756,25 @@ impl MessageDecoder {
         if bytes.len() < 4 {
             return Ok(None);
         }
-        let total_size = get_i32(bytes, 0) as usize;
-        // Java 283-284：storeSize 非法直接进 catch→null
-        if total_size < PHY_MSG_HEADER_SIZE || bytes.len() < total_size {
-            return Ok(None);
+        let total_size_declared = get_i32(bytes, 0);
+        // Java: `MessageDecoder#decode`（MessageDecoder.java:266-284）——先读帧头声明的
+        // TOTALSIZE/storeSize，再与剩余缓冲比对；声明值非法或截断属损坏帧。
+        // 注：Java 侧进 catch 返回 null；此处 `decode_with_flags` 返回 Err，
+        // 外层 `decode` 仍映射为 None 以对齐 Java null 语义。
+        // 显式守卫负值，避免 `as usize` 回绕导致越界读（MessageDecoder.java:283-284）。
+        if total_size_declared < PHY_MSG_HEADER_SIZE as i32 {
+            return Err(format!(
+                "损坏帧：声明总长度非法 {}（MessageDecoder.java:283-284）",
+                total_size_declared
+            ));
+        }
+        let total_size = total_size_declared as usize;
+        if bytes.len() < total_size {
+            return Err(format!(
+                "损坏帧：截断，声明总长度 {} 大于剩余缓冲 {}（MessageDecoder.java:266-284）",
+                total_size,
+                bytes.len()
+            ));
         }
         if get_i32(bytes, 4) != MESSAGE_MAGIC_CODE {
             // 魔数不符：非正常消息（空洞或未知格式）
@@ -571,13 +784,9 @@ impl MessageDecoder {
             return Ok(None);
         }
         let sys_flag = get_i32(bytes, SYSFLAG_POSITION);
-        // Java 351：只认位；std-only 无解压能力 → 显式错误
-        if decompress
-            && (sys_flag & message_sys_flag::COMPRESSED_FLAG)
-                == message_sys_flag::COMPRESSED_FLAG
-        {
-            return Err("std-only 无 zip：遇到 COMPRESSED_FLAG 置位，无法解压（对齐 MessageDecoder.java:351-353），请上层处理压缩体".to_string());
-        }
+        // Java 351：只认压缩位；本实现具备解压能力（`super::zip::uncompress`）。
+        let compressed = (sys_flag & message_sys_flag::COMPRESSED_FLAG)
+            == message_sys_flag::COMPRESSED_FLAG;
         let born_len = bornhost_length(sys_flag);
         let store_len = storehost_length(sys_flag);
 
@@ -610,13 +819,32 @@ impl MessageDecoder {
         if pos + 4 > total_size {
             return Ok(None);
         }
-        let body_len = get_i32(bytes, pos) as usize;
+        let body_len_raw = get_i32(bytes, pos);
+        // Java: `MessageDecoder#decode`（MessageDecoder.java:335-342）——bodyLen 负值属损坏帧。
+        if body_len_raw < 0 {
+            return Err(format!(
+                "损坏帧：非法 bodyLen {}（MessageDecoder.java:335-342）",
+                body_len_raw
+            ));
+        }
+        let body_len = body_len_raw as usize;
         pos += 4;
         if pos + body_len > total_size {
-            return Ok(None);
+            return Err(format!(
+                "损坏帧：body 越界，pos {} + len {} 超出声明总长度 {}（MessageDecoder.java:335-342）",
+                pos, body_len, total_size
+            ));
         }
         let body: Vec<u8> = if read_body {
-            bytes[pos..pos + body_len].to_vec()
+            // Java 343-359：仅 bodyLen>0 时读；deCompressBody && 压缩位 → uncompress。
+            let raw = &bytes[pos..pos + body_len];
+            if decompress && compressed {
+                zip::uncompress(raw).map_err(|e| {
+                    format!("解压失败（UtilAll.uncompress，MessageDecoder.java:352）：{}", e)
+                })?
+            } else {
+                raw.to_vec()
+            }
         } else {
             Vec::new()
         };
@@ -634,10 +862,22 @@ impl MessageDecoder {
         if pos + 2 > total_size {
             return Ok(None);
         }
-        let props_len = get_i16(bytes, pos) as usize;
+        let props_len_raw = get_i16(bytes, pos);
+        // Java: `MessageDecoder#decode`（MessageDecoder.java:360-376）——propertiesLength
+        // 为 short，负值/越界属损坏帧；显式守卫负值，避免 `as usize` 回绕导致越界读。
+        if props_len_raw < 0 {
+            return Err(format!(
+                "损坏帧：非法 propertiesLen {}（MessageDecoder.java:360-376）",
+                props_len_raw
+            ));
+        }
+        let props_len = props_len_raw as usize;
         pos += 2;
         if pos + props_len > total_size {
-            return Ok(None);
+            return Err(format!(
+                "损坏帧：properties 越界，pos {} + len {} 超出声明总长度 {}（MessageDecoder.java:360-376）",
+                pos, props_len, total_size
+            ));
         }
         let properties = decode_properties(&bytes[pos..pos + props_len]);
 
@@ -717,6 +957,234 @@ impl MessageDecoder {
         };
         Ok(MessageId { address, offset })
     }
+
+    /// Java: `MessageDecoder#decodeProperties(ByteBuffer)`（MessageDecoder.java:108-142）——
+    /// 仅读 `SYSFLAG_POSITION` 处 sysFlag 推导 V6 变长，定位 topic/属性区后只解属性，
+    /// 不做全解码。`propertiesLength<=0` 时返回 `None`（对齐 Java 返回 null，140-141 行）。
+    /// 越界（Java 侧抛错）此处收敛为 `None`。
+    pub fn decode_buffer_properties(bytes: &[u8]) -> Option<HashMap<String, String>> {
+        // 108-111：读 sysFlag + 推导 V6 变长
+        if bytes.len() < SYSFLAG_POSITION + 4 {
+            return None;
+        }
+        let sys_flag = get_i32(bytes, SYSFLAG_POSITION);
+        let bornhost_len = bornhost_length(sys_flag);
+        let storehost_len = storehost_length(sys_flag);
+        // 112-125：bodySizePosition
+        let body_size_position = 4 + 4 + 4 + 4 + 4 + 8 + 8 + 4 + 8
+            + bornhost_len
+            + 8
+            + storehost_len
+            + 4
+            + 8;
+        if bytes.len() < body_size_position + 4 {
+            return None;
+        }
+        // 126-130：topicLengthPosition + propertiesLength 定位
+        let body_len = get_i32(bytes, body_size_position);
+        if body_len < 0 {
+            return None;
+        }
+        let topic_length_position = body_size_position + 4 + body_len as usize;
+        if bytes.len() < topic_length_position + 1 {
+            return None;
+        }
+        let topic_len = bytes[topic_length_position] as usize;
+        if bytes.len() < topic_length_position + 1 + topic_len + 2 {
+            return None;
+        }
+        let properties_length =
+            get_i16(bytes, topic_length_position + 1 + topic_len) as i32;
+        // 134-141：>0 才读属性串
+        if properties_length <= 0 {
+            return None;
+        }
+        let start = topic_length_position + 1 + topic_len + 2;
+        if bytes.len() < start + properties_length as usize {
+            return None;
+        }
+        Some(decode_properties(
+            &bytes[start..start + properties_length as usize],
+        ))
+    }
+
+    /// Java: `MessageDecoder#encodeMessage(Message)`（MessageDecoder.java:474-512）——
+    /// 轻量单消息线格式（批量负载用，无 topic 字段）：
+    /// TOTALSIZE / MAGIC(0) / BODYCRC(0) / FLAG / BODY / PROPERTIES。
+    /// 注：Java 482 行 `sysFlag` 局部量从未使用，此处略去（无字节影响）。
+    pub fn encode_message(message: &Message) -> Vec<u8> {
+        let body = &message.body;
+        let properties_bytes = encode_properties(&message.properties);
+        // Java 483-488（注：propertiesLength 以 short 写出；此处长度同样截为低 16 位，
+        // 与 Java `(short)` 强转一致；超限属调用方错误，见 debug_assert）。
+        debug_assert!(
+            properties_bytes.len() <= u16::MAX as usize,
+            "properties 超长（Java 按 short 截断）"
+        );
+        let store_size = 4 + 4 + 4 + 4 + 4 + body.len() + 2 + properties_bytes.len();
+        let mut buf = Vec::with_capacity(store_size);
+        put_i32(&mut buf, store_size as i32); // 1 TOTALSIZE
+        put_i32(&mut buf, 0); // 2 MAGICCODE（Java 写 0）
+        put_i32(&mut buf, 0); // 3 BODYCRC（Java 写 0）
+        put_i32(&mut buf, message.flag); // 4 FLAG
+        put_i32(&mut buf, body.len() as i32); // 5 BODY
+        buf.extend_from_slice(body);
+        put_i16(&mut buf, properties_bytes.len() as i16); // 6 properties
+        buf.extend_from_slice(&properties_bytes);
+        buf
+    }
+
+    /// Java: `MessageDecoder#decodeMessage(ByteBuffer)`（MessageDecoder.java:514-543）——
+    /// 上之逆操作。`Message.topic` 置空串（Java 侧保持 null；Rust 无 null，见偏差上报）。
+    /// 截断/越界时返回 `Err`（Java 侧抛 `Exception`）。
+    pub fn decode_message(bytes: &[u8]) -> Result<Message, String> {
+        if bytes.len() < 22 {
+            return Err("decodeMessage 截断：不足 22 字节头（MessageDecoder.java:514-543）".to_string());
+        }
+        let mut pos = 0usize;
+        pos += 4; // 1 TOTALSIZE
+        pos += 4; // 2 MAGICCODE
+        pos += 4; // 3 BODYCRC
+        let flag = get_i32(bytes, pos); // 4 FLAG
+        pos += 4;
+        let body_len = get_i32(bytes, pos); // 5 BODY
+        if body_len < 0 {
+            return Err(format!("decodeMessage 非法 bodyLen {}", body_len));
+        }
+        pos += 4;
+        if bytes.len() < pos + body_len as usize + 2 {
+            return Err("decodeMessage 截断：body/properties 不足".to_string());
+        }
+        let body = bytes[pos..pos + body_len as usize].to_vec();
+        pos += body_len as usize;
+        let props_len = get_i16(bytes, pos);
+        if props_len < 0 {
+            return Err(format!("decodeMessage 非法 propertiesLen {}", props_len));
+        }
+        pos += 2;
+        if bytes.len() < pos + props_len as usize {
+            return Err("decodeMessage 截断：properties 不足".to_string());
+        }
+        let properties = decode_properties(&bytes[pos..pos + props_len as usize]);
+        Ok(Message {
+            topic: String::new(),
+            properties,
+            body,
+            flag,
+            transaction_id: None,
+        })
+    }
+
+    /// Java: `MessageDecoder#encodeMessages(List<Message>)`（MessageDecoder.java:545-561）——
+    /// 逐个 `encodeMessage` 后拼接（batch-send 线负载）。
+    pub fn encode_messages(messages: &[Message]) -> Vec<u8> {
+        let mut all = Vec::new();
+        for m in messages {
+            all.extend_from_slice(&Self::encode_message(m));
+        }
+        all
+    }
+
+    /// Java: `MessageDecoder#decodeMessages(ByteBuffer)`（MessageDecoder.java:563-571）——
+    /// 以 TOTALSIZE 为帧长循环 `decodeMessage`（上之逆操作）。
+    pub fn decode_messages(bytes: &[u8]) -> Result<Vec<Message>, String> {
+        let mut msgs = Vec::new();
+        let mut off = 0usize;
+        while off < bytes.len() {
+            // 每帧以 TOTALSIZE 定界（`decodeMessage` 消费整帧；不足一帧即报错，
+            // 对齐 Java 侧抛 `Exception` 中断语义）。
+            if bytes.len() < off + 4 {
+                return Err("decodeMessages 截断：帧头不足".to_string());
+            }
+            let total = get_i32(bytes, off);
+            if total < 22 || bytes.len() < off + total as usize {
+                return Err(format!("decodeMessages 非法/截断帧长 {}", total));
+            }
+            msgs.push(Self::decode_message(&bytes[off..off + total as usize])?);
+            off += total as usize;
+        }
+        Ok(msgs)
+    }
+
+    /// Java: `MessageDecoder#clientDecode(ByteBuffer, readBody)`（MessageDecoder.java:148-150）——
+    /// `decode(..., deCompressBody=true, isClient=true)`，并置 `offsetMsgId=msgId`
+    ///（MessageDecoder.java:382-384）。失败返回 `None`（对齐 Java catch→null）。
+    pub fn client_decode(bytes: &[u8], read_body: bool) -> Option<MessageClientExt> {
+        match Self::decode_with_flags(bytes, read_body, true) {
+            Ok(Some(dm)) => {
+                let ext = MessageExt::from_decoded(&dm);
+                let offset_msg_id = ext.msg_id.clone();
+                Some(MessageClientExt {
+                    message_ext: ext,
+                    offset_msg_id,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Java: `MessageDecoder#decodes(ByteBuffer[, readBody])`（MessageDecoder.java:394-409）——
+    /// 在缓冲内循环 `clientDecode`；遇 null 即停（`break`，401-405 行）。
+    /// Rust 侧以 TOTALSIZE 逐帧推进（等价 Java `ByteBuffer#position` 前进）。
+    pub fn decodes(bytes: &[u8]) -> Vec<MessageClientExt> {
+        Self::decodes_with_flag(bytes, true)
+    }
+
+    /// Java: `MessageDecoder#decodes(ByteBuffer, boolean readBody)`（MessageDecoder.java:398-409）。
+    pub fn decodes_with_flag(bytes: &[u8], read_body: bool) -> Vec<MessageClientExt> {
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + 4 <= bytes.len() {
+            let total = get_i32(bytes, off);
+            if total < PHY_MSG_HEADER_SIZE as i32 || bytes.len() < off + total as usize {
+                break;
+            }
+            match Self::client_decode(&bytes[off..off + total as usize], read_body) {
+                Some(m) => {
+                    off += total as usize;
+                    out.push(m);
+                }
+                None => break,
+            }
+        }
+        out
+    }
+}
+
+/// Java: `MessageClientExt`（`org.apache.rocketmq.common.message` 包；
+/// `MessageClientExt.java` 未收录于本地 ref，行为以 `MessageDecoder.java:148-150,276-277,382-384`
+/// 的引用为准，见上报）——客户端侧 `MessageExt`，附带 `offsetMsgId`
+///（`clientDecode` 置 `offsetMsgId=msgId`，382-384 行）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageClientExt {
+    pub message_ext: MessageExt,
+    /// Java: `MessageClientExt#offsetMsgId`——消费端拉取时的队列偏移 msgId（与 `msgId` 同值）。
+    pub offset_msg_id: String,
+}
+
+/// Java: `TopicFilterType`（`org.apache.rocketmq.common` 包枚举，`SINGLE_TAG`/`MULTI_TAG`；
+/// `TopicFilterType.java` 未收录于本地 ref，取值语义以 `MessageExt.java:63-69` 为准，见上报）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicFilterType {
+    SingleTag,
+    MultiTag,
+}
+
+/// Java: `MessageExt#socketAddress2ByteBuffer`（MessageExt.java:71-94）——
+/// V4 输出 8 字节（IP 4 + port 4 大端），V6 输出 20 字节（IP 16 + port 4 大端）。
+pub fn socket_address_to_bytes(addr: &SocketAddr) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(20);
+    match addr {
+        SocketAddr::V4(v4) => {
+            buf.extend_from_slice(&v4.ip().octets());
+            buf.extend_from_slice(&(v4.port() as i32).to_be_bytes());
+        }
+        SocketAddr::V6(v6) => {
+            buf.extend_from_slice(&v6.ip().octets());
+            buf.extend_from_slice(&(v6.port() as i32).to_be_bytes());
+        }
+    }
+    buf
 }
 
 /// Java: `MessageDecoder#createMessageId` 自由函数版（与关联函数同字节拼法，V4/V6 通用）。
@@ -993,20 +1461,6 @@ fn get_sockaddr(bytes: &[u8], offset: usize) -> SocketAddrV4 {
     SocketAddrV4::new(ip, port as u16)
 }
 
-fn hex(addr: &SocketAddrV4) -> String {
-    let ip = addr.ip().octets();
-    format!("{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], addr.port())
-}
-
-/// 通用地址的 `ip:port` 文本（V4 保持旧格式，V6 用 `[...]:port` 以区分）。
-/// 仅用于 UNIQ_KEY 拼装（非线格式），V6 分支新增。
-fn hex_socket_addr(addr: &SocketAddr) -> String {
-    match addr {
-        SocketAddr::V4(v4) => hex(v4),
-        SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
-    }
-}
-
 /// Java: `UtilAll#bytes2string` —— 大写 hex（`HEX_ARRAY="0123456789ABCDEF"`，MessageDecoder.java:70）。
 fn bytes_to_hex_upper(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -1041,12 +1495,6 @@ fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
         i += 2;
     }
     Ok(out)
-}
-
-fn gen_uniq_seq() -> u32 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static SEQ: AtomicU32 = AtomicU32::new(0);
-    SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Java: `MessageExtBrokerInner#tagsString2tagsCode` → `String#hashCode`
@@ -1105,6 +1553,130 @@ impl fmt::Display for Message {
 }
 
 // ---------------------------------------------------------------------------
+// MessageClientIDSetter —— 对齐 org.apache.rocketmq.common.message.MessageClientIDSetter
+// ---------------------------------------------------------------------------
+
+/// Java: `MessageClientIDSetter`（MessageClientIDSetter.java:25-150）。
+///
+/// uniqID = FIX_STRING + 可变部分（大写 hex，`UtilAll#bytes2string`）：
+/// - FIX_STRING = HEX(ip(4B) + pid u16 BE + classloader-hash u32 BE)（33-48 行）；
+/// - 可变部分 = HEX(本月1日0点起毫秒 u32 BE + 计数器 u16 BE)（121-130 行）。
+/// IPv4 下全长 32 hex 字符（(4+2+4)+(4+2) = 16 字节）。
+///
+/// 偏差（仅环境适配，不影响唯一性与格式/长度）：
+/// - classloader hash（Java 为 `getClassLoader().hashCode()`，进程内稳定、
+///   进程间任意）→ 进程内稳定的随机 u32（`OnceLock` 惰性初始化一次）；
+/// - 本月起点按 UTC 取（Java `Calendar` 用默认时区；std-only 无日历 API），
+///   仅影响未移植的 `getNearlyTimeFromID` 反查语义，无可观测差异；
+/// - 恒取 IPv4（Java `UtilAll#getIP` 在 IPv6 环境返回 16 字节，对应 56 字符 ID；
+///   本项目 bornHost/storeHost 以 V4 为主，见同文件 host 编解码）。
+/// uniqID 由 producer 发送前注入（`setUniqID`，`DefaultMQProducerImpl#sendKernelImpl`；
+/// 事务半消息经同一发送口，见 `DefaultMQProducerImpl-tx.java:743`；broker 侧 op
+/// 消息 `makeOpMessageInner` 289 行同样调用）——broker/存储侧永不合成
+/// （编码侧伪造已删除，见 `MessageDecoder#encode` 修注）。
+fn uniq_fix_string() -> String {
+    use std::sync::OnceLock;
+    static FIX: OnceLock<String> = OnceLock::new();
+    FIX.get_or_init(|| {
+        let ip = local_ipv4_bytes();
+        let pid = std::process::id() as u16;
+        let loader_hash = uniq_loader_hash();
+        let mut raw = Vec::with_capacity(10);
+        raw.extend_from_slice(&ip);
+        raw.extend_from_slice(&pid.to_be_bytes());
+        raw.extend_from_slice(&loader_hash.to_be_bytes());
+        bytes_to_hex_upper(&raw)
+    })
+    .clone()
+}
+
+/// Java: `UtilAll#getIP` 成功分支（本机 IPv4；UDP connect 只做路由查询，
+/// 不发送任何报文）+ 失败回退 `createFakeIP`（142-149 行：当前毫秒 BE 后 4 字节）。
+fn local_ipv4_bytes() -> [u8; 4] {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("8.8.8.8:80")?;
+            s.local_addr()
+        })
+        .ok()
+        .and_then(|a| match a.ip() {
+            std::net::IpAddr::V4(v4) => Some(v4.octets()),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            let b = now_millis().to_be_bytes();
+            [b[4], b[5], b[6], b[7]]
+        })
+}
+
+/// Java classloader-hash 等价：进程内稳定、进程间任意
+///（Java 为 identityHashCode，每次运行亦不同，故任意进程稳定值均等价）。
+fn uniq_loader_hash() -> u32 {
+    use std::sync::OnceLock;
+    static HASH: OnceLock<u32> = OnceLock::new();
+    *HASH.get_or_init(|| now_millis() as u32 ^ std::process::id().wrapping_mul(0x9E37_79B9))
+}
+
+/// Java: `createUniqIDBuffer`（121-130 行）+ `createUniqID`（114-119 行）。
+pub fn create_uniq_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let month_start = month_start_millis_utc(now_millis());
+    let span_ms = (now_millis().saturating_sub(month_start) as u32).to_be_bytes();
+    // Java `(short) COUNTER.getAndIncrement()`：低 16 位回绕语义。
+    let seq = COUNTER.fetch_add(1, Ordering::SeqCst) as u16;
+    let mut out = String::with_capacity(32);
+    out.push_str(&uniq_fix_string());
+    out.push_str(&bytes_to_hex_upper(&span_ms));
+    out.push_str(&bytes_to_hex_upper(&seq.to_be_bytes()));
+    out
+}
+
+/// Java: `setUniqID`（132-136 行）——仅属性缺失（null）时注入；
+/// 空串不触发（Java 为 `== null` 判定，非 `isEmpty`）。
+pub fn set_uniq_id(msg: &mut Message) {
+    if msg
+        .get_property(message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+        .is_none()
+    {
+        let id = create_uniq_id();
+        msg.put_property(message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX, &id);
+    }
+}
+
+/// UTC 本月1日0点毫秒（Java `setStartTime` 月初归零语义，50-61 行；时区偏差见模块注）。
+fn month_start_millis_utc(now_ms: i64) -> i64 {
+    let days = now_ms.div_euclid(86_400_000);
+    let (y, m, _) = civil_from_days(days);
+    days_from_civil(y, m, 1) * 86_400_000
+}
+
+/// Howard Hinnant days_from_civil（公历日 → 距 1970-01-01 天数）。
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400);
+    let mp = (m + 9).rem_euclid(12);
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// days_from_civil 逆运算（距 epoch 天数 → (年, 月, 日)）。
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// ---------------------------------------------------------------------------
 // 测试 —— 验证与 Java 版 MessageDecoder 字节布局的一致性
 // ---------------------------------------------------------------------------
 
@@ -1122,6 +1694,8 @@ mod tests {
         ext.store_timestamp = 1_700_000_000_123;
         ext.reconsume_times = 1;
         ext.prepared_transaction_offset = 0;
+        // 存储链路在 encode 前按原文设置 BODYCRC（CommitLog.java:594），此处同值预设。
+        ext.body_crc = crc32(b"hello rocketmq");
         ext.message.set_property("TAGS", "TagA");
         ext.message.set_property("UNIQ_KEY", "C0A8010200000000001");
         MessageExtBrokerInner::from_ext(ext)
@@ -1210,6 +1784,42 @@ mod tests {
         assert_eq!(PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX, PROPERTY_UNIQ_KEY);
     }
 
+    /// Java `MessageClientIDSetter#createUniqID`（114-130 行）形状：
+    /// IPv4 下 32 大写 hex；FIX 段进程内稳定；可变段每次不同。
+    #[test]
+    fn uniq_id_shape_matches_java() {
+        let a = super::create_uniq_id();
+        let b = super::create_uniq_id();
+        for id in [&a, &b] {
+            assert_eq!(id.len(), 32, "IPv4 uniqID 恒 32 字符：{}", id);
+            assert!(
+                id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()),
+                "大写 hex（bytes2string HEX_ARRAY）：{}",
+                id
+            );
+        }
+        assert_ne!(a, b, "计数器段保证相邻两次不同");
+        // FIX_STRING 段（前 20 字符 = ip4B+pid2B+loader4B）进程内恒定。
+        assert_eq!(&a[..20], &b[..20]);
+    }
+
+    /// Java `setUniqID`（132-136 行）：仅缺失（null）时注入，空串不触发。
+    #[test]
+    fn set_uniq_id_only_when_absent() {
+        use super::message_const::*;
+        let mut m = super::Message::new("T", None, None, b"x".to_vec());
+        super::set_uniq_id(&mut m);
+        let id = m.get_property(PROPERTY_UNIQ_KEY).cloned().unwrap();
+        assert_eq!(id.len(), 32);
+        // 已存在 → 保持（producer 重试/重发不覆盖）。
+        super::set_uniq_id(&mut m);
+        assert_eq!(m.get_property(PROPERTY_UNIQ_KEY).unwrap(), &id);
+        // 空串仍视为“有值”（Java `== null` 判定）→ 不覆盖。
+        m.put_property(PROPERTY_UNIQ_KEY, "");
+        super::set_uniq_id(&mut m);
+        assert_eq!(m.get_property(PROPERTY_UNIQ_KEY).unwrap(), "");
+    }
+
     /// Java: STRING_HASH_SET 成员与原文 static 块一致（MessageConst.java:58-91）
     #[test]
     fn string_hash_set_matches_java() {
@@ -1258,15 +1868,31 @@ mod tests {
     }
 
     #[test]
-    fn uniq_key_is_serialized_in_properties() {        // Java: UNIQ_KEY 由 producer 在发送前注入属性 → encode 的字节里必须包含它。
-        // （回归：旧版 from_ext 先编码后插入，导致 UNIQ_KEY 不进序列化字节。）
+    fn uniq_key_passthrough_no_synthesis() {
+        // Java: `MessageDecoder#encode(MessageExtBrokerInner)`（MessageDecoder.java:156-264）
+        // 不伪造缺失的 UNIQ_KEY（uniqID 由 `MessageClientIDSetter#createUniqID` /
+        // `generateOffsetMsgId` 在 producer 侧设置）；解码只做透传。
+        // 缺 UNIQ_KEY → 编码往返仍无该 key
         let born = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
         let inner = MessageExtBrokerInner::from_ext(MessageExt::new("T", b"b".to_vec(), born));
         let s = String::from_utf8_lossy(&inner.bytes_props).into_owned();
         assert!(
-            s.contains(message_const::PROPERTY_UNIQ_KEY),
-            "bytes_props 必须包含 UNIQ_KEY: {:?}",
+            !s.contains(message_const::PROPERTY_UNIQ_KEY),
+            "未设置的 UNIQ_KEY 不得被合成进 bytes_props: {:?}",
             s
+        );
+        let frame = MessageDecoder::encode(&inner);
+        let dm = MessageDecoder::decode(&frame).expect("decode");
+        assert!(!dm.properties.contains_key(message_const::PROPERTY_UNIQ_KEY));
+        // 有 UNIQ_KEY → 透传保留
+        let mut ext2 = MessageExt::new("T", b"b".to_vec(), born);
+        ext2.message.set_property(message_const::PROPERTY_UNIQ_KEY, "ID-KEEP");
+        let inner2 = MessageExtBrokerInner::from_ext(ext2);
+        let frame2 = MessageDecoder::encode(&inner2);
+        let dm2 = MessageDecoder::decode(&frame2).expect("decode");
+        assert_eq!(
+            dm2.properties.get(message_const::PROPERTY_UNIQ_KEY).map(|s| s.as_str()),
+            Some("ID-KEEP")
         );
     }
 
@@ -1329,6 +1955,8 @@ mod tests {
         ext.reconsume_times = 2;
         ext.prepared_transaction_offset = 512;
         ext.transaction_id = Some("tx-1".to_string());
+        ext.body_crc = crc32(b"hello from_decoded");
+        ext.broker_name = Some("broker-a".to_string());
 
         let inner = MessageExtBrokerInner::from_ext(ext.clone());
         let bytes = MessageDecoder::encode(&inner);
@@ -1355,6 +1983,14 @@ mod tests {
             ext.prepared_transaction_offset
         );
         assert_eq!(restored.transaction_id, None);
+        // decode 回填面：storeSize=总长、bodyCRC 透传、msgId 拼出、brokerName 线外为 None
+        assert_eq!(restored.store_size, bytes.len() as i32);
+        assert_eq!(restored.body_crc, crc32(b"hello from_decoded"));
+        assert_eq!(
+            restored.msg_id,
+            MessageDecoder::create_message_id(&restored.store_socket_addr(), 1024)
+        );
+        assert_eq!(restored.broker_name, None);
     }
 
     // ---- A5 新增黄金字节单测（对齐 MessageDecoder.java:62-84/108-167/266-379/474-563 与 MessageSysFlag.java:20-39） ----
@@ -1501,26 +2137,43 @@ mod tests {
     }
 
     #[test]
-    fn compress_flag_only_bit_counts_and_std_only_error() {
+    fn compress_flag_roundtrip_and_no_compress_passthrough() {
         use super::message_sys_flag as sysflag;
-        // needCompress 置位语义（Java 167）：false 时即使有压缩位也不压缩，直接写原文
+        // needCompress=true + 压缩位 → `UtilAll#compress(body, 5)`（MessageDecoder.java:167-169）
         let born = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
-        let mut ext = MessageExt::new("T", b"plain-body".to_vec(), born);
+        let plain = b"hello rocketmq hello rocketmq hello rocketmq".to_vec();
+        let mut ext = MessageExt::new("T", plain.clone(), born);
         ext.sys_flag |= sysflag::COMPRESSED_FLAG;
+        // 存储链路按原文预设 BODYCRC（CommitLog.java:594）；线内 BODYCRC 即原文 CRC，
+        // 而非压缩体 CRC（MessageDecoder.java:203-204 透传语义）。
+        ext.body_crc = crc32(&plain);
         ext.message.set_property("UNIQ_KEY", "C1");
         let inner = MessageExtBrokerInner::from_ext(ext);
-        let ok_bytes = MessageDecoder::encode_with_compress(&inner, false).expect("no-compress ok");
-        let dm_opt = MessageDecoder::decode_with_flags(&ok_bytes, true, false).expect("no-decompress ok");
-        let dm = dm_opt.expect("decode ok");
-        assert_eq!(dm.body, b"plain-body");
-        // needCompress=true + 压缩位 → 显式 std-only 错误
-        let err = MessageDecoder::encode_with_compress(&inner, true).unwrap_err();
-        assert!(err.contains("std-only 无 zip"), "需明确报错，实际：{}", err);
-        // deCompress=true + 压缩位 → 显式错误，而非静默透传
-        let derr = MessageDecoder::decode_with_flags(&ok_bytes, true, true).unwrap_err();
-        assert!(derr.contains("std-only 无 zip"), "需明确报错，实际：{}", derr);
-        // 旧 decode（deCompress=true）遇到压缩位返回 None（不静默透传原文）
-        assert!(MessageDecoder::decode(&ok_bytes).is_none());
+        let zipped = MessageDecoder::encode_with_compress(&inner, true).expect("compress ok");
+        // TOTALSIZE 自洽
+        assert_eq!(get_i32(&zipped, 0) as usize, zipped.len());
+        // BODYCRC 为原文 CRC（与 `crc32(body)` 一致，而非压缩体 CRC）
+        assert_eq!(get_i32(&zipped, 8), crc32(&plain));
+        // deCompress=true → 解回原文（MessageDecoder.java:351-353）
+        let dm = MessageDecoder::decode_with_flags(&zipped, true, true)
+            .expect("uncompress ok")
+            .expect("decode ok");
+        assert_eq!(dm.body, plain);
+        assert_eq!(dm.body_crc, crc32(&plain));
+        // deCompress=false → 透传压缩体（Java 同行为：不解压直接 setBody）
+        let raw = MessageDecoder::decode_with_flags(&zipped, true, false)
+            .expect("passthrough ok")
+            .expect("decode ok");
+        assert_ne!(raw.body, plain);
+        assert_eq!(zip::uncompress(&raw.body).unwrap(), plain);
+        // needCompress=false 即使置位也不压缩：直接写原文（MessageDecoder.java:167 条件面）
+        let framed = MessageDecoder::encode_with_compress(&inner, false).expect("no-compress ok");
+        let dm2 = MessageDecoder::decode_with_flags(&framed, true, false)
+            .expect("decode ok")
+            .expect("decode ok");
+        assert_eq!(dm2.body, plain);
+        // 旧 decode（deCompress=true）遇到压缩位不再回 None，而是解压成功
+        assert!(MessageDecoder::decode(&zipped).is_some());
         // readBody=false 仍能定位 topic/props（body 置空）
         let born2 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
         let mut ext2 = MessageExt::new("T2", b"body2".to_vec(), born2);
@@ -1532,5 +2185,362 @@ mod tests {
             .expect("decode ok");
         assert!(skipped.body.is_empty());
         assert_eq!(skipped.topic, "T2");
+    }
+
+    #[test]
+    fn decode_inflates_java_deflater5_equivalent_bytes() {
+        use super::message_sys_flag as sysflag;
+        // 互通锚：CPython `zlib.compress(plain, 5)`（与 `Deflater(5)` 同为 RFC1950 流）
+        // 的输出嵌入 CommitLog 帧体，decode 必须解回原文（MessageDecoder.java:351-353）。
+        fn hex(s: &str) -> Vec<u8> {
+            let b = s.as_bytes();
+            let mut out = Vec::with_capacity(b.len() / 2);
+            let val = |c: u8| match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                _ => panic!("bad hex"),
+            };
+            let mut i = 0;
+            while i < b.len() {
+                out.push((val(b[i]) << 4) | val(b[i + 1]));
+                i += 2;
+            }
+            out
+        }
+        let plain = b"hello rocketmq hello rocketmq hello rocketmq".to_vec();
+        let java_body =
+            hex("785ecb48cdc9c95728ca4fce4e2dc92d54c8c0c705007d95110f");
+        let born = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut ext = MessageExt::new("T", plain.clone(), born);
+        ext.sys_flag |= sysflag::COMPRESSED_FLAG;
+        ext.body_crc = crc32(&plain);
+        let inner = MessageExtBrokerInner::from_ext(ext);
+        // needCompress=false 写原文帧（V4 头 84 字节，BODY 长字段在偏移 84）
+        let frame = MessageDecoder::encode_with_compress(&inner, false).unwrap();
+        let old_len = get_i32(&frame, 84) as usize;
+        let mut patched = Vec::new();
+        patched.extend_from_slice(&frame[..84]);
+        put_i32(&mut patched, java_body.len() as i32);
+        patched.extend_from_slice(&java_body);
+        patched.extend_from_slice(&frame[84 + 4 + old_len..]);
+        let total = patched.len() as i32;
+        patched[0..4].copy_from_slice(&total.to_be_bytes());
+        let dm = MessageDecoder::decode_with_flags(&patched, true, true)
+            .expect("uncompress ok")
+            .expect("decode ok");
+        assert_eq!(dm.body, plain);
+        assert_eq!(dm.body_crc, crc32(&plain));
+        // deCompress=false 时透传第三方压缩体
+        let raw = MessageDecoder::decode_with_flags(&patched, true, false)
+            .expect("ok")
+            .expect("ok");
+        assert_eq!(raw.body, java_body);
+    }
+
+    #[test]
+    fn encode_passthrough_store_size_and_body_crc() {
+        // Java: `encode` 原样写 `getBodyCRC()`（203-204）并复用 `getStoreSize()>0`
+        // 为 TOTALSIZE（171-175）；decode 回填两者（283-291）。
+        let born = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut ext = MessageExt::new("T", b"abc".to_vec(), born);
+        ext.body_crc = 0x12345678;
+        ext.message.set_property("UNIQ_KEY", "S1");
+        let mut inner = MessageExtBrokerInner::from_ext(ext);
+        // 预置 storeSize：先以计算值编码一次，再将其回填为“上游结转值”
+        let once = MessageDecoder::encode(&inner);
+        inner.message_ext.store_size = once.len() as i32;
+        let twice = MessageDecoder::encode(&inner);
+        assert_eq!(twice, once);
+        assert_eq!(get_i32(&twice, 0) as usize, twice.len());
+        assert_eq!(get_i32(&twice, 8), 0x12345678);
+        let dm = MessageDecoder::decode(&twice).expect("decode");
+        assert_eq!(dm.body_crc, 0x12345678);
+        assert_eq!(dm.total_size, twice.len());
+        // from_decoded 回填三者（msgId 由 storeHost+offset 拼出，MessageDecoder.java:377-380）
+        let restored = MessageExt::from_decoded(&dm);
+        assert_eq!(restored.store_size, twice.len() as i32);
+        assert_eq!(restored.body_crc, 0x12345678);
+        assert_eq!(
+            restored.msg_id,
+            MessageDecoder::create_message_id(
+                &dm.store_socket_addr(),
+                dm.physical_offset
+            )
+        );
+        assert_eq!(restored.broker_name, None);
+    }
+
+    #[test]
+    fn lightweight_single_message_codec_roundtrip() {
+        // Java: `encodeMessage`（474-512）/`decodeMessage`（514-543）——
+        // TOTALSIZE/MAGIC(0)/BODYCRC(0)/FLAG/BODY/PROPERTIES，无 topic 字段。
+        let mut m = Message::new("unused-topic", None, None, b"payload-1".to_vec());
+        m.flag = 5;
+        m.set_tags("TagA");
+        m.put_user_property("k1", "v1").unwrap();
+        m.set_transaction_id("tx-9".to_string());
+        let bytes = MessageDecoder::encode_message(&m);
+        assert_eq!(get_i32(&bytes, 0) as usize, bytes.len());
+        assert_eq!(get_i32(&bytes, 4), 0, "MAGIC 写 0（MessageDecoder.java:494）");
+        assert_eq!(get_i32(&bytes, 8), 0, "BODYCRC 写 0（MessageDecoder.java:497）");
+        assert_eq!(get_i32(&bytes, 12), 5);
+        let back = MessageDecoder::decode_message(&bytes).expect("decodeMessage");
+        assert_eq!(back.body, b"payload-1");
+        assert_eq!(back.flag, 5);
+        assert_eq!(back.properties.get("TAGS").map(|s| s.as_str()), Some("TagA"));
+        assert_eq!(back.properties.get("k1").map(|s| s.as_str()), Some("v1"));
+        // 轻量格式无 topic/transactionId（Java 侧 topic 保持 null）
+        assert_eq!(back.topic, "");
+        assert_eq!(back.transaction_id, None);
+        // 空 body 往返
+        let empty = Message::new("t", None, None, Vec::new());
+        let eb = MessageDecoder::encode_message(&empty);
+        let back_empty = MessageDecoder::decode_message(&eb).expect("empty");
+        assert!(back_empty.body.is_empty());
+        // 截断 → Err（Java 侧抛 Exception）
+        assert!(MessageDecoder::decode_message(&bytes[..10]).is_err());
+        assert!(MessageDecoder::decode_message(&[]).is_err());
+    }
+
+    #[test]
+    fn batch_message_codec_roundtrip() {
+        // Java: `encodeMessages`（545-561）/`decodeMessages`（563-571）。
+        let mut m1 = Message::new("t", None, None, b"one".to_vec());
+        m1.flag = 1;
+        m1.set_tags("A");
+        let mut m2 = Message::new("t", None, None, Vec::new());
+        m2.put_user_property("k", "v").unwrap();
+        let mut m3 = Message::new("t", None, None, b"three-three".to_vec());
+        m3.flag = 9;
+        let all = MessageDecoder::encode_messages(&[m1.clone(), m2.clone(), m3.clone()]);
+        assert_eq!(
+            all.len(),
+            MessageDecoder::encode_message(&m1).len()
+                + MessageDecoder::encode_message(&m2).len()
+                + MessageDecoder::encode_message(&m3).len()
+        );
+        let back = MessageDecoder::decode_messages(&all).expect("decodeMessages");
+        assert_eq!(back.len(), 3);
+        assert_eq!(back[0].body, b"one");
+        assert_eq!(back[0].flag, 1);
+        assert!(back[1].body.is_empty());
+        assert_eq!(back[1].properties.get("k").map(|s| s.as_str()), Some("v"));
+        assert_eq!(back[2].body, b"three-three");
+        assert_eq!(back[2].flag, 9);
+        // 空输入 → 空列表；截断 → Err
+        assert!(MessageDecoder::decode_messages(&[]).unwrap().is_empty());
+        assert!(MessageDecoder::decode_messages(&all[..all.len() - 1]).is_err());
+        assert!(MessageDecoder::decode_messages(&all[..3]).is_err());
+    }
+
+    #[test]
+    fn client_decode_and_decodes_offset_msg_id() {
+        // Java: `clientDecode`（148-150）+ `decodes`（394-409）——
+        // `offsetMsgId=msgId`（382-384），缓冲内循环遇 null 即停。
+        let born = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut e1 = MessageExt::new("T1", b"b1".to_vec(), born);
+        e1.commit_log_offset = 100;
+        e1.body_crc = crc32(b"b1");
+        let mut e2 = MessageExt::new("T2", b"b2-body".to_vec(), born);
+        e2.commit_log_offset = 200;
+        e2.body_crc = crc32(b"b2-body");
+        let f1 = MessageDecoder::encode(&MessageExtBrokerInner::from_ext(e1));
+        let f2 = MessageDecoder::encode(&MessageExtBrokerInner::from_ext(e2));
+        // 单条 clientDecode
+        let c1 = MessageDecoder::client_decode(&f1, true).expect("clientDecode");
+        assert_eq!(c1.message_ext.message.topic, "T1");
+        assert_eq!(c1.message_ext.message.body, b"b1");
+        assert_eq!(c1.offset_msg_id, c1.message_ext.msg_id);
+        assert_eq!(
+            c1.offset_msg_id,
+            MessageDecoder::create_message_id(
+                &SocketAddr::V4(born),
+                100
+            )
+        );
+        // 批量 decodes
+        let mut both = f1.clone();
+        both.extend_from_slice(&f2);
+        let list = MessageDecoder::decodes(&both);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].message_ext.message.topic, "T1");
+        assert_eq!(list[1].message_ext.message.topic, "T2");
+        assert_eq!(list[1].offset_msg_id, list[1].message_ext.msg_id);
+        // readBody=false：body 置空但 topic 可定位
+        let slim = MessageDecoder::decodes_with_flag(&both, false);
+        assert_eq!(slim.len(), 2);
+        assert!(slim[0].message_ext.message.body.is_empty());
+        assert_eq!(slim[0].message_ext.message.topic, "T1");
+        // 尾部垃圾 → 停而不炸（Java null→break，401-405）
+        let mut trailed = both.clone();
+        trailed.extend_from_slice(&[0x7F, 0x00, 0x01]);
+        assert_eq!(MessageDecoder::decodes(&trailed).len(), 2);
+        assert!(MessageDecoder::client_decode(&[0x00, 0x01], true).is_none());
+    }
+
+    #[test]
+    fn buffer_properties_scanner_matches_full_decode() {
+        // Java: `decodeProperties(ByteBuffer)`（108-142）——只扫属性，不全解码。
+        let born = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut ext = MessageExt::new("ScanT", b"scan-body".to_vec(), born);
+        ext.message.set_tags("TagS");
+        ext.message.set_property("UNIQ_KEY", "SCAN1");
+        let frame = MessageDecoder::encode(&MessageExtBrokerInner::from_ext(ext));
+        let full = MessageDecoder::decode(&frame).expect("decode");
+        let scanned = MessageDecoder::decode_buffer_properties(&frame).expect("scan");
+        assert_eq!(scanned, full.properties);
+        assert_eq!(scanned.get("TAGS").map(|s| s.as_str()), Some("TagS"));
+        // propertiesLength=0 → None（对齐 Java 返回 null，140-141 行）
+        let body_len = get_i32(&frame, 84) as usize;
+        let tlen_off = 84 + 4 + body_len;
+        let tlen = frame[tlen_off] as usize;
+        let plen_off = tlen_off + 1 + tlen;
+        let mut patched = frame.clone();
+        patched[plen_off] = 0;
+        patched[plen_off + 1] = 0;
+        assert_eq!(MessageDecoder::decode_buffer_properties(&patched), None);
+        // 过短 → None
+        assert_eq!(MessageDecoder::decode_buffer_properties(&[0u8; 10]), None);
+    }
+
+    #[test]
+    fn message_user_property_guard_and_helpers() {
+        // Java: `putUserProperty` 系统键拒绝 + 空名/空值拒绝（Message.java:83-97）
+        let mut m = Message::new("T", Some("Tag0"), Some("k0"), b"b".to_vec());
+        assert!(m.put_user_property(message_const::PROPERTY_TAGS, "x").is_err());
+        assert!(m.put_user_property(message_const::PROPERTY_KEYS, "x").is_err());
+        assert!(m.put_user_property("WAIT", "x").is_err());
+        assert!(m.put_user_property("", "v").is_err());
+        assert!(m.put_user_property("k", "   ").is_err());
+        assert!(m.put_user_property("myKey", "myVal").is_ok());
+        assert_eq!(m.get_user_property("myKey").map(|s| s.as_str()), Some("myVal"));
+        assert_eq!(m.get_property("myKey").map(|s| s.as_str()), Some("myVal"));
+        assert_eq!(m.get_property("absent"), None);
+        m.clear_property("myKey");
+        assert_eq!(m.get_property("myKey"), None);
+        // tags/keys（含集合版 KEY_SEPARATOR 连接 + trim，Message.java:131-139）
+        m.set_tags("TagB");
+        assert_eq!(m.get_tags().map(|s| s.as_str()), Some("TagB"));
+        m.set_keys("a b");
+        assert_eq!(m.get_keys().map(|s| s.as_str()), Some("a b"));
+        m.set_keys_collection(vec!["x", "y", "z"]);
+        assert_eq!(m.get_keys().map(|s| s.as_str()), Some("x y z"));
+        m.set_keys_collection(Vec::<String>::new());
+        assert_eq!(m.get_keys().map(|s| s.as_str()), Some(""));
+        // buyerId/instanceId/waitStore（Message.java:154-169,195-201）
+        assert!(m.is_wait_store_msg_ok(), "缺 WAIT 属性默认为 true");
+        m.set_wait_store_msg_ok(false);
+        assert!(!m.is_wait_store_msg_ok());
+        assert_eq!(m.get_property("WAIT").map(|s| s.as_str()), Some("false"));
+        m.set_wait_store_msg_ok(true);
+        assert!(m.is_wait_store_msg_ok());
+        m.set_buyer_id("buyer-1");
+        assert_eq!(m.get_buyer_id().map(|s| s.as_str()), Some("buyer-1"));
+        m.set_instance_id("inst-1");
+        assert_eq!(
+            m.get_property("INSTANCE_ID").map(|s| s.as_str()),
+            Some("inst-1")
+        );
+        // transactionId（Message.java:203-209）
+        assert_eq!(m.get_transaction_id(), None);
+        m.set_transaction_id("tx-1".to_string());
+        assert_eq!(m.get_transaction_id().map(|s| s.as_str()), Some("tx-1"));
+    }
+
+    #[test]
+    fn message_ext_new_fields_and_helpers() {
+        use super::message_sys_flag as sysflag;
+        // 新增字段默认值（Java 侧对应字段初始 null/0/空）
+        let born = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 10911);
+        let mut ext = MessageExt::new("T", b"b".to_vec(), born);
+        assert_eq!(ext.broker_name, None);
+        assert_eq!(ext.store_size, 0);
+        assert_eq!(ext.msg_id, "");
+        assert_eq!(ext.body_crc, 0);
+        // V6 标志位设置器（MessageExt.java:196-198）
+        ext.set_born_host_v6_flag();
+        assert_ne!(ext.sys_flag & sysflag::BORNHOST_V6_FLAG, 0);
+        ext.set_store_host_address_v6_flag();
+        assert_ne!(ext.sys_flag & sysflag::STOREHOSTADDRESS_V6_FLAG, 0);
+        // topic 过滤类型（MessageExt.java:63-69）
+        assert_eq!(
+            MessageExt::parse_topic_filter_type(0),
+            TopicFilterType::SingleTag
+        );
+        assert_eq!(
+            MessageExt::parse_topic_filter_type(sysflag::MULTI_TAGS_FLAG),
+            TopicFilterType::MultiTag
+        );
+        // host 字节（MessageExt.java:71-110）：V4 得 8，V6 得 20
+        assert_eq!(socket_address_to_bytes(&SocketAddr::V4(born)).len(), 8);
+        let v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 10911, 0, 0));
+        assert_eq!(socket_address_to_bytes(&v6).len(), 20);
+        ext.set_born_socket_addr(v6);
+        assert_eq!(ext.get_born_host_bytes().len(), 20);
+        assert_eq!(ext.get_store_host_bytes().len(), 8);
+    }
+
+    #[test]
+    fn decode_rejects_negative_and_oversized_properties_length() {
+        // Java: `MessageDecoder#decode`（MessageDecoder.java:360-376）——propertiesLength
+        // 为 short，负值/越界属损坏帧必须拒绝；守卫负值并避免 `as usize` 回绕越界读。
+        let born = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut ext = MessageExt::new("T", b"body".to_vec(), born);
+        ext.message.set_property("UNIQ_KEY", "P1");
+        let inner = MessageExtBrokerInner::from_ext(ext);
+        let frame = MessageDecoder::encode(&inner);
+        // properties 长度字段位于帧尾：总长 - 属性串长 - 2
+        let plen_off = frame.len() - inner.bytes_props.len() - 2;
+        // 负长度（0xFFFF 即 -1）→ Err，且不得 panic/越界读
+        let mut neg = frame.clone();
+        neg[plen_off] = 0xFF;
+        neg[plen_off + 1] = 0xFF;
+        assert!(
+            MessageDecoder::decode_with_flags(&neg, true, true).is_err(),
+            "负 propertiesLen 必须 Err"
+        );
+        // 超出剩余缓冲（0x7FFF 远大于实际属性串）→ Err
+        let mut big = frame.clone();
+        big[plen_off] = 0x7F;
+        big[plen_off + 1] = 0xFF;
+        assert!(
+            MessageDecoder::decode_with_flags(&big, true, true).is_err(),
+            "越界 propertiesLen 必须 Err"
+        );
+        // 外层 decode 仍收敛为 None（对齐 Java catch→null，MessageDecoder.java:266-284）
+        assert!(MessageDecoder::decode(&neg).is_none());
+        assert!(MessageDecoder::decode(&big).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_truncated_frame_by_declared_total_size() {
+        // Java: `MessageDecoder#decode`（MessageDecoder.java:266-284）——先读帧头声明的
+        // TOTALSIZE/storeSize，再与剩余缓冲比对；声明值非法或截断即 Err。
+        let born = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut ext = MessageExt::new("T", b"trunc-body".to_vec(), born);
+        ext.message.set_property("UNIQ_KEY", "T1");
+        let frame = MessageDecoder::encode(&MessageExtBrokerInner::from_ext(ext));
+        // 截断帧（保留帧头可读但不足声明长度）→ Err
+        let cut = &frame[..frame.len() - 10];
+        assert!(
+            MessageDecoder::decode_with_flags(cut, true, true).is_err(),
+            "截断帧必须 Err"
+        );
+        assert!(MessageDecoder::decode(cut).is_none());
+        // 声明长度被篡改为超大值 → Err（而非先切片后校验穿透）
+        let mut inflated = frame.clone();
+        let big_total = (frame.len() + 100) as i32;
+        inflated[0..4].copy_from_slice(&big_total.to_be_bytes());
+        assert!(
+            MessageDecoder::decode_with_flags(&inflated, true, true).is_err(),
+            "声明长度大于剩余缓冲必须 Err"
+        );
+        // 声明长度为负 → Err（避免 `as usize` 回绕）
+        let mut neg = frame.clone();
+        neg[0..4].copy_from_slice(&(-1i32).to_be_bytes());
+        assert!(
+            MessageDecoder::decode_with_flags(&neg, true, true).is_err(),
+            "负声明长度必须 Err"
+        );
     }
 }

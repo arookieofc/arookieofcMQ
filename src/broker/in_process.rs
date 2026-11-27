@@ -39,6 +39,11 @@ impl InProcessBroker {
     }
 
     /// Java: SendMessageProcessor#sendMessage —— 处理 SEND_MESSAGE 请求
+    ///
+    /// 分发说明：Java 由 `ReputMessageService` 线程异步把 CommitLog 新条目
+    /// 分发到 ConsumeQueue；std-only 无后台线程，此处 PUT 成功后同步调
+    /// `dispatch_commit_log`（与 `deliver_delayed_for_level` 返回后统一分发
+    /// 同一 stand-in 语义），否则同进程 `get_message` 永远看不到新消息。
     pub fn put_message(&self, msg: &mut Message, queue_id: i32) -> Result<SendResult, String> {
         let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
         let mut ext = MessageExt::new(&msg.topic, msg.body.clone(), host);
@@ -48,7 +53,13 @@ impl InProcessBroker {
         let mut inner = MessageExtBrokerInner::from_ext(ext);
 
         let result = self.message_store.put_message(&mut inner);
-        match result.status {
+        let status = result.status.clone();
+        // PUT_OK 才分发（Java: Reput 按 maxOffset 增量扫描，失败条目无有效
+        // 长度可扫；此处显式守卫等价）。
+        if status == crate::store::commit_log::PutMessageStatus::Ok {
+            self.message_store.dispatch_commit_log();
+        }
+        match status {
             crate::store::commit_log::PutMessageStatus::Ok => Ok(SendResult {
                 send_status: SendStatus::SendOk,
                 msg_id: inner

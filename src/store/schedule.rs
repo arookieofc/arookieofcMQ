@@ -13,7 +13,9 @@
 //!
 //! Java 版用 Timer 周期扫（DeliverDelayedMessageTimerTask：初 1s、
 //! 常态 100ms 重排、异常 10s 退避）；std-only 版提供同步
-//! `deliver_once` 供上层按同样节奏驱动。
+//! `deliver_once` / `deliver_all_levels_once` 供上层按同样节奏驱动，
+//! 另有 `start_delivery_thread` 后台线程对等 Java Timer
+//!（首跑 1000ms + 按回执 delay 重排 + 切片睡眠可停）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -103,6 +105,57 @@ pub struct DeliverOnceOutcome {
     pub next_offset: i64,
     /// Java: timer.schedule(task, delay) 的 delay 参数
     pub next_delay_millis: u64,
+}
+
+/// 投递后台线程的睡眠切片粒度（100ms）—— `sleep_sliced`
+/// 每次最多睡一片就检查 `stopped`，保证 shutdown 及时生效
+///（Java: Timer.cancel 取消待调度任务的对等语义）。
+pub const DELIVERY_SLEEP_SLICE_MILLIS: u64 = 100;
+
+/// 切片睡眠：总计 `total_millis`，每片至多
+/// `DELIVERY_SLEEP_SLICE_MILLIS`，片间检查 `stopped`
+///（`start_delivery_thread` 轮间/首跑延迟用）。
+fn sleep_sliced(stopped: &std::sync::atomic::AtomicBool, total_millis: u64) {
+    let mut remaining = total_millis;
+    while remaining > 0 && !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        let slice = remaining.min(DELIVERY_SLEEP_SLICE_MILLIS);
+        std::thread::sleep(std::time::Duration::from_millis(slice));
+        remaining -= slice;
+    }
+}
+
+/// 投递线程用当前毫秒戳（std-only；Java: System.currentTimeMillis）。
+fn schedule_now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Java: `ScheduleMessageService#start` 启动的投递 Timer 集合的
+/// std-only 对等句柄（见 `start_delivery_thread`）。
+pub struct ScheduleDeliveryHandle {
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ScheduleDeliveryHandle {
+    /// Java: `ScheduleMessageService#shutdown`（`timer.cancel()`）
+    /// 对等 —— 置停并 join 线程（幂等：重复调用直接返回）。
+    pub fn shutdown(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// 线程是否仍在运行（未 shutdown）
+    pub fn is_running(&self) -> bool {
+        !self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Java: ScheduleMessageService —— 延迟级别表 + 投递进度
@@ -520,6 +573,98 @@ impl ScheduleMessageService {
         }
     }
 
+    /// Java: 各 `DeliverDelayedMessageTimerTask` 的聚合 —— 依次对
+    /// `1..=maxDelayLevel`（存在的级别）执行一轮 `deliver_once`，
+    /// 返回每级的 `(delayLevel, outcome)`（Java 每级独立 Timer，此处同步聚合
+    /// 供上层/线程驱动；线程驱动见 `start_delivery_thread`）。
+    pub fn deliver_all_levels_once<F, W>(
+        &mut self,
+        now_millis: i64,
+        mut read_entry: F,
+        mut write_store: W,
+    ) -> Vec<(i32, DeliverOnceOutcome)>
+    where
+        F: FnMut(i32, i64) -> Option<(i64, i64, Option<MessageExt>)>,
+        W: FnMut(i32, &MessageExtBrokerInner) -> bool,
+    {
+        let mut levels: Vec<i32> = self.delay_level_table.keys().copied().collect();
+        levels.sort_unstable();
+        let mut outcomes = Vec::with_capacity(levels.len());
+        for level in levels {
+            let outcome = self.deliver_once(
+                level,
+                now_millis,
+                |queue_offset| read_entry(level, queue_offset),
+                |inner| write_store(level, inner),
+            );
+            outcomes.push((level, outcome));
+        }
+        outcomes
+    }
+
+    /// Java: `ScheduleMessageService#start` 的投递侧 —— 为每个延迟级别各起
+    /// 一个 Timer 任务（首跑 FIRST_DELAY_TIME=1000ms，之后按
+    /// `deliver_once` 回执的 `next_delay_millis` 重排）。
+    ///
+    /// std-only 后台线程对等实现：先按 FIRST_DELAY_TIME 切片睡眠（Java 首跑
+    /// 延迟），随后循环对全部级别执行 `deliver_all_levels_once`，轮间按
+    /// 本轮最小 `next_delay_millis` 切片睡眠（Java: `timer.schedule(task,
+    /// delay)` 重排）。睡眠按 `DELIVERY_SLEEP_SLICE_MILLIS` 切片并检查
+    /// `stopped`，使 `ScheduleDeliveryHandle::shutdown` 及时生效（Java
+    /// Timer.cancel 对等）。
+    ///
+    /// `service` 须为外部持有的共享服务（如 DefaultMessageStore 装配的那份）；
+    /// `read_entry(level, queue_offset)` / `write_store(level, inner)` 语义同
+    /// `deliver_once`（线程内串行调用）。
+    pub fn start_delivery_thread<F, W>(
+        service: std::sync::Arc<std::sync::Mutex<ScheduleMessageService>>,
+        read_entry: F,
+        write_store: W,
+    ) -> ScheduleDeliveryHandle
+    where
+        F: FnMut(i32, i64) -> Option<(i64, i64, Option<MessageExt>)> + Send + 'static,
+        W: FnMut(i32, &MessageExtBrokerInner) -> bool + Send + 'static,
+    {
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped_in_thread = std::sync::Arc::clone(&stopped);
+        // 闭包移入线程内部串行调用（线程内独占，无需再同步）
+        let mut read_entry = read_entry;
+        let mut write_store = write_store;
+        let handle = std::thread::Builder::new()
+            .name("ScheduleMessageDelivery".to_string())
+            .spawn(move || {
+                // Java: 构造 DeliverDelayedMessageTimerTask 后
+                // `timer.schedule(task, FIRST_DELAY_TIME)` —— 首轮延迟
+                sleep_sliced(&stopped_in_thread, FIRST_DELAY_TIME_MILLIS);
+                while !stopped_in_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                    let now = schedule_now_millis();
+                    let min_delay = {
+                        let mut svc = match service.lock() {
+                            Ok(s) => s,
+                            Err(_) => break, // 锁毒化：退出线程而非 panic 拖垮进程
+                        };
+                        let outcomes = svc.deliver_all_levels_once(
+                            now,
+                            |level, queue_offset| read_entry(level, queue_offset),
+                            |level, inner| write_store(level, inner),
+                        );
+                        outcomes
+                            .iter()
+                            .map(|(_, o)| o.next_delay_millis)
+                            .min()
+                            .unwrap_or(DELAY_FOR_A_WHILE_MILLIS)
+                    };
+                    // Java: timer.schedule(new Task(level, nextOffset), delay) 重排
+                    sleep_sliced(&stopped_in_thread, min_delay);
+                }
+            })
+            .expect("schedule delivery thread spawn");
+        ScheduleDeliveryHandle {
+            stopped,
+            handle: std::sync::Mutex::new(Some(handle)),
+        }
+    }
+
     /// Java: updateOffset —— 持久化恢复用
     pub fn update_offset(&mut self, delay_level: i32, offset: i64) {
         self.offset_table.insert(delay_level, offset);
@@ -923,5 +1068,100 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join("config").join("delayOffset.json")).unwrap();
         assert_eq!(raw, "{\"offsetTable\":{\"1\":4}}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// deliver_all_levels_once：同步聚合扫全部级别 ——
+    /// 各级独立调 deliver_once（Java 各 Timer 任务的对等聚合），
+    /// 每级 offsetTable 独立推进，返回按 level 升序。
+    #[test]
+    fn deliver_all_levels_once_scans_every_level() {
+        let mut svc = ScheduleMessageService::new("1s 5s 10s");
+        svc.update_offset(2, 5); // level2 预置进度
+        let mut seen: Vec<i32> = Vec::new();
+        let outcomes = svc.deliver_all_levels_once(
+            10_000,
+            |level, _off| -> Option<(i64, i64, Option<MessageExt>)> {
+                seen.push(level);
+                None // 各级队列终点 → 扫尽出口
+            },
+            |_, _| panic!("队列为空时 write_store 不得被调用"),
+        );
+        assert_eq!(seen, vec![1, 2, 3], "三级各扫一遍");
+        assert_eq!(outcomes.len(), 3);
+        for (_, outcome) in &outcomes {
+            assert_eq!(
+                outcome.next_delay_millis, DELAY_FOR_A_WHILE_MILLIS,
+                "空队列 → DELAY_FOR_A_WHILE 重排"
+            );
+        }
+        assert_eq!(outcomes[0].0, 1);
+        assert_eq!(outcomes[0].1.next_offset, 0);
+        assert_eq!(outcomes[1].1.next_offset, 5, "level2 从预置 offset 起扫");
+        assert_eq!(svc.get_offset(2), 5);
+        assert_eq!(svc.get_offset(3), 0);
+    }
+
+    /// start_delivery_thread 生命周期：首跑 FIRST_DELAY_TIME(1000ms) 后
+    /// 扫全级别；shutdown 置停并 join（幂等），线程退出。
+    #[test]
+    fn start_delivery_thread_scans_and_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let svc = ScheduleMessageService::new("1s 5s");
+        let svc = std::sync::Arc::new(std::sync::Mutex::new(svc));
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let writes = std::sync::Arc::new(AtomicUsize::new(0));
+        let reads_in = std::sync::Arc::clone(&reads);
+        let writes_in = std::sync::Arc::clone(&writes);
+        let handle = ScheduleMessageService::start_delivery_thread(
+            std::sync::Arc::clone(&svc),
+            move |_, _| -> Option<(i64, i64, Option<MessageExt>)> {
+                reads_in.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+            move |_, _| {
+                writes_in.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        );
+        assert!(handle.is_running());
+        // 首跑延迟 1000ms 后完成第一轮全扫（2 级至少 2 次读）
+        std::thread::sleep(std::time::Duration::from_millis(1350));
+        assert!(handle.is_running(), "未 shutdown 前保持运行");
+        assert!(
+            reads.load(Ordering::SeqCst) >= 2,
+            "第一轮全扫必须完成（level1+level2 各 ≥1 读）"
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 0, "空队列无投递写");
+        handle.shutdown();
+        assert!(!handle.is_running());
+        handle.shutdown(); // 幂等：重复调用直接返回
+        assert!(!handle.is_running());
+    }
+
+    /// 首跑延迟（FIRST_DELAY_TIME 切片睡眠）期间 shutdown ——
+    /// 线程不执行任何一轮扫描即退出（counter==0 证明切片检查生效），
+    /// shutdown 内的 join 不挂起。
+    #[test]
+    fn delivery_thread_shutdown_during_initial_delay_scans_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let svc = ScheduleMessageService::new("1s 5s");
+        let svc = std::sync::Arc::new(std::sync::Mutex::new(svc));
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let reads_in = std::sync::Arc::clone(&reads);
+        let handle = ScheduleMessageService::start_delivery_thread(
+            std::sync::Arc::clone(&svc),
+            move |_, _| -> Option<(i64, i64, Option<MessageExt>)> {
+                reads_in.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+            |_, _| true,
+        );
+        handle.shutdown(); // 首跑 1000ms 内立即停
+        assert!(!handle.is_running(), "join 已返回");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "首跑延迟未结束，不得扫描"
+        );
     }
 }

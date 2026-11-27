@@ -11,12 +11,52 @@
 //! `RemotingServer` 的 dispatch 不透传 channel → 以 clientId 为会话键，
 //! 心跳时间戳超时摘除（对齐 scanNotActiveChannel 的兜底语义）。
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::common::data_version::DataVersion;
 use crate::common::heartbeat_data::HeartbeatData;
+use crate::common::{mix_all, perm_name, topic_validator};
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
+
+// ---------------------------------------------------------------------------
+// MixAll 系统组本地定义 —— 对齐 `org.apache.rocketmq.common.MixAll`
+// （MixAll.java:60-70 行组名 / :79 行 REPLY_TOPIC_POSTFIX；
+// `mix_all.rs` 未收录这些常量，此处按 Java 字面值定义）
+// ---------------------------------------------------------------------------
+
+/// Java: `MixAll.TOOLS_CONSUMER_GROUP`（MixAll.java:60）
+const TOOLS_CONSUMER_GROUP: &str = "TOOLS_CONSUMER";
+/// Java: `MixAll.FILTERSRV_CONSUMER_GROUP`（MixAll.java:62）
+const FILTERSRV_CONSUMER_GROUP: &str = "FILTERSRV_CONSUMER";
+/// Java: `MixAll.SELF_TEST_CONSUMER_GROUP`（MixAll.java:66）
+const SELF_TEST_CONSUMER_GROUP: &str = "SELF_TEST_C_GROUP";
+/// Java: `MixAll.ONS_HTTP_PROXY_GROUP`（MixAll.java:67）
+const ONS_HTTP_PROXY_GROUP: &str = "CID_ONS-HTTP-PROXY";
+/// Java: `MixAll.CID_ONSAPI_PERMISSION_GROUP`（MixAll.java:68）
+const CID_ONSAPI_PERMISSION_GROUP: &str = "CID_ONSAPI_PERMISSION";
+/// Java: `MixAll.CID_ONSAPI_OWNER_GROUP`（MixAll.java:69）
+const CID_ONSAPI_OWNER_GROUP: &str = "CID_ONSAPI_OWNER";
+/// Java: `MixAll.CID_ONSAPI_PULL_GROUP`（MixAll.java:70）
+const CID_ONSAPI_PULL_GROUP: &str = "CID_ONSAPI_PULL";
+/// Java: `MixAll.REPLY_TOPIC_POSTFIX`（MixAll.java:79）
+const REPLY_TOPIC_POSTFIX: &str = "REPLY_TOPIC";
+
+/// Java: `TopicSysFlag.FLAG_UNIT_SUB`（`org.apache.rocketmq.common.sysflag.TopicSysFlag`）。
+/// `TopicSysFlag.java` 不在参考快照内；取值 `0x1 << 1` 与
+/// `namesrv::route::TOPIC_SYS_FLAG_UNIT_SUB` 一致（同类同值，见该处引用）。
+/// 用途：`ClientManageProcessor.java:92-94` 心跳 `unitMode` 时
+/// `buildSysFlag(false, true)` 即仅置该位。
+const TOPIC_SYS_FLAG_UNIT_SUB: i32 = 0x1 << 1;
+
+/// Java: `ConsumerManager#CHANNEL_EXPIRED_TIMEOUT`（FETCHED-ConsumerManager.java:38）
+/// = `1000 * 120`
+pub const CONSUMER_CHANNEL_EXPIRED_TIMEOUT_MILLIS: i64 = 1000 * 120;
+/// Java: `ProducerManager#CHANNEL_EXPIRED_TIMEOUT`（ProducerManager.java:35）
+/// = `1000 * 120`
+pub const PRODUCER_CHANNEL_EXPIRED_TIMEOUT_MILLIS: i64 = 1000 * 120;
 
 // ---------------------------------------------------------------------------
 // 会话数据 —— 对齐 org.apache.rocketmq.broker.client.*
@@ -206,11 +246,180 @@ impl ConsumerManager {
             client_ids: info.get_all_client_id(),
         })
     }
+
+    /// Java: `ConsumerManager#scanNotActiveChannel`（FETCHED-ConsumerManager.java:144-174）——
+    /// 摘除 `now - lastUpdateTimestamp > CHANNEL_EXPIRED_TIMEOUT(120s)` 的过期通道；
+    /// 通道清空的组一并删除（167-172 行）。
+    ///
+    /// OUR DEVIATION（Java 161 行 `RemotingUtil.closeChannel`）：std-only 无 Netty
+    /// Channel 建模，只做内存摘除（同 `namesrv::route` 的 scan 偏差）。
+    /// 返回被摘除的 (group, clientId) 列表（Java 侧记 warn 日志；此处供调用方记日志）。
+    pub fn scan_not_active_channel(&self) -> Vec<(String, String)> {
+        let now = now_millis();
+        let mut removed = Vec::new();
+        let mut empty_groups = Vec::new();
+        {
+            let table = self.consumer_table.lock().unwrap();
+            for (group, info) in table.iter() {
+                let mut channels = info.channel_info_table.lock().unwrap();
+                let expired: Vec<String> = channels
+                    .iter()
+                    .filter(|(_, c)| now - c.last_update_timestamp > CONSUMER_CHANNEL_EXPIRED_TIMEOUT_MILLIS)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in expired {
+                    channels.remove(&id);
+                    removed.push((group.clone(), id));
+                }
+                if channels.is_empty() {
+                    empty_groups.push(group.clone());
+                }
+            }
+        }
+        if !empty_groups.is_empty() {
+            let mut table = self.consumer_table.lock().unwrap();
+            for group in &empty_groups {
+                // Java 168-171 行：二次确认空才删（与注册并发时可能已有新成员）
+                let empty = table
+                    .get(group)
+                    .map(|info| info.channel_info_table.lock().unwrap().is_empty())
+                    .unwrap_or(false);
+                if empty {
+                    table.remove(group);
+                }
+            }
+            // 地址表同步清理无组引用的 clientId（Java 无此表，std-only 护栏）
+            let live: HashSet<String> = table
+                .values()
+                .flat_map(|info| info.get_all_client_id())
+                .collect();
+            self.channel_addrs
+                .lock()
+                .unwrap()
+                .retain(|id, _| live.contains(id));
+        }
+        for (group, id) in &removed {
+            eprintln!(
+                "SCAN: remove expired channel from ConsumerManager consumerTable. channel={}, consumerGroup={}",
+                id, group
+            );
+        }
+        removed
+    }
+
+    /// Java: `ConsumerManager#doChannelCloseEvent(remoteAddr, channel)`
+    /// （FETCHED-ConsumerManager.java:77-96）—— 遍历**全组**摘除该通道；
+    /// 通道清空的组一并删除；每受影响组触发一次 CHANGE（调用方经返回值 notify）。
+    ///
+    /// std-only 以绑定地址匹配（`channel_addrs` 反查 clientId），**全量摘除**
+    /// （同地址可对应多 clientId/多组；与 namesrv `onChannelDestroy` 的首匹配不同，
+    /// 该处是 broker 地址归属唯一，此处是客户端连接多路——逐层原文即如此）。
+    /// 返回受影响的组名（去重；Java 侧 `handle(CHANGE, group, channels)`）。
+    ///
+    /// OUR DEVIATION（Java 89 行 `handle(UNREGISTER, group)`）：本 ctx 的
+    /// `NotifySender` 只承载 CHANGE 下发（见 trait 注），UNREGISTER 事件无出口，
+    /// 此处不触发（整组删除仅记 warn）。
+    pub fn do_channel_close_event(&self, channel_addr: &str) -> Vec<String> {
+        let ids: Vec<String> = {
+            let addrs = self.channel_addrs.lock().unwrap();
+            addrs
+                .iter()
+                .filter(|(_, a)| a.as_str() == channel_addr)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut affected = Vec::new();
+        {
+            let mut table = self.consumer_table.lock().unwrap();
+            // Java 78-95 行：逐组摘除 + 空组删除
+            let groups: Vec<String> = table.keys().cloned().collect();
+            for group in groups {
+                let mut group_removed_any = false;
+                let mut emptied = false;
+                if let Some(info) = table.get(&group) {
+                    let mut channels = info.channel_info_table.lock().unwrap();
+                    for id in &ids {
+                        // Java `ConsumerGroupInfo#doChannelCloseEvent` 返回 removed：
+                        // 仅实际摘除通道的组才触发后续 CHANGE/UNREGISTER
+                        if channels.remove(id).is_some() {
+                            group_removed_any = true;
+                        }
+                    }
+                    emptied = channels.is_empty();
+                }
+                if emptied {
+                    if table.remove(&group).is_some() {
+                        eprintln!(
+                            "unregister consumer ok, no any connection, and remove consumer group, {}",
+                            group
+                        );
+                    }
+                    // Java 84-91 行：空组删除（UNREGISTER 出口此处无，见方法注）
+                    // 也属“受影响”（CHANGE 照发，93 行在 removed 分支内）
+                    if group_removed_any {
+                        affected.push(group);
+                    }
+                } else if group_removed_any {
+                    // Java 93 行：摘除发生 → CHANGE
+                    affected.push(group);
+                }
+            }
+        }
+        // 订阅表是组级（`subscriptionDataSet` 缓存），Java `ConsumerGroupInfo`
+        // 随组删除而丢弃；此处组级表同样随组删除清理
+        if !affected.is_empty() {
+            let table = self.consumer_table.lock().unwrap();
+            let mut subs = self.subscriptions.lock().unwrap();
+            subs.retain(|group, _| table.contains_key(group));
+            let mut addrs = self.channel_addrs.lock().unwrap();
+            for id in &ids {
+                addrs.remove(id);
+            }
+        }
+        affected.sort();
+        affected.dedup();
+        affected
+    }
+
+    /// Java: `ConsumerManager#queryTopicConsumeByWho(topic)`
+    /// （FETCHED-ConsumerManager.java:176-188）—— 订阅表命中该 topic 的组集合。
+    pub fn query_topic_consume_by_who(&self, topic: &str) -> HashSet<String> {
+        let subs = self.subscriptions.lock().unwrap();
+        subs.iter()
+            .filter(|(_, topics)| topics.contains_key(topic))
+            .map(|(group, _)| group.clone())
+            .collect()
+    }
+
+    /// Java: `ConsumerManager#findSubscriptionData(group, topic)`（55-62 行）——
+    /// 组订阅表命中该 topic 即“有订阅”（`SubscriptionData` 本体是过滤语义；
+    /// 此处仅存续判定，供 `ConsumerOffsetManager#scanUnsubscribedTopic`）。
+    pub fn has_subscription(&self, group: &str, topic: &str) -> bool {
+        self.subscriptions
+            .lock()
+            .unwrap()
+            .get(group)
+            .is_some_and(|topics| topics.contains_key(topic))
+    }
 }
 
 /// ConsumerGroupInfo 的只读快照（避免跨锁借用）
 pub struct ConsumerGroupInfoSnapshot {
     pub client_ids: Vec<String>,
+}
+
+/// Java: `ProducerManager` 的通道条目（`ClientChannelInfo` 的 std-only 形态）。
+/// Java 侧以 Netty `Channel` 为键另有 `clientChannelTable: clientId → Channel`
+/// 回查表；此处值为回连地址串（注册时 `clientAddr` 优先、缺失回落 clientId，
+/// 见 `heart_beat_with_body`），`last_update_timestamp` 对齐
+/// `ClientChannelInfo#getLastUpdateTimestamp`（scan/refresh 用）。
+#[derive(Debug, Clone)]
+struct ProducerChannelEntry {
+    addr: String,
+    last_update_timestamp: i64,
 }
 
 /// Java: ProducerManager（producerTable: group → channel 表）
@@ -220,8 +429,8 @@ pub struct ProducerManager {
     /// std-only 无 Netty Channel：回查是 broker 另起 TCP 连回 producer 的
     /// 监听地址（`ClientRemotingProcessor` 所在），此处以 clientId 字符串
     /// 承载该地址（注册时 `clientId = producer 监听 addr`，
-    /// 见 `get_available_channel` 注释）。
-    producer_table: Mutex<HashMap<String, Vec<String>>>,
+    /// 见 `get_available_channel` 注释），逐条目记最近心跳。
+    producer_table: Mutex<HashMap<String, Vec<ProducerChannelEntry>>>,
     /// Java: `PositiveAtomicCounter positiveAtomicCounter` ——
     /// `getAvailableChannel` 的轮询游标（`incrementAndGet() % size`）。
     round_robin: AtomicUsize,
@@ -232,12 +441,21 @@ impl ProducerManager {
         Self::default()
     }
 
-    /// Java: registerProducer —— 会话表幂等（同 clientId 重复注册只刷新）
+    /// Java: registerProducer —— 会话表幂等（同 clientId 重复注册只刷新
+    /// `lastUpdateTimestamp`，ProducerManager.java:112-114）。
     pub fn register_producer(&self, group: &str, client_id: &str) {
         let mut table = self.producer_table.lock().unwrap();
         let channels = table.entry(group.to_string()).or_default();
-        if !channels.iter().any(|c| c == client_id) {
-            channels.push(client_id.to_string());
+        match channels.iter_mut().find(|e| e.addr == client_id) {
+            Some(found) => {
+                found.last_update_timestamp = now_millis();
+            }
+            None => {
+                channels.push(ProducerChannelEntry {
+                    addr: client_id.to_string(),
+                    last_update_timestamp: now_millis(),
+                });
+            }
         }
     }
 
@@ -245,11 +463,69 @@ impl ProducerManager {
     pub fn unregister_producer(&self, group: &str, client_id: &str) {
         let mut table = self.producer_table.lock().unwrap();
         if let Some(channels) = table.get_mut(group) {
-            channels.retain(|c| c != client_id);
+            channels.retain(|e| e.addr != client_id);
             if channels.is_empty() {
                 table.remove(group);
             }
         }
+    }
+
+    /// Java: `ProducerManager#scanNotActiveChannel`（ProducerManager.java:49-72）——
+    /// 摘除 `now - lastUpdateTimestamp > CHANNEL_EXPIRED_TIMEOUT(120s)` 的过期通道
+    /// （并从 `clientChannelTable` 摘 clientId）。
+    ///
+    /// OUR DEVIATION（Java 64 行 `clientChannelTable`）：该表是
+    /// `clientId → Channel` 回查表；std-only 值本身即回连地址（clientId 承载），
+    /// 无独立回查表可摘，此处只做组表摘除。Java 外层空组不删（无 `it.remove()`），
+    /// 此处同样保留空组。
+    /// 返回被摘除的 (group, addr) 列表（Java 侧记 warn；此处供调用方记日志）。
+    pub fn scan_not_active_channel(&self) -> Vec<(String, String)> {
+        let now = now_millis();
+        let mut removed = Vec::new();
+        let mut table = self.producer_table.lock().unwrap();
+        for (group, channels) in table.iter_mut() {
+            let mut kept = Vec::with_capacity(channels.len());
+            for e in channels.drain(..) {
+                if now - e.last_update_timestamp > PRODUCER_CHANNEL_EXPIRED_TIMEOUT_MILLIS {
+                    eprintln!(
+                        "SCAN: remove expired channel[{}] from ProducerManager groupChannelTable, producer group name: {}",
+                        e.addr, group
+                    );
+                    removed.push((group.clone(), e.addr));
+                } else {
+                    kept.push(e);
+                }
+            }
+            *channels = kept;
+        }
+        removed
+    }
+
+    /// Java: `ProducerManager#doChannelCloseEvent(remoteAddr, channel)`
+    /// （ProducerManager.java:74-92）—— 遍历**全组**摘除该通道。
+    /// std-only 以绑定地址匹配，全量摘除（见 `ConsumerManager#do_channel_close_event`
+    /// 的同层说明）。返回受影响的组名（去重）。
+    pub fn do_channel_close_event(&self, channel_addr: &str) -> Vec<String> {
+        let mut table = self.producer_table.lock().unwrap();
+        let mut affected = Vec::new();
+        // Java 76-91 行：逐组 `remove(channel)`，命中记 "NETTY EVENT" 日志
+        let groups: Vec<String> = table.keys().cloned().collect();
+        for group in groups {
+            let mut hit = false;
+            if let Some(channels) = table.get_mut(&group) {
+                let before = channels.len();
+                channels.retain(|e| e.addr != channel_addr);
+                hit = channels.len() != before;
+            }
+            if hit {
+                eprintln!(
+                    "NETTY EVENT: remove channel[{}] from ProducerManager groupChannelTable, producer group: {}",
+                    channel_addr, group
+                );
+                affected.push(group);
+            }
+        }
+        affected
     }
 
     /// Java: `ProducerManager#getAvailableChannel(groupId)`（134-172 行）。
@@ -267,8 +543,8 @@ impl ProducerManager {
     /// 形状与原文一致）。
     pub fn get_available_channel(&self, group_id: &str) -> Option<String> {
         const GET_AVAILABLE_CHANNEL_RETRY_COUNT: usize = 3;
-        let table = self.producer_table.lock().unwrap();
-        let channels = match table.get(group_id) {
+        let mut table = self.producer_table.lock().unwrap();
+        let channels = match table.get_mut(group_id) {
             Some(c) => c,
             None => {
                 eprintln!(
@@ -296,9 +572,9 @@ impl ProducerManager {
             // 恒 true（见上），首探即返回
             let is_ok = true;
             if is_ok {
-                return Some(channel.clone());
+                return Some(channel.addr.clone());
             }
-            last_active = Some(channel.clone());
+            last_active = Some(channel.addr.clone());
             index = (index + 1) % size;
             count += 1;
         }
@@ -307,39 +583,1594 @@ impl ProducerManager {
 }
 
 // ---------------------------------------------------------------------------
-// ConsumerOffsetManager —— 对齐 org.apache.rocketmq.broker.offset.ConsumerOffsetManager
+// TopicConfig / TopicConfigManager —— 对齐
+// `org.apache.rocketmq.broker.topic.TopicConfigManager`
+// （FETCHED-TopicConfigManager.java）+ `TopicConfigSerializeWrapper`
 // ---------------------------------------------------------------------------
 
-/// Java: ConsumerOffsetManager（offsetTable: "group@topic@queueId" → offset）
+/// Java: `TopicFilterType` 取值（`TopicConfig#getTopicFilterType` 的 fastjson
+/// 形态为枚举名串）。`TopicFilterType.java` 不在参考快照内；候选值
+/// `SINGLE_TAG / MULTI_TAG` 与本仓库 `broker::processor::TopicFilterType`
+///（引 `TopicFilterType.java`）一致，此处以字符串承载以便 JSON 直写。
+pub const TOPIC_FILTER_TYPE_SINGLE_TAG: &str = "SINGLE_TAG";
+/// Java: `TopicFilterType#MULTI_TAG`（见上注）
+pub const TOPIC_FILTER_TYPE_MULTI_TAG: &str = "MULTI_TAG";
+
+/// Java: `org.apache.rocketmq.common.TopicConfig`（字段见本仓库
+/// `broker::processor::TopicConfig` 引 `TopicConfig.java:37-79`：
+/// `topicName / readQueueNums / writeQueueNums / perm / topicFilterType / topicSysFlag / order`）。
+/// `TopicConfig.java` 本体不在参考快照内；字段集取自上述两处证据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicConfig {
+    /// Java: `topicName`
+    pub topic_name: String,
+    /// Java: `readQueueNums`
+    pub read_queue_nums: i32,
+    /// Java: `writeQueueNums`
+    pub write_queue_nums: i32,
+    /// Java: `perm`（`PermName` 位：INHERIT=1/WRITE=2/READ=4/PRIORITY=8）
+    pub perm: i32,
+    /// Java: `topicFilterType`（fastjson 枚举名串）
+    pub filter_type: String,
+    /// Java: `topicSysFlag`（`TopicSysFlag` 位）
+    pub topic_sys_flag: i32,
+    /// Java: `order`
+    pub order: bool,
+}
+
+impl TopicConfig {
+    /// Java: `new TopicConfig(topic)` —— 显式字段由各调用方置；
+    /// 默认 `filterType=SINGLE_TAG / order=false`。
+    ///
+    /// OUR DEVIATION（`TopicConfig.java` 不在参考快照内）：Java 构造默认
+    /// `read/writeQueueNums` 值无证据，此处取 0（各建档入口恒显式置数，
+    /// 见 `create_*` 方法，不依赖该默认值）。
+    pub fn new(topic: &str) -> Self {
+        Self {
+            topic_name: topic.to_string(),
+            read_queue_nums: 0,
+            write_queue_nums: 0,
+            perm: perm_name::PERM_READ | perm_name::PERM_WRITE,
+            filter_type: TOPIC_FILTER_TYPE_SINGLE_TAG.to_string(),
+            topic_sys_flag: 0,
+            order: false,
+        }
+    }
+
+    /// Java: `TopicConfigSerializeWrapper` 的单条目 fastjson 形态
+    /// （字段名与 Java getter 名一致：`topicName/readQueueNums/writeQueueNums/
+    /// perm/topicFilterType/topicSysFlag/order`；`filterType` 为枚举名串、
+    /// `order` 为小写 `true/false`）。
+    pub fn encode_json(&self) -> String {
+        format!(
+            "{{\"topicName\":\"{}\",\"readQueueNums\":{},\"writeQueueNums\":{},\"perm\":{},\"topicFilterType\":\"{}\",\"topicSysFlag\":{},\"order\":{}}}",
+            json_escape(&self.topic_name),
+            self.read_queue_nums,
+            self.write_queue_nums,
+            self.perm,
+            json_escape(&self.filter_type),
+            self.topic_sys_flag,
+            if self.order { "true" } else { "false" },
+        )
+    }
+
+    /// [`TopicConfig::encode_json`] 的对称解码（未知键忽略，fastjson 宽容语义）。
+    pub fn decode_json(obj: &str) -> Result<Self, String> {
+        let inner = json_strip_object(obj).ok_or("TopicConfig 非 JSON 对象")?;
+        let mut topic_name: Option<String> = None;
+        let mut read_queue_nums = 0i32;
+        let mut write_queue_nums = 0i32;
+        let mut perm = perm_name::PERM_READ | perm_name::PERM_WRITE;
+        let mut filter_type = TOPIC_FILTER_TYPE_SINGLE_TAG.to_string();
+        let mut topic_sys_flag = 0i32;
+        let mut order = false;
+        for pair in json_split_top_level(inner) {
+            let (k, v) = json_split_kv_pair(pair).ok_or("TopicConfig 条目非法")?;
+            match k {
+                "topicName" => topic_name = Some(json_unescape(v)?),
+                "readQueueNums" => read_queue_nums = json_parse_i32(v)?,
+                "writeQueueNums" => write_queue_nums = json_parse_i32(v)?,
+                "perm" => perm = json_parse_i32(v)?,
+                "topicFilterType" => filter_type = json_unescape(v)?,
+                "topicSysFlag" => topic_sys_flag = json_parse_i32(v)?,
+                "order" => {
+                    order = match v.trim() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err("TopicConfig.order 非布尔".to_string()),
+                    }
+                }
+                _ => {} // fastjson 忽略未知字段
+            }
+        }
+        Ok(Self {
+            topic_name: topic_name.ok_or("TopicConfig 缺 topicName")?,
+            read_queue_nums,
+            write_queue_nums,
+            perm,
+            filter_type,
+            topic_sys_flag,
+            order,
+        })
+    }
+}
+
+/// Java: `TopicConfigManager`（FETCHED-TopicConfigManager.java:43-53）。
+pub struct TopicConfigManager {
+    /// Java: `topicConfigTable`
+    topic_config_table: Mutex<HashMap<String, TopicConfig>>,
+    /// Java: `dataVersion`（每次变更 `nextVersion`）
+    data_version: DataVersion,
+    /// Java: `BrokerPathConfigHelper#getTopicConfigPath(storePathRootDir)` 的 root 部分。
+    /// `BrokerPathConfigHelper.java` 不在参考快照内；文件名 `topicConfig.json`
+    /// 依任务简报约定（`<root>/config/topicConfig.json`），见 [`TopicConfigManager::topic_config_path`]。
+    store_path_root_dir: Mutex<PathBuf>,
+    /// Java: `brokerController.registerBrokerAll(false, true, true)`（各建档/
+    /// 变更入口 221/265/305/331/351/365 行）—— 本层无 BrokerController，
+    /// 由持有方经此 hook 装配（单测计数可观测）；未装配则跳过。
+    register_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl TopicConfigManager {
+    /// Java: `new TopicConfigManager()`（FETCHED-TopicConfigManager.java:55-56）——
+    /// 空表（系统 topic 种子在 `seed_system_topics`，对应有参构造 58-150 行）。
+    pub fn new() -> Self {
+        Self {
+            topic_config_table: Mutex::new(HashMap::new()),
+            data_version: DataVersion::new(),
+            store_path_root_dir: Mutex::new(PathBuf::new()),
+            register_hook: Mutex::new(None),
+        }
+    }
+
+    /// Java: 有参构造的系统 topic 种子（FETCHED-TopicConfigManager.java:60-149）。
+    /// `BrokerController` 在本层无对应物，所需配置项显式入参
+    /// （`autoCreateTopicEnable / defaultTopicQueueNums / brokerClusterName /
+    /// clusterTopicEnable / brokerName / brokerTopicEnable /
+    /// traceTopicEnable + traceTopicName`）。
+    pub fn seed_system_topics(
+        &self,
+        auto_create_topic_enable: bool,
+        default_topic_queue_nums: i32,
+        broker_cluster_name: &str,
+        cluster_topic_enable: bool,
+        broker_name: &str,
+        broker_topic_enable: bool,
+        trace_topic_enable: bool,
+        trace_topic_name: &str,
+    ) {
+        // Java 61-67 行：SELF_TEST_TOPIC（read/write=1）
+        let mut self_test = TopicConfig::new(topic_validator::RMQ_SYS_SELF_TEST_TOPIC);
+        self_test.read_queue_nums = 1;
+        self_test.write_queue_nums = 1;
+        self.topic_config_table
+            .lock()
+            .unwrap()
+            .insert(self_test.topic_name.clone(), self_test);
+        // Java 69-80 行：AUTO_CREATE（TBW102，仅 autoCreateTopicEnable 时；
+        // perm = INHERIT|READ|WRITE）
+        if auto_create_topic_enable {
+            let mut auto = TopicConfig::new(topic_validator::AUTO_CREATE_TOPIC_KEY_TOPIC);
+            auto.read_queue_nums = default_topic_queue_nums;
+            auto.write_queue_nums = default_topic_queue_nums;
+            auto.perm =
+                perm_name::PERM_INHERIT | perm_name::PERM_READ | perm_name::PERM_WRITE;
+            self.topic_config_table
+                .lock()
+                .unwrap()
+                .insert(auto.topic_name.clone(), auto);
+        }
+        // Java 83-88 行：BENCHMARK（1024 队列）
+        let mut bench = TopicConfig::new(topic_validator::RMQ_SYS_BENCHMARK_TOPIC);
+        bench.read_queue_nums = 1024;
+        bench.write_queue_nums = 1024;
+        self.topic_config_table
+            .lock()
+            .unwrap()
+            .insert(bench.topic_name.clone(), bench);
+        // Java 92-100 行：cluster 名 topic（perm=INHERIT [+READ|WRITE]）
+        let mut cluster = TopicConfig::new(broker_cluster_name);
+        let mut cluster_perm = perm_name::PERM_INHERIT;
+        if cluster_topic_enable {
+            cluster_perm |= perm_name::PERM_READ | perm_name::PERM_WRITE;
+        }
+        cluster.perm = cluster_perm;
+        self.topic_config_table
+            .lock()
+            .unwrap()
+            .insert(cluster.topic_name.clone(), cluster);
+        // Java 104-114 行：broker 名 topic（read/write=1，perm 同上模式）
+        let mut broker = TopicConfig::new(broker_name);
+        let mut broker_perm = perm_name::PERM_INHERIT;
+        if broker_topic_enable {
+            broker_perm |= perm_name::PERM_READ | perm_name::PERM_WRITE;
+        }
+        broker.read_queue_nums = 1;
+        broker.write_queue_nums = 1;
+        broker.perm = broker_perm;
+        self.topic_config_table
+            .lock()
+            .unwrap()
+            .insert(broker.topic_name.clone(), broker);
+        // Java 117-122 行：OFFSET_MOVED_EVENT（read/write=1）
+        let mut moved = TopicConfig::new(topic_validator::RMQ_SYS_OFFSET_MOVED_EVENT);
+        moved.read_queue_nums = 1;
+        moved.write_queue_nums = 1;
+        self.topic_config_table
+            .lock()
+            .unwrap()
+            .insert(moved.topic_name.clone(), moved);
+        // Java 125-130 行：SCHEDULE（18 队列；SCHEDULE_TOPIC_QUEUE_NUM=18）
+        let mut sched = TopicConfig::new(topic_validator::RMQ_SYS_SCHEDULE_TOPIC);
+        sched.read_queue_nums = 18;
+        sched.write_queue_nums = 18;
+        self.topic_config_table
+            .lock()
+            .unwrap()
+            .insert(sched.topic_name.clone(), sched);
+        // Java 133-140 行：trace topic（仅 traceTopicEnable 时；read/write=1）
+        if trace_topic_enable {
+            let mut trace = TopicConfig::new(trace_topic_name);
+            trace.read_queue_nums = 1;
+            trace.write_queue_nums = 1;
+            self.topic_config_table
+                .lock()
+                .unwrap()
+                .insert(trace.topic_name.clone(), trace);
+        }
+        // Java 143-148 行：`<cluster>_REPLY_TOPIC`（read/write=1）
+        let reply_name = format!("{}_{}", broker_cluster_name, REPLY_TOPIC_POSTFIX);
+        let mut reply = TopicConfig::new(&reply_name);
+        reply.read_queue_nums = 1;
+        reply.write_queue_nums = 1;
+        self.topic_config_table
+            .lock()
+            .unwrap()
+            .insert(reply.topic_name.clone(), reply);
+    }
+
+    /// 装配 `registerBrokerAll` 对等 hook（见字段注）
+    pub fn set_register_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.register_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// 由持有方装配 store root（`CommitLog::new / DefaultMessageStore::new`
+    /// 经此处装配后 persist/load 落盘；空即未装配，persist 跳过）。
+    pub fn set_store_root_dir(&self, root: PathBuf) {
+        *self.store_path_root_dir.lock().unwrap() = root;
+    }
+
+    /// Java: `selectTopicConfig(topic)`（152-154 行）
+    pub fn select_topic_config(&self, topic: &str) -> Option<TopicConfig> {
+        self.topic_config_table
+            .lock()
+            .unwrap()
+            .get(topic)
+            .cloned()
+    }
+
+    fn fire_register_hook(&self) {
+        if let Some(hook) = self.register_hook.lock().unwrap().clone() {
+            hook();
+        }
+    }
+
+    /// Java: `createTopicInSendMessageMethod`（157-226 行）——
+    /// 已存在直返；否则按默认 topic 派生（`queueNums=min(client, default.write)`；
+    /// `perm = default.perm & ~INHERIT`；`topicSysFlag/filterType` 继承），
+    /// 建档后 `nextVersion + persist + registerBrokerAll`。
+    ///
+    /// OUR DEVIATION（Java 161/240 行 `topicConfigTableLock.tryLock(3s)` +
+    /// `InterruptedException`）：std-only 以 Mutex 临界区等价串行化，无锁超时/
+    /// 中断语义。`remoteAddress` 仅日志用（此处 `eprintln`）。
+    /// 返回 `None`（Java 返回 null）当：默认 topic 不存在 / 默认 topic 无
+    /// INHERIT 权（Java 171-173 行把 TBW102 默认 topic 的 perm 重置为 READ|WRITE
+    /// 后仍继续走 INHERIT 检查——此处逐行对齐该顺序）。
+    pub fn create_topic_in_send_message_method(
+        &self,
+        topic: &str,
+        default_topic: &str,
+        remote_address: &str,
+        client_default_topic_queue_nums: i32,
+        topic_sys_flag: i32,
+        auto_create_topic_enable: bool,
+    ) -> Option<TopicConfig> {
+        // Java 164-166 行：已存在直返
+        if let Some(cfg) = self.select_topic_config(topic) {
+            return Some(cfg);
+        }
+        let mut table = self.topic_config_table.lock().unwrap();
+        if table.contains_key(topic) {
+            return table.get(topic).cloned();
+        }
+        let mut created: Option<TopicConfig> = None;
+        if let Some(default_config) = table.get(default_topic).cloned() {
+            // Java 170-174 行：默认 topic 即 TBW102 且自动创建关 → 重置其 perm
+            let mut default_perm = default_config.perm;
+            if default_topic == topic_validator::AUTO_CREATE_TOPIC_KEY_TOPIC
+                && !auto_create_topic_enable
+            {
+                default_perm = perm_name::PERM_READ | perm_name::PERM_WRITE;
+                if let Some(d) = table.get_mut(default_topic) {
+                    d.perm = default_perm;
+                }
+            }
+            // Java 176 行：INHERIT 检查
+            if perm_name::is_inherited(default_perm) {
+                let mut cfg = TopicConfig::new(topic);
+                let mut queue_nums =
+                    client_default_topic_queue_nums.min(default_config.write_queue_nums);
+                if queue_nums < 0 {
+                    queue_nums = 0;
+                }
+                cfg.read_queue_nums = queue_nums;
+                cfg.write_queue_nums = queue_nums;
+                cfg.perm = default_perm & (!perm_name::PERM_INHERIT);
+                cfg.topic_sys_flag = topic_sys_flag;
+                cfg.filter_type = default_config.filter_type.clone();
+                eprintln!(
+                    "Create new topic by default topic:[{}] config:[{:?}] producer:[{}]",
+                    default_topic, cfg, remote_address
+                );
+                table.insert(topic.to_string(), cfg.clone());
+                created = Some(cfg);
+            } else {
+                eprintln!(
+                    "Create new topic failed, because the default topic[{}] has no perm [{}] producer:[{}]",
+                    default_topic, default_perm, remote_address
+                );
+            }
+        } else {
+            eprintln!(
+                "Create new topic failed, because the default topic[{}] not exist. producer:[{}]",
+                default_topic, remote_address
+            );
+        }
+        drop(table);
+        if created.is_some() {
+            self.data_version.next_version();
+            self.persist();
+            self.fire_register_hook();
+        }
+        created
+    }
+
+    /// Java: `createTopicInSendMessageBackMethod`（228-270 行）——
+    /// 心跳重试 topic 建档（`%RETRY%group`）：已存在直返；否则
+    /// `read/write=clientDefaultTopicQueueNums` 建档 + `nextVersion + persist
+    /// + registerBrokerAll`。
+    pub fn create_topic_in_send_message_back_method(
+        &self,
+        topic: &str,
+        client_default_topic_queue_nums: i32,
+        perm: i32,
+        topic_sys_flag: i32,
+    ) -> TopicConfig {
+        if let Some(cfg) = self.select_topic_config(topic) {
+            return cfg;
+        }
+        let mut table = self.topic_config_table.lock().unwrap();
+        if let Some(cfg) = table.get(topic).cloned() {
+            return cfg;
+        }
+        let mut cfg = TopicConfig::new(topic);
+        cfg.read_queue_nums = client_default_topic_queue_nums;
+        cfg.write_queue_nums = client_default_topic_queue_nums;
+        cfg.perm = perm;
+        cfg.topic_sys_flag = topic_sys_flag;
+        eprintln!("create new topic {:?}", cfg);
+        table.insert(topic.to_string(), cfg.clone());
+        drop(table);
+        self.data_version.next_version();
+        self.persist();
+        self.fire_register_hook();
+        cfg
+    }
+
+    /// Java: `createTopicOfTranCheckMaxTime`（272-310 行）——
+    /// `TRANS_CHECK_MAX_TIME_TOPIC` 建档（`sysFlag=0`；其余同上）。
+    pub fn create_topic_of_tran_check_max_time(
+        &self,
+        client_default_topic_queue_nums: i32,
+        perm: i32,
+    ) -> TopicConfig {
+        self.create_topic_in_send_message_back_method(
+            topic_validator::RMQ_SYS_TRANS_CHECK_MAX_TIME_TOPIC,
+            client_default_topic_queue_nums,
+            perm,
+            0,
+        )
+    }
+
+    /// Java: `updateTopicUnitFlag`（312-333 行）—— 置/清 UNIT 位 +
+    /// `nextVersion + persist + registerBrokerAll`（topic 不存在则无操作）。
+    ///
+    /// OUR DEVIATION（`TopicSysFlag.java` 不在参考快照内）：
+    /// `setUnitFlag/clearUnitFlag` 即 `flag | 0x1` / `flag & !0x1`
+    ///（位值与 `namesrv::route::TOPIC_SYS_FLAG_UNIT` 一致）。
+    pub fn update_topic_unit_flag(&self, topic: &str, unit: bool) {
+        {
+            let mut table = self.topic_config_table.lock().unwrap();
+            match table.get_mut(topic) {
+                Some(cfg) => {
+                    let old = cfg.topic_sys_flag;
+                    if unit {
+                        cfg.topic_sys_flag |= 0x1;
+                    } else {
+                        cfg.topic_sys_flag &= !0x1;
+                    }
+                    eprintln!(
+                        "update topic sys flag. oldTopicSysFlag={}, newTopicSysFlag={}",
+                        old, cfg.topic_sys_flag
+                    );
+                }
+                None => return,
+            }
+        }
+        self.data_version.next_version();
+        self.persist();
+        self.fire_register_hook();
+    }
+
+    /// Java: `updateTopicUnitSubFlag`（335-353 行）—— 仅置位方向
+    /// （`hasUnitSub=true` 才改表；`false` 无操作，原文无 clear 分支）。
+    ///
+    /// OUR DEVIATION（同上）：`setUnitSubFlag` 即 `flag | 0x2`。
+    pub fn update_topic_unit_sub_flag(&self, topic: &str, has_unit_sub: bool) {
+        if !has_unit_sub {
+            return;
+        }
+        {
+            let mut table = self.topic_config_table.lock().unwrap();
+            match table.get_mut(topic) {
+                Some(cfg) => {
+                    let old = cfg.topic_sys_flag;
+                    cfg.topic_sys_flag |= 0x2;
+                    eprintln!(
+                        "update topic sys flag. oldTopicSysFlag={}, newTopicSysFlag={}",
+                        old, cfg.topic_sys_flag
+                    );
+                }
+                None => return,
+            }
+        }
+        self.data_version.next_version();
+        self.persist();
+        self.fire_register_hook();
+    }
+
+    /// Java: `updateTopicConfig`（355-366 行）—— put + `nextVersion + persist`
+    ///（`registerBrokerAll` 不调，原文无）。
+    pub fn update_topic_config(&self, topic_config: TopicConfig) {
+        let old = self
+            .topic_config_table
+            .lock()
+            .unwrap()
+            .insert(topic_config.topic_name.clone(), topic_config.clone());
+        match old {
+            Some(o) => eprintln!("update topic config, old:[{:?}] new:[{:?}]", o, topic_config),
+            None => eprintln!("create new topic [{:?}]", topic_config),
+        }
+        self.data_version.next_version();
+        self.persist();
+    }
+
+    /// Java: `updateOrderTopicConfig`（368-399 行）—— 名单内非 order 置 true；
+    /// 名单外是 order 清 false；有变更才 `nextVersion + persist`。
+    ///
+    /// OUR DEVIATION（Java 371 行 `orderKVTableFromNs != null` 门控——namesrv 下发）：
+    /// std-only 单层移植以参数空集表"未下发"；空集 → 清全部 order 位（原文 null 门控
+    /// 下空集同样会清全表，语义一致），有变更才 bump/persist。
+    pub fn update_order_topic_config(&self, order_topics: &HashSet<String>) {
+        let mut table = self.topic_config_table.lock().unwrap();
+        let mut changed = false;
+        for topic in order_topics {
+            if let Some(cfg) = table.get_mut(topic) {
+                if !cfg.order {
+                    cfg.order = true;
+                    changed = true;
+                    eprintln!("update order topic config, topic={}, order={}", topic, true);
+                }
+            }
+        }
+        for (topic, cfg) in table.iter_mut() {
+            if !order_topics.contains(topic) && cfg.order {
+                cfg.order = false;
+                changed = true;
+                eprintln!("update order topic config, topic={}, order={}", topic, false);
+            }
+        }
+        drop(table);
+        if changed {
+            self.data_version.next_version();
+            self.persist();
+        }
+    }
+
+    /// Java: `isOrderTopic`（401-408 行）
+    pub fn is_order_topic(&self, topic: &str) -> bool {
+        self.select_topic_config(topic).is_some_and(|c| c.order)
+    }
+
+    /// Java: `deleteTopicConfig`（410-419 行）—— 命中才
+    /// `nextVersion + persist`；未命中记 warn。
+    pub fn delete_topic_config(&self, topic: &str) {
+        let old = self.topic_config_table.lock().unwrap().remove(topic);
+        match old {
+            Some(o) => {
+                eprintln!("delete topic config OK, topic: {:?}", o);
+                self.data_version.next_version();
+                self.persist();
+            }
+            None => {
+                eprintln!("delete topic config failed, topic: {} not exists", topic);
+            }
+        }
+    }
+
+    /// Java: `getDataVersion`（467-469 行）
+    pub fn data_version(&self) -> &DataVersion {
+        &self.data_version
+    }
+
+    /// Java: `getTopicConfigTable`（471-473 行）的快照
+    pub fn topic_config_table_snapshot(&self) -> HashMap<String, TopicConfig> {
+        self.topic_config_table.lock().unwrap().clone()
+    }
+
+    /// Java: `TopicConfigSerializeWrapper` 的 fastjson 形态 ——
+    /// `{"topicConfigTable":{...},"dataVersion":{"counter":N,"timestamp":T}}`
+    ///（字段名取自 FETCHED getter 名 `getTopicConfigTable/getDataVersion`；
+    /// 条目按 topic 名升序写出，确定性）。
+    pub fn encode(&self) -> String {
+        let table = self.topic_config_table.lock().unwrap();
+        let mut names: Vec<&String> = table.keys().collect();
+        names.sort();
+        let body = names
+            .iter()
+            .map(|n| format!("\"{}\":{}", json_escape(n), table[*n].encode_json()))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"topicConfigTable\":{{{}}},\"dataVersion\":{}}}",
+            body,
+            String::from_utf8_lossy(&self.data_version.encode())
+        )
+    }
+
+    /// Java: `decode`（440-450 行）—— fromJson 后 `putAll`（合并）+
+    /// `assignNewOne(dataVersion)` + 首启日志（此处 `eprintln`）。
+    /// 空白串 → true 无操作；结构非法 → false（Java 抛异常 → `ConfigManager.load`
+    /// 走 loadBak）。
+    pub fn decode(&self, json_string: &str) -> bool {
+        if json_string.trim().is_empty() {
+            return true;
+        }
+        match parse_topic_config_wrapper(json_string) {
+            Some((entries, data_version)) => {
+                let mut table = self.topic_config_table.lock().unwrap();
+                for (name, cfg) in &entries {
+                    eprintln!("load exist local topic, {:?}", cfg);
+                    table.insert(name.clone(), cfg.clone());
+                }
+                if let Some(dv) = data_version {
+                    self.data_version.assign_new_one(&dv);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Java: `configFilePath`（434-437 行）——
+    /// `BrokerPathConfigHelper#getTopicConfigPath(root)`。
+    /// 该 helper 不在参考快照内；`<root>/config/topicConfig.json` 依任务简报约定。
+    pub fn topic_config_path(&self) -> PathBuf {
+        self.store_path_root_dir
+            .lock()
+            .unwrap()
+            .join("config")
+            .join("topicConfig.json")
+    }
+
+    /// Java: `ConfigManager#persist`（ConfigManager.java:68-77 行）——
+    /// `encode(true)` 写主文件（只写主文件，不写 `.bak`）。
+    /// root 未装配（单测直构）→ 跳过，返回 false（Java 无此分支，std-only 护栏）。
+    pub fn persist(&self) -> bool {
+        if self.store_path_root_dir.lock().unwrap().as_os_str().is_empty() {
+            return false;
+        }
+        let path = self.topic_config_path();
+        if let Some(dir) = path.parent() {
+            if std::fs::create_dir_all(dir).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(&path, self.encode()).is_ok()
+    }
+
+    /// Java: `ConfigManager#load/loadBak`（ConfigManager.java:38-65 行）——
+    /// 缺文件 → 空表 true（首启）；主文件损坏 → `.bak` 回退；
+    /// `.bak` 缺失 → true，`.bak` 也坏 → false。成功后打印首启日志（decode 内）。
+    pub fn load(&self) -> bool {
+        if self.store_path_root_dir.lock().unwrap().as_os_str().is_empty() {
+            return true; // 未装配：空表 true（首启语义）
+        }
+        let path = self.topic_config_path();
+        match std::fs::read_to_string(&path) {
+            Ok(s) if !s.is_empty() => {
+                if self.decode(&s) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        // Java loadBak：.bak 存在且非空才 decode；缺失 → 空表 true，损坏 → false
+        match std::fs::read_to_string(path.with_extension("json.bak")) {
+            Ok(s) if !s.is_empty() => self.decode(&s),
+            _ => true,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SubscriptionGroupConfig / SubscriptionGroupManager —— 对齐
+// `org.apache.rocketmq.broker.subscription.SubscriptionGroupManager`
+// （FETCHED-SubscriptionGroupManager.java）
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.common.subscription.SubscriptionGroupConfig`
+///（字段集 = FETCHED-SubscriptionGroupManager.java 调用点
+/// `setGroupName/setConsumeBroadcastEnable/setConsumeEnable/
+/// isNotifyConsumerIdsChangedEnable/getRetryQueueNums` ∪ 本仓库
+/// `broker::processor::SubscriptionGroupConfigSnapshot` 引
+/// `SubscriptionGroupConfig.java` 默认值：
+/// `groupName / consumeEnable / consumeBroadcastEnable / retryQueueNums /
+/// retryMaxTimes / whichBrokerWhenConsumeSlowly / brokerId /
+/// notifyConsumerIdsChangedEnable`）。
+/// `SubscriptionGroupConfig.java` 本体不在参考快照内；此处 8 字段为上述证据并集
+/// （未知键 decode 忽略，见 [`SubscriptionGroupConfig::decode_json`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionGroupConfig {
+    /// Java: `groupName`
+    pub group_name: String,
+    /// Java: `consumeEnable`（默认 true，见 processor.rs 快照引 SubscriptionGroupConfig.java）
+    pub consume_enable: bool,
+    /// Java: `consumeBroadcastEnable`
+    ///
+    /// OUR DEVIATION（`SubscriptionGroupConfig.java` 不在参考快照内）：
+    /// 默认值无证据；取 false（FETCHED `init()` 对 7 组中 4 组显式
+    /// `setConsumeBroadcastEnable(true)`——若默认 true 则该调用无意义）。
+    pub consume_broadcast_enable: bool,
+    /// Java: `retryQueueNums`（默认 1，见 processor.rs 快照）
+    pub retry_queue_nums: i32,
+    /// Java: `retryMaxTimes`（默认 16，见 processor.rs 快照）
+    pub retry_max_times: i32,
+    /// Java: `whichBrokerWhenConsumeSlowly`（默认 1，见 processor.rs 快照）
+    pub which_broker_when_consume_slowly: i64,
+    /// Java: `brokerId`（默认 `MixAll.MASTER_ID = 0`，见 processor.rs 快照）
+    pub broker_id: i64,
+    /// Java: `notifyConsumerIdsChangedEnable`
+    ///
+    /// OUR DEVIATION（`SubscriptionGroupConfig.java` 不在参考快照内）：
+    /// 默认值无直接证据；取 true（`ClientManageProcessor.java:89` 在配置为 null
+    /// 时本地默认 `isNotifyConsumerIdsChangedEnable = true`，且 FETCHED `init()`
+    /// 从未将其置 false）。
+    pub notify_consumer_ids_changed_enable: bool,
+}
+
+impl SubscriptionGroupConfig {
+    /// Java: `new SubscriptionGroupConfig()` + `setGroupName(group)`（各 init 块形态）
+    pub fn new(group_name: &str) -> Self {
+        Self {
+            group_name: group_name.to_string(),
+            consume_enable: true,
+            consume_broadcast_enable: false,
+            retry_queue_nums: 1,
+            retry_max_times: 16,
+            which_broker_when_consume_slowly: 1,
+            broker_id: mix_all::MASTER_ID,
+            notify_consumer_ids_changed_enable: true,
+        }
+    }
+
+    /// fastjson 单条目形态（字段名与 Java getter 名一致；bool 小写）。
+    pub fn encode_json(&self) -> String {
+        format!(
+            "{{\"groupName\":\"{}\",\"consumeEnable\":{},\"consumeBroadcastEnable\":{},\"retryQueueNums\":{},\"retryMaxTimes\":{},\"whichBrokerWhenConsumeSlowly\":{},\"brokerId\":{},\"notifyConsumerIdsChangedEnable\":{}}}",
+            json_escape(&self.group_name),
+            bool_str(self.consume_enable),
+            bool_str(self.consume_broadcast_enable),
+            self.retry_queue_nums,
+            self.retry_max_times,
+            self.which_broker_when_consume_slowly,
+            self.broker_id,
+            bool_str(self.notify_consumer_ids_changed_enable),
+        )
+    }
+
+    /// [`SubscriptionGroupConfig::encode_json`] 的对称解码（缺键取 `new()` 默认；
+    /// 未知键忽略，fastjson 宽容语义）。
+    pub fn decode_json(obj: &str) -> Result<Self, String> {
+        let inner = json_strip_object(obj).ok_or("SubscriptionGroupConfig 非 JSON 对象")?;
+        let mut cfg = Self::new("");
+        let mut has_group = false;
+        for pair in json_split_top_level(inner) {
+            let (k, v) = json_split_kv_pair(pair).ok_or("SubscriptionGroupConfig 条目非法")?;
+            match k {
+                "groupName" => {
+                    cfg.group_name = json_unescape(v)?;
+                    has_group = true;
+                }
+                "consumeEnable" => cfg.consume_enable = json_parse_bool(v)?,
+                "consumeBroadcastEnable" => cfg.consume_broadcast_enable = json_parse_bool(v)?,
+                "retryQueueNums" => cfg.retry_queue_nums = json_parse_i32(v)?,
+                "retryMaxTimes" => cfg.retry_max_times = json_parse_i32(v)?,
+                "whichBrokerWhenConsumeSlowly" => {
+                    cfg.which_broker_when_consume_slowly = json_parse_i64(v)?
+                }
+                "brokerId" => cfg.broker_id = json_parse_i64(v)?,
+                "notifyConsumerIdsChangedEnable" => {
+                    cfg.notify_consumer_ids_changed_enable = json_parse_bool(v)?
+                }
+                _ => {} // fastjson 忽略未知字段
+            }
+        }
+        if !has_group {
+            return Err("SubscriptionGroupConfig 缺 groupName".to_string());
+        }
+        Ok(cfg)
+    }
+}
+
+/// Java: `SubscriptionGroupManager`（FETCHED-SubscriptionGroupManager.java:34-40）
+pub struct SubscriptionGroupManager {
+    /// Java: `subscriptionGroupTable`
+    subscription_group_table: Mutex<HashMap<String, SubscriptionGroupConfig>>,
+    /// Java: `dataVersion`（变更 `nextVersion`；`find` 自动创建分支同样
+    /// `nextVersion + persist`，120-132 行）
+    data_version: DataVersion,
+    /// Java: `BrokerPathConfigHelper#getSubscriptionGroupPath(root)` 的 root 部分
+    ///（helper 不在参考快照内；`<root>/config/subscriptionGroup.json` 依任务简报约定）。
+    store_path_root_dir: Mutex<PathBuf>,
+    /// Java: `brokerController.getBrokerConfig().isAutoCreateSubscriptionGroup()`
+    ///（BrokerConfig.java:53 默认 true；本层无 BrokerController，显式字段承载，
+    /// 默认 true 与 Java 一致）。
+    auto_create_subscription_group: AtomicBool,
+}
+
+impl SubscriptionGroupManager {
+    /// Java: `new SubscriptionGroupManager()`（42-44 行）—— `init()` 种子 7 系统组。
+    pub fn new() -> Self {
+        let mgr = Self {
+            subscription_group_table: Mutex::new(HashMap::new()),
+            data_version: DataVersion::new(),
+            store_path_root_dir: Mutex::new(PathBuf::new()),
+            auto_create_subscription_group: AtomicBool::new(true),
+        };
+        mgr.init();
+        mgr
+    }
+
+    /// Java: `init()`（51-97 行）—— 7 系统组种子（其中 4 组 `consumeBroadcastEnable=true`）。
+    fn init(&self) {
+        let mut table = self.subscription_group_table.lock().unwrap();
+        for group in [
+            TOOLS_CONSUMER_GROUP,
+            FILTERSRV_CONSUMER_GROUP,
+            SELF_TEST_CONSUMER_GROUP,
+        ] {
+            table.insert(group.to_string(), SubscriptionGroupConfig::new(group));
+        }
+        for group in [
+            ONS_HTTP_PROXY_GROUP,
+            CID_ONSAPI_PULL_GROUP,
+            CID_ONSAPI_PERMISSION_GROUP,
+            CID_ONSAPI_OWNER_GROUP,
+        ] {
+            let mut cfg = SubscriptionGroupConfig::new(group);
+            cfg.consume_broadcast_enable = true;
+            table.insert(group.to_string(), cfg);
+        }
+    }
+
+    /// 装配 store root（语义同 `TopicConfigManager::set_store_root_dir`）
+    pub fn set_store_root_dir(&self, root: PathBuf) {
+        *self.store_path_root_dir.lock().unwrap() = root;
+    }
+
+    /// 覆盖自动创建订阅组开关（Java 侧读 `BrokerConfig` 实时值）
+    pub fn set_auto_create_subscription_group(&self, enable: bool) {
+        self.auto_create_subscription_group.store(enable, Ordering::SeqCst);
+    }
+
+    /// Java: `updateSubscriptionGroupConfig`（99-110 行）—— put +
+    /// `nextVersion + persist`（`registerBrokerAll` 不调，原文无）。
+    pub fn update_subscription_group_config(&self, config: SubscriptionGroupConfig) {
+        let old = self
+            .subscription_group_table
+            .lock()
+            .unwrap()
+            .insert(config.group_name.clone(), config.clone());
+        match old {
+            Some(o) => eprintln!(
+                "update subscription group config, old: {:?} new: {:?}",
+                o, config
+            ),
+            None => eprintln!("create new subscription group, {:?}", config),
+        }
+        self.data_version.next_version();
+        self.persist();
+    }
+
+    /// Java: `disableConsume`（112-118 行）—— 命中才 `consumeEnable=false +
+    /// nextVersion`（persist 不调，原文无）。
+    pub fn disable_consume(&self, group_name: &str) {
+        if let Some(cfg) = self.subscription_group_table.lock().unwrap().get_mut(group_name) {
+            cfg.consume_enable = false;
+            self.data_version.next_version();
+        }
+    }
+
+    /// Java: `findSubscriptionGroupConfig`（120-136 行）—— 缺失且
+    /// `autoCreateSubscriptionGroup || isSysConsumerGroup(group)` 时自动创建
+    /// （`putIfAbsent`；进入该分支即 `nextVersion + persist`，无论是否实际插入，
+    /// 130-131 行无条件执行）。
+    pub fn find_subscription_group_config(&self, group: &str) -> Option<SubscriptionGroupConfig> {
+        if let Some(cfg) = self.subscription_group_table.lock().unwrap().get(group).cloned() {
+            return Some(cfg);
+        }
+        let auto = self.auto_create_subscription_group.load(Ordering::SeqCst);
+        if auto || mix_all::is_sys_consumer_group(group) {
+            let cfg = SubscriptionGroupConfig::new(group);
+            let prev = self
+                .subscription_group_table
+                .lock()
+                .unwrap()
+                .insert(group.to_string(), cfg.clone());
+            if prev.is_none() {
+                eprintln!("auto create a subscription group, {:?}", cfg);
+            }
+            self.data_version.next_version();
+            self.persist();
+            return Some(cfg);
+        }
+        None
+    }
+
+    /// Java: `getDataVersion`（177-179 行）
+    pub fn data_version(&self) -> &DataVersion {
+        &self.data_version
+    }
+
+    /// Java: `getSubscriptionGroupTable`（173-175 行）的快照
+    pub fn subscription_group_table_snapshot(&self) -> HashMap<String, SubscriptionGroupConfig> {
+        self.subscription_group_table.lock().unwrap().clone()
+    }
+
+    /// Java: `deleteSubscriptionGroupConfig`（181-190 行）—— 命中才
+    /// `nextVersion + persist`；未命中记 warn。
+    pub fn delete_subscription_group_config(&self, group_name: &str) {
+        let old = self.subscription_group_table.lock().unwrap().remove(group_name);
+        match old {
+            Some(o) => {
+                eprintln!("delete subscription group OK, subscription group:{:?}", o);
+                self.data_version.next_version();
+                self.persist();
+            }
+            None => {
+                eprintln!(
+                    "delete subscription group failed, subscription groupName: {} not exist",
+                    group_name
+                );
+            }
+        }
+    }
+
+    /// Java: `encode(prettyFormat)`（161-163 行）的紧凑形态 ——
+    /// `{"subscriptionGroupTable":{...},"dataVersion":{...}}`
+    ///（字段名取自 FETCHED getter；条目按组名升序写出，确定性）。
+    pub fn encode(&self) -> String {
+        let table = self.subscription_group_table.lock().unwrap();
+        let mut names: Vec<&String> = table.keys().collect();
+        names.sort();
+        let body = names
+            .iter()
+            .map(|n| format!("\"{}\":{}", json_escape(n), table[*n].encode_json()))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"subscriptionGroupTable\":{{{}}},\"dataVersion\":{}}}",
+            body,
+            String::from_utf8_lossy(&self.data_version.encode())
+        )
+    }
+
+    /// Java: `decode`（165-172 行）—— `putAll`（合并）+ `assignNewOne` +
+    /// 首启日志。空白串 → true；结构非法 → false（走 loadBak）。
+    pub fn decode(&self, json_string: &str) -> bool {
+        if json_string.trim().is_empty() {
+            return true;
+        }
+        match parse_subscription_group_wrapper(json_string) {
+            Some((entries, data_version)) => {
+                let mut table = self.subscription_group_table.lock().unwrap();
+                for (name, cfg) in &entries {
+                    eprintln!("load exist subscription group, {:?}", cfg);
+                    table.insert(name.clone(), cfg.clone());
+                }
+                if let Some(dv) = data_version {
+                    self.data_version.assign_new_one(&dv);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Java: `configFilePath`（144-147 行）—— helper 不在参考快照内；
+    /// `<root>/config/subscriptionGroup.json` 依任务简报约定。
+    pub fn subscription_group_path(&self) -> PathBuf {
+        self.store_path_root_dir
+            .lock()
+            .unwrap()
+            .join("config")
+            .join("subscriptionGroup.json")
+    }
+
+    /// Java: `ConfigManager#persist` —— 只写主文件；root 未装配 → false。
+    pub fn persist(&self) -> bool {
+        if self.store_path_root_dir.lock().unwrap().as_os_str().is_empty() {
+            return false;
+        }
+        let path = self.subscription_group_path();
+        if let Some(dir) = path.parent() {
+            if std::fs::create_dir_all(dir).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(&path, self.encode()).is_ok()
+    }
+
+    /// Java: `ConfigManager#load/loadBak` —— 缺文件 → true；主坏 → `.bak` 回退；
+    /// `.bak` 缺失 → true，`.bak` 也坏 → false。
+    pub fn load(&self) -> bool {
+        if self.store_path_root_dir.lock().unwrap().as_os_str().is_empty() {
+            return true;
+        }
+        let path = self.subscription_group_path();
+        match std::fs::read_to_string(&path) {
+            Ok(s) if !s.is_empty() => {
+                if self.decode(&s) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        match std::fs::read_to_string(path.with_extension("json.bak")) {
+            Ok(s) if !s.is_empty() => self.decode(&s),
+            _ => true,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 小 JSON 工具（std-only，无 serde/fastjson；`namesrv::route` 内同类函数的
+// broker 侧对等实现——跨层导入 namesrv 会倒置依赖方向，此处独立实现）
+// ---------------------------------------------------------------------------
+
+/// fastjson 字符串转义（与 `escape_consumer_id_into` 同语义，见其注）
+fn json_escape(s: &str) -> String {
+    let mut buf = Vec::with_capacity(s.len() + 2);
+    escape_consumer_id_into(&mut buf, s);
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+fn bool_str(v: bool) -> &'static str {
+    if v { "true" } else { "false" }
+}
+
+/// 去对象外层 `{...}`（配平校验；失配 → None）
+fn json_strip_object(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    if t.starts_with('{') && t.ends_with('}') && t.len() >= 2 {
+        Some(t[1..t.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+/// 顶层逗号切分（跳过嵌套与引号内逗号）
+fn json_split_top_level(src: &str) -> Vec<&str> {
+    let b = src.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth_curly: i32 = 0;
+    let mut depth_sq: i32 = 0;
+    let mut in_str = false;
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if c == b'\\' {
+                i += 1;
+            } else if c == b'"' {
+                in_str = false;
+            }
+        } else {
+            match c {
+                b'"' => in_str = true,
+                b'{' => depth_curly += 1,
+                b'[' => depth_sq += 1,
+                b'}' => depth_curly -= 1,
+                b']' => depth_sq -= 1,
+                b',' if depth_curly == 0 && depth_sq == 0 => {
+                    parts.push(src[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let last = src[start..].trim();
+    if !last.is_empty() {
+        parts.push(last);
+    }
+    parts
+}
+
+/// 切分 `"key": value` 对（key 为无转义引号串；Java topic/组名不含引号）
+fn json_split_kv_pair(pair: &str) -> Option<(&str, &str)> {
+    let p = pair.trim();
+    let body = p.strip_prefix('"')?;
+    let end = body.find('"')?;
+    let key = &body[..end];
+    let rest = body[end + 1..].trim_start();
+    let val = rest.strip_prefix(':')?;
+    Some((key, val.trim()))
+}
+
+/// 解析 JSON 整数
+fn json_parse_i32(raw: &str) -> Result<i32, String> {
+    raw.trim()
+        .parse()
+        .map_err(|_| format!("非整数: {}", raw.trim()))
+}
+
+/// 解析 JSON 长整数
+fn json_parse_i64(raw: &str) -> Result<i64, String> {
+    raw.trim()
+        .parse()
+        .map_err(|_| format!("非整数: {}", raw.trim()))
+}
+
+/// 解析 JSON 布尔（`true/false` 小写，fastjson 形态）
+fn json_parse_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("非布尔: {}", raw.trim())),
+    }
+}
+
+/// 解析 JSON 字符串（`"..."` + 转义还原）
+fn json_unescape(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if !(t.starts_with('"') && t.ends_with('"') && t.len() >= 2) {
+        return Err(format!("非 JSON 字符串: {}", t));
+    }
+    let inner = &t[1..t.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('b') => out.push('\u{08}'),
+            Some('f') => out.push('\u{0C}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if hex.len() != 4 {
+                    return Err("JSON \\u 转义截断".to_string());
+                }
+                let code = u32::from_str_radix(&hex, 16)
+                    .map_err(|_| "JSON \\u 非十六进制".to_string())?;
+                out.push(char::from_u32(code).ok_or("JSON \\u 非法码点")?);
+            }
+            _ => return Err("JSON 非法转义".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+/// 在对象体内定位 `"key"` 后的值（对象/值均可；返回配平后的值切片）
+fn json_find_value<'a>(src: &'a str, key: &str) -> Option<&'a str> {
+    let quoted = format!("\"{}\"", key);
+    let mut search = src;
+    loop {
+        let pos = search.find(quoted.as_str())?;
+        let after = search[pos + quoted.len()..].trim_start();
+        if !after.starts_with(':') {
+            search = &search[pos + quoted.len()..];
+            continue;
+        }
+        let val = after[1..].trim_start();
+        return Some(json_value_span(val));
+    }
+}
+
+/// 取 JSON 值的完整跨度（对象/数组配平；标量截至 `,`/`}`/`]`）
+fn json_value_span(src: &str) -> &str {
+    let b = src.as_bytes();
+    if b.is_empty() {
+        return src;
+    }
+    match b[0] {
+        b'"' => {
+            let mut i = 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 1;
+                } else if b[i] == b'"' {
+                    return &src[..=i];
+                }
+                i += 1;
+            }
+            src
+        }
+        b'{' => {
+            let mut depth = 0;
+            let mut in_str = false;
+            let mut i = 0;
+            while i < b.len() {
+                let c = b[i];
+                if in_str {
+                    if c == b'\\' {
+                        i += 1;
+                    } else if c == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match c {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return &src[..=i];
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            src
+        }
+        _ => {
+            let mut i = 0;
+            while i < b.len() && !matches!(b[i], b',' | b'}' | b']') {
+                i += 1;
+            }
+            src[..i].trim_end()
+        }
+    }
+}
+
+/// 解析 `TopicConfigSerializeWrapper` JSON → (条目表, dataVersion?)。
+/// `dataVersion` 缺失 → None（调用方保留当前版本；Java 原文必带）。
+fn parse_topic_config_wrapper(
+    json: &str,
+) -> Option<(HashMap<String, TopicConfig>, Option<DataVersion>)> {
+    let t = json.trim();
+    if !(t.starts_with('{') && t.ends_with('}')) {
+        return None;
+    }
+    let mut entries = HashMap::new();
+    if let Some(raw) = json_find_value(t, "topicConfigTable") {
+        let inner = json_strip_object(raw)?;
+        for pair in json_split_top_level(inner) {
+            let (k, v) = json_split_kv_pair(pair)?;
+            let cfg = TopicConfig::decode_json(v).ok()?;
+            entries.insert(k.to_string(), cfg);
+        }
+    } else {
+        return None;
+    }
+    let dv =
+        json_find_value(t, "dataVersion").and_then(|raw| DataVersion::decode(raw.as_bytes()).ok());
+    Some((entries, dv))
+}
+
+/// 解析订阅组 wrapper JSON → (条目表, dataVersion?)（结构同上）
+fn parse_subscription_group_wrapper(
+    json: &str,
+) -> Option<(HashMap<String, SubscriptionGroupConfig>, Option<DataVersion>)> {
+    let t = json.trim();
+    if !(t.starts_with('{') && t.ends_with('}')) {
+        return None;
+    }
+    let mut entries = HashMap::new();
+    if let Some(raw) = json_find_value(t, "subscriptionGroupTable") {
+        let inner = json_strip_object(raw)?;
+        for pair in json_split_top_level(inner) {
+            let (k, v) = json_split_kv_pair(pair)?;
+            let cfg = SubscriptionGroupConfig::decode_json(v).ok()?;
+            entries.insert(k.to_string(), cfg);
+        }
+    } else {
+        return None;
+    }
+    let dv =
+        json_find_value(t, "dataVersion").and_then(|raw| DataVersion::decode(raw.as_bytes()).ok());
+    Some((entries, dv))
+}
+
+/// Java: `ConsumerOffsetManager`（FETCHED-ConsumerOffsetManager.java:36-43）——
+/// `offsetTable: "topic@group" → (queueId → offset)`。
 pub struct ConsumerOffsetManager {
-    /// Java: offsetTable（复合键拆为元组）
-    offset_table: Mutex<HashMap<(String, String, i32), i64>>,
+    /// Java: `offsetTable`（复合键 `"topic@group"`，`TOPIC_GROUP_SEPARATOR = "@"`，38 行）
+    offset_table: Mutex<HashMap<String, HashMap<i32, i64>>>,
+    /// Java: `BrokerPathConfigHelper#getConsumerOffsetPath(root)` 的 root 部分
+    ///（helper 不在参考快照内；`<root>/config/consumerOffset.json`，与
+    /// `store::transaction` 同形，见 [`ConsumerOffsetManager::consumer_offset_path`]）。
+    store_path_root_dir: Mutex<PathBuf>,
 }
 
 impl ConsumerOffsetManager {
     pub fn new() -> Self {
         Self {
             offset_table: Mutex::new(HashMap::new()),
+            store_path_root_dir: Mutex::new(PathBuf::new()),
         }
     }
 
-    /// Java: commitOffset(clientHost, group, topic, queueId, offset) —— put 后 persist
-    pub fn commit_offset(&self, group: &str, topic: &str, queue_id: i32, offset: i64) {
-        self.offset_table
-            .lock()
-            .unwrap()
-            .insert((group.to_string(), topic.to_string(), queue_id), offset);
+    /// 装配 store root（语义同 `TopicConfigManager::set_store_root_dir`）
+    pub fn set_store_root_dir(&self, root: PathBuf) {
+        *self.store_path_root_dir.lock().unwrap() = root;
     }
 
-    /// Java: queryOffset —— 无记录返回 -1
+    /// Java: `"topic@group"` 复合键（121-124 行注释形态）
+    fn offset_key(topic: &str, group: &str) -> String {
+        format!("{}@{}", topic, group)
+    }
+
+    /// Java: `topicAtGroup.split(TOPIC_GROUP_SEPARATOR)` + `arrays.length == 2`
+    ///（52-67/85-119 行各遍历形态）——恰两段才 `(topic, group)`，含 `@` 的 key 跳过。
+    fn split_topic_group(key: &str) -> Option<(&str, &str)> {
+        let mut parts = key.split('@');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(topic), Some(group), None) => Some((topic, group)),
+            _ => None,
+        }
+    }
+
+    /// Java: `commitOffset(clientHost, group, topic, queueId, offset)`（121-126 行）
+    /// + 私有重载（128-140 行）—— 缺表建表（初始容量 32 的 HashMap ；
+    /// std-only 不预分配，语义等价）；存量更大（`offset < storeOffset`）记 warn
+    ///（136-137 行 `[NOTIFYME]` 形态，此处 `eprintln`）。
+    /// persist 不调（原文无该调用；落盘由定时 flush 承担）。
+    pub fn commit_offset(
+        &self,
+        client_host: &str,
+        group: &str,
+        topic: &str,
+        queue_id: i32,
+        offset: i64,
+    ) {
+        let key = Self::offset_key(topic, group);
+        let mut table = self.offset_table.lock().unwrap();
+        match table.get_mut(&key) {
+            None => {
+                let mut queues = HashMap::new();
+                queues.insert(queue_id, offset);
+                table.insert(key, queues);
+            }
+            Some(queues) => {
+                let prev = queues.insert(queue_id, offset);
+                if prev.is_some_and(|s| offset < s) {
+                    eprintln!(
+                        "[NOTIFYME]update consumer offset less than store. clientHost={}, key={}, queueId={}, requestOffset={}, storeOffset={}",
+                        client_host,
+                        key,
+                        queue_id,
+                        offset,
+                        prev.unwrap_or(0)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Java: `queryOffset(group, topic, queueId)`（142-153 行）—— 无记录 -1。
     pub fn query_offset(&self, group: &str, topic: &str, queue_id: i32) -> i64 {
+        let key = Self::offset_key(topic, group);
         self.offset_table
             .lock()
             .unwrap()
-            .get(&(group.to_string(), topic.to_string(), queue_id))
+            .get(&key)
+            .and_then(|queues| queues.get(&queue_id))
             .copied()
             .unwrap_or(-1)
     }
+
+    /// Java: `queryOffset(group, topic)`（222-226 行）—— 整组 queue→offset 克隆；
+    /// 无记录 `None`（Java 返回 null）。
+    pub fn query_offset_map(&self, group: &str, topic: &str) -> Option<HashMap<i32, i64>> {
+        let key = Self::offset_key(topic, group);
+        self.offset_table.lock().unwrap().get(&key).cloned()
+    }
+
+    /// Java: `whichTopicByConsumer(group)`（85-101 行）
+    pub fn which_topic_by_consumer(&self, group: &str) -> HashSet<String> {
+        self.offset_table
+            .lock()
+            .unwrap()
+            .keys()
+            .filter_map(|key| {
+                let (topic, g) = Self::split_topic_group(key)?;
+                (g == group).then(|| topic.to_string())
+            })
+            .collect()
+    }
+
+    /// Java: `whichGroupByTopic(topic)`（103-119 行）
+    pub fn which_group_by_topic(&self, topic: &str) -> HashSet<String> {
+        self.offset_table
+            .lock()
+            .unwrap()
+            .keys()
+            .filter_map(|key| {
+                let (t, group) = Self::split_topic_group(key)?;
+                (t == topic).then(|| group.to_string())
+            })
+            .collect()
+    }
+
+    /// Java: `queryMinOffsetInAllGroup(topic, filterGroups)`（186-220 行）——
+    /// `min_offset_in_queue` 即 `MessageStore#getMinOffsetInQueue`（206 行）；
+    /// `filterGroups` 逗号分隔（`UtilAll.isBlank` 判空 → `is_empty()` 等价，
+    /// 空串不过滤）；`entry.value >= minOffset` 才纳入（207 行）；
+    /// 首值 `Math.min(MAX_VALUE, v)`（210 行）。
+    pub fn query_min_offset_in_all_group(
+        &self,
+        topic: &str,
+        filter_groups: &str,
+        min_offset_in_queue: impl Fn(&str, i32) -> i64,
+    ) -> HashMap<i32, i64> {
+        let mut filtered_out: HashSet<String> = HashSet::new();
+        if !filter_groups.is_empty() {
+            for group in filter_groups.split(',') {
+                filtered_out.insert(group.to_string());
+            }
+        }
+        let mut queue_min_offset: HashMap<i32, i64> = HashMap::new();
+        let table = self.offset_table.lock().unwrap();
+        for (key, queues) in table.iter() {
+            let Some((t, group)) = Self::split_topic_group(key) else {
+                continue;
+            };
+            if t != topic || filtered_out.contains(group) {
+                continue;
+            }
+            for (queue_id, persisted) in queues {
+                let min_offset = min_offset_in_queue(topic, *queue_id);
+                if *persisted >= min_offset {
+                    queue_min_offset
+                        .entry(*queue_id)
+                        .and_modify(|m| {
+                            if *persisted < *m {
+                                *m = *persisted;
+                            }
+                        })
+                        .or_insert((*persisted).min(i64::MAX));
+                }
+            }
+        }
+        queue_min_offset
+    }
+
+    /// Java: `cloneOffset(srcGroup, destGroup, topic)`（228-233 行）——
+    /// 源存在才整表克隆覆盖目标。
+    pub fn clone_offset(&self, src_group: &str, dest_group: &str, topic: &str) {
+        let src_key = Self::offset_key(topic, src_group);
+        let cloned = self.offset_table.lock().unwrap().get(&src_key).cloned();
+        if let Some(queues) = cloned {
+            let dest_key = Self::offset_key(topic, dest_group);
+            self.offset_table.lock().unwrap().insert(dest_key, queues);
+        }
+    }
+
+    /// Java: `removeOffset(group)`（235-249 行）—— `contains(group)` 预筛 +
+    /// `split==2 && arrays[1]==group` 精确删；命中记 warn（244 行）。
+    pub fn remove_offset(&self, group: &str) {
+        let mut table = self.offset_table.lock().unwrap();
+        let victims: Vec<String> = table
+            .keys()
+            .filter(|key| {
+                key.contains(group)
+                    && Self::split_topic_group(key).is_some_and(|(_, g)| g == group)
+            })
+            .cloned()
+            .collect();
+        for key in victims {
+            table.remove(&key);
+            eprintln!("clean group offset {}", key);
+        }
+    }
+
+    /// Java: `scanUnsubscribedTopic`（52-69 行）—— key 拆分恰两段；
+    /// `findSubscriptionData(group, topic) == null`
+    /// 且 `offsetBehindMuchThanData` 时整 key 删除（warn）。
+    ///
+    /// `has_subscription(group, topic)` 即
+    /// `ConsumerManager#findSubscriptionData(group, topic) != null`；
+    /// `min_offset_in_queue` 即 `MessageStore#getMinOffsetInQueue`（77 行）。
+    pub fn scan_unsubscribed_topic(
+        &self,
+        has_subscription: impl Fn(&str, &str) -> bool,
+        min_offset_in_queue: impl Fn(&str, i32) -> i64,
+    ) {
+        let victims: Vec<String> = {
+            let table = self.offset_table.lock().unwrap();
+            table
+                .iter()
+                .filter(|(key, queues)| {
+                    let Some((topic, group)) = Self::split_topic_group(key) else {
+                        return false;
+                    };
+                    !has_subscription(group, topic)
+                        && Self::offset_behind_much_than_data(topic, queues, &min_offset_in_queue)
+                })
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        if !victims.is_empty() {
+            let mut table = self.offset_table.lock().unwrap();
+            for key in victims {
+                table.remove(&key);
+                eprintln!("remove topic offset, {}", key);
+            }
+        }
+    }
+
+    /// Java: `offsetBehindMuchThanData(topic, table)`（71-83 行）——
+    /// 空表 false；**全条目** `persisted <= minStore` 才 true（一票否决）。
+    fn offset_behind_much_than_data(
+        topic: &str,
+        queue_offsets: &HashMap<i32, i64>,
+        min_offset_in_queue: &impl Fn(&str, i32) -> i64,
+    ) -> bool {
+        if queue_offsets.is_empty() {
+            return false;
+        }
+        queue_offsets
+            .iter()
+            .all(|(queue_id, persisted)| *persisted <= min_offset_in_queue(topic, *queue_id))
+    }
+
+    /// Java: `encode()/encode(prettyFormat)`（155-157/174-176 行）——
+    /// `RemotingSerializable.toJson(this)` 紧凑形态：
+    /// `{"offsetTable":{"topic@group":{"0":1,...}}}`（整数键 fastjson 写出
+    /// 引号串形态；条目按 key 升序，确定性）。
+    pub fn encode(&self) -> String {
+        let table = self.offset_table.lock().unwrap();
+        let mut keys: Vec<&String> = table.keys().collect();
+        keys.sort();
+        let body = keys
+            .iter()
+            .map(|k| {
+                let queues = &table[*k];
+                let mut qids: Vec<&i32> = queues.keys().collect();
+                qids.sort();
+                let inner = qids
+                    .iter()
+                    .map(|q| format!("\"{}\":{}", q, queues[*q]))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("\"{}\":{{{}}}", json_escape(k), inner)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{\"offsetTable\":{{{}}}}}", body)
+    }
+
+    /// Java: `decode`（164-172 行）—— fromJson 后**整体替换**
+    /// （169 行直接赋值，非 `putAll`，与 topic/sub 管理器不同）；
+    /// 空白串 → true 无操作（Java `fromJson("")` 得 null → `obj != null` 跳过）；
+    /// 结构非法 → false（Java 抛异常 → `ConfigManager.load` 走 loadBak）。
+    pub fn decode(&self, json_string: &str) -> bool {
+        if json_string.trim().is_empty() {
+            return true;
+        }
+        match parse_consumer_offset_table(json_string) {
+            Some(next) => {
+                *self.offset_table.lock().unwrap() = next;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Java: `configFilePath`（160-162 行）——
+    /// `BrokerPathConfigHelper#getConsumerOffsetPath(root)`。
+    /// 该 helper 不在参考快照内；`<root>/config/consumerOffset.json`
+    ///（`store::transaction` 同形，见该处引证）。
+    pub fn consumer_offset_path(&self) -> PathBuf {
+        self.store_path_root_dir
+            .lock()
+            .unwrap()
+            .join("config")
+            .join("consumerOffset.json")
+    }
+
+    /// Java: `ConfigManager#persist` —— 只写主文件；root 未装配 → false。
+    pub fn persist(&self) -> bool {
+        if self.store_path_root_dir.lock().unwrap().as_os_str().is_empty() {
+            return false;
+        }
+        let path = self.consumer_offset_path();
+        if let Some(dir) = path.parent() {
+            if std::fs::create_dir_all(dir).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(&path, self.encode()).is_ok()
+    }
+
+    /// Java: `ConfigManager#load/loadBak` —— 缺文件 → true；主坏 → `.bak` 回退；
+    /// `.bak` 缺失 → true，`.bak` 也坏 → false。
+    pub fn load(&self) -> bool {
+        if self.store_path_root_dir.lock().unwrap().as_os_str().is_empty() {
+            return true;
+        }
+        let path = self.consumer_offset_path();
+        match std::fs::read_to_string(&path) {
+            Ok(s) if !s.is_empty() => {
+                if self.decode(&s) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        match std::fs::read_to_string(path.with_extension("json.bak")) {
+            Ok(s) if !s.is_empty() => self.decode(&s),
+            _ => true,
+        }
+    }
+}
+
+/// 解析 `ConsumerOffsetManager` wrapper JSON → `offsetTable`
+///（`{"offsetTable":{"topic@group":{"qid":off}}}`；内层键为引号整数）。
+/// 顶层缺 `offsetTable` → None；`offsetTable` 非对象 → None（Java 抛异常等价 false）。
+fn parse_consumer_offset_table(json: &str) -> Option<HashMap<String, HashMap<i32, i64>>> {
+    let t = json.trim();
+    if !(t.starts_with('{') && t.ends_with('}')) {
+        return None;
+    }
+    let raw = json_find_value(t, "offsetTable")?;
+    let inner = json_strip_object(raw)?;
+    let mut out = HashMap::new();
+    for pair in json_split_top_level(inner) {
+        let (k, v) = json_split_kv_pair(pair)?;
+        let queues_raw = json_strip_object(v)?;
+        let mut queues = HashMap::new();
+        for qp in json_split_top_level(queues_raw) {
+            let (qk, qv) = json_split_kv_pair(qp)?;
+            queues.insert(json_parse_i32(qk).ok()?, json_parse_i64(qv).ok()?);
+        }
+        out.insert(k.to_string(), queues);
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -361,16 +2192,28 @@ pub trait NotifySender: Send + Sync {
 }
 
 /// broker 会话层上下文（Java: brokerController 的 consumerManager /
-/// producerManager / consumerOffsetManager + consumerIdsChangeListener）
+/// producerManager / consumerOffsetManager / topicConfigManager /
+/// subscriptionGroupManager + consumerIdsChangeListener）
 pub struct ClientManageContext {
     pub consumer_manager: ConsumerManager,
     pub producer_manager: ProducerManager,
     pub consumer_offset_manager: ConsumerOffsetManager,
+    /// Java: `BrokerController#getSubscriptionGroupManager` —— 心跳 86-91 行
+    /// `findSubscriptionGroupConfig`（重试 topic 建档参数 + notify 门控）的归属层。
+    pub subscription_group_manager: SubscriptionGroupManager,
+    /// Java: `BrokerController#getTopicConfigManager` —— 心跳 97-100 行
+    /// `createTopicInSendMessageBackMethod` 的归属层。
+    pub topic_config_manager: TopicConfigManager,
     /// Java: `consumerIdsChangeListener`（CHANGE 事件出口）。
     /// `None` = 未装配（旧 ext 路径/无需 notify 的单测）；`Some` = 使能 changed-notify。
     /// Java 侧门控 `brokerConfig.isNotifyConsumerIdsChangedEnable`（默认 true）
     /// 在本 ctx 无 BrokerConfig——hook 置入即视为使能。
     notify_sender: Mutex<Option<Arc<dyn NotifySender>>>,
+    /// Java: `DefaultMessageStore#checkInDiskByConsumeOffset(topic, queueId, 0)`
+    ///（`ConsumerManageProcessor.java:138-143` 引用的落盘判定）的 std-only 钩子：
+    /// 有则以其结果为准（store 层按 consumeOffset 取索引、比对 commitLog 最大偏移）；
+    /// 无则回落 `minOffsetInQueue > 0`（旧启发式，行为保持，见 `query_consumer_offset`）。
+    check_in_disk: Mutex<Option<Arc<dyn Fn(&str, i32) -> bool + Send + Sync>>>,
 }
 
 impl ClientManageContext {
@@ -379,7 +2222,10 @@ impl ClientManageContext {
             consumer_manager: ConsumerManager::new(),
             producer_manager: ProducerManager::new(),
             consumer_offset_manager: ConsumerOffsetManager::new(),
+            subscription_group_manager: SubscriptionGroupManager::new(),
+            topic_config_manager: TopicConfigManager::new(),
             notify_sender: Mutex::new(None),
+            check_in_disk: Mutex::new(None),
         }
     }
 
@@ -387,6 +2233,46 @@ impl ClientManageContext {
     /// `DefaultConsumerIdsChangeListener` + `Broker2Client`）。
     pub fn set_notify_sender(&self, sender: Arc<dyn NotifySender>) {
         *self.notify_sender.lock().unwrap() = Some(sender);
+    }
+
+    /// 装配落盘判定钩子（Java: `DefaultMessageStore#checkInDiskByConsumeOffset`；
+    /// store 层持有 `DefaultMessageStore` 的接入方装配）。
+    pub fn set_check_in_disk_hook(&self, hook: Arc<dyn Fn(&str, i32) -> bool + Send + Sync>) {
+        *self.check_in_disk.lock().unwrap() = Some(hook);
+    }
+
+    /// 会话超时摘除扇出 —— consumer + producer 双表 scan。
+    /// Java 侧 BrokerController 定时分别调度两表 scan（BrokerController 本体
+    /// 不在本移植范围）；此处提供同语义扇出入口，返回两表摘除条目之并。
+    pub fn scan_not_active_channel(&self) -> Vec<(String, String)> {
+        let mut removed = self.consumer_manager.scan_not_active_channel();
+        removed.extend(self.producer_manager.scan_not_active_channel());
+        removed
+    }
+
+    /// 通道销毁全量清理扇出 —— consumer + producer 双表 `doChannelCloseEvent`。
+    /// Java 侧 Netty `channelInactive` 逐 manager 调用；此处扇出并对受影响组
+    /// 经 `notify_sender` 下发 CHANGE（`notify_group_changed` 对无成员组静默跳过，
+    /// 与 Java 空 channel 列表扇出等价）。返回受影响组（去重排序）。
+    pub fn do_channel_close_event(&self, channel_addr: &str) -> Vec<String> {
+        let mut affected = self.consumer_manager.do_channel_close_event(channel_addr);
+        affected.extend(self.producer_manager.do_channel_close_event(channel_addr));
+        affected.sort();
+        affected.dedup();
+        for group in &affected {
+            notify_group_changed(self, group);
+        }
+        affected
+    }
+
+    /// `ConsumerOffsetManager#scanUnsubscribedTopic` 的 ctx 扇出 ——
+    /// `has_subscription` 取 `ConsumerManager#findSubscriptionData` 存续判定；
+    /// `min_offset_in_queue` 即 `MessageStore#getMinOffsetInQueue`（调用方注入）。
+    pub fn scan_unsubscribed_topic(&self, min_offset_in_queue: impl Fn(&str, i32) -> i64) {
+        self.consumer_offset_manager.scan_unsubscribed_topic(
+            |group, topic| self.consumer_manager.has_subscription(group, topic),
+            min_offset_in_queue,
+        );
     }
 }
 
@@ -414,8 +2300,8 @@ pub fn client_manage_processor(ctx: &ClientManageContext, request: &RemotingComm
 /// Java: ClientManageProcessor#heartBeat（75-128 行）
 /// - `HeartbeatData.decode(request.getBody(), …)` 取 clientID +
 ///   consumerDataSet/producerDataSet；
-/// - 逐 consumer：`findSubscriptionGroupConfig`（重试 topic 建档——需
-///   `TopicConfigManager`，本 ctx 无该依赖，**暂略**，偏差见下）→
+/// - 逐 consumer：`findSubscriptionGroupConfig`（重试 topic 建档，经 ctx 的
+///   `subscriptionGroupManager`/`topicConfigManager`）→
 ///   `consumerManager.registerConsumer(…, subList, …)` 取 changed；
 /// - 逐 producer：`producerManager.registerProducer`；
 /// - `response.setCode(SUCCESS)`。
@@ -463,7 +2349,7 @@ fn heart_beat(ctx: &ClientManageContext, request: &RemotingCommand) -> RemotingC
     RemotingCommand::create_response(ResponseCode::Success, request.opaque)
 }
 
-/// body 路径心跳：注册 + changed-notify（Java heartBeat 主干）。
+/// body 路径心跳：重试 topic 建档 + 注册 + changed-notify（Java heartBeat 主干）。
 /// 解码器已收敛到 `crate::common::heartbeat_data::HeartbeatData`
 ///（对齐 `org.apache.rocketmq.common.protocol.heartbeat.HeartbeatData`）；
 /// 字段过滤语义与 LOCAL 旧解码器一致：group/topic 缺键跳过、空串保留、
@@ -483,12 +2369,34 @@ fn heart_beat_with_body(
     }
     // Java 心跳无地址字段（channel 隐含）；std-only 由 clientAddr ext 供应
     let channel_addr = request.get_ext_field("clientAddr").unwrap_or("");
-    // Java: consumerDataSet 逐个 registerConsumer（含重试 topic 建档——本 ctx 无
-    // TopicConfigManager，该建档步暂略；changed 计算与 notify 完整保留）
+    // Java: consumerDataSet 逐个 registerConsumer（85-119 行）：
+    // findSubscriptionGroupConfig → 重试 topic 建档 → register 取 changed
     for consumer in &hb.consumer_data_set {
         let Some(group) = consumer.group_name.as_deref() else {
             continue;
         };
+        // Java 86-101 行：配置缺失 → `isNotify=true` 默认（89 行）且无建档；
+        // 命中 → 建档 `%RETRY%group` + 取门控值
+        let mut is_notify_consumer_ids_changed_enable = true;
+        if let Some(cfg) = ctx.subscription_group_manager.find_subscription_group_config(group) {
+            is_notify_consumer_ids_changed_enable = cfg.notify_consumer_ids_changed_enable;
+            // Java 92-100 行：`topicSysFlag = unitMode ? buildSysFlag(false, true) : 0`
+            //（`TopicSysFlag.java` 不在参考快照内；`buildSysFlag(false, true)`
+            // 即仅置 `UNIT_SUB` 位，此处 `TOPIC_SYS_FLAG_UNIT_SUB`，见其注）；
+            // `perm = PERM_WRITE | PERM_READ`（100 行字面顺序）。
+            let topic_sys_flag = if consumer.unit_mode {
+                TOPIC_SYS_FLAG_UNIT_SUB
+            } else {
+                0
+            };
+            ctx.topic_config_manager
+                .create_topic_in_send_message_back_method(
+                    &mix_all::get_retry_topic(group),
+                    cfg.retry_queue_nums,
+                    perm_name::PERM_WRITE | perm_name::PERM_READ,
+                    topic_sys_flag,
+                );
+        }
         let mut subscriptions = HashMap::new();
         for s in &consumer.subscription_data_set {
             let Some(topic) = s.topic.as_deref() else {
@@ -504,7 +2412,9 @@ fn heart_beat_with_body(
             channel_addr,
             &subscriptions,
         );
-        if changed {
+        // Java 114-118 行：changed 才 `handle(CHANGE)`（且受门控）；
+        // `handle(REGISTER)`（120 行）是 rebalance 监听语义，本移植无对应出口
+        if changed && is_notify_consumer_ids_changed_enable {
             notify_group_changed(ctx, group);
         }
     }
@@ -551,7 +2461,12 @@ fn notify_group_changed(ctx: &ClientManageContext, group: &str) {
 
 // HeartbeatData 解码器见 `crate::common::heartbeat_data`（已收敛，LOCAL 最小解码器删除）.
 
-/// Java: ClientManageProcessor#unregisterClient
+/// Java: ClientManageProcessor#unregisterClient（130-166 行）——
+/// producer 组直摘；consumer 组摘除前 `findSubscriptionGroupConfig` 取
+/// `isNotifyConsumerIdsChangedEnable`（153-158 行），摘除后门控内下发 CHANGE
+///（125-141 行 `unregisterConsumer`：空组删除 + `handle(CHANGE)`）。
+/// 本移植：`notify_group_changed` 对已删空组静默跳过（无成员可下发），
+/// 与 Java 空 channel 列表扇出等价。
 fn unregister_client(ctx: &ClientManageContext, request: &RemotingCommand) -> RemotingCommand {
     let client_id = request.get_ext_field("clientId").unwrap_or("");
     if let Some(group) = request.get_ext_field("producerGroup") {
@@ -561,7 +2476,15 @@ fn unregister_client(ctx: &ClientManageContext, request: &RemotingCommand) -> Re
     }
     if let Some(group) = request.get_ext_field("consumerGroup") {
         if !group.is_empty() {
+            let is_notify = ctx
+                .subscription_group_manager
+                .find_subscription_group_config(group)
+                .map(|cfg| cfg.notify_consumer_ids_changed_enable)
+                .unwrap_or(true);
             ctx.consumer_manager.unregister_consumer(group, client_id);
+            if is_notify {
+                notify_group_changed(ctx, group);
+            }
         }
     }
     RemotingCommand::create_response(ResponseCode::Success, request.opaque)
@@ -661,7 +2584,8 @@ fn escape_consumer_id_into(buf: &mut Vec<u8>, s: &str) {
     }
 }
 
-/// Java: ConsumerManageProcessor#updateConsumerOffset —— commitOffset 后 SUCCESS
+/// Java: ConsumerManageProcessor#updateConsumerOffset —— commitOffset 后 SUCCESS。
+/// `clientHost` 取 ext `clientHost`（Java `commitOffset` 首参；缺失记 ""）。
 fn update_consumer_offset(ctx: &ClientManageContext, request: &RemotingCommand) -> RemotingCommand {
     let group = request.get_ext_field("consumerGroup").unwrap_or("");
     let topic = request.get_ext_field("topic").unwrap_or("");
@@ -673,8 +2597,14 @@ fn update_consumer_offset(ctx: &ClientManageContext, request: &RemotingCommand) 
         .get_ext_field("commitOffset")
         .and_then(|s| s.parse().ok())
         .unwrap_or(-1);
-    ctx.consumer_offset_manager
-        .commit_offset(group, topic, queue_id, commit_offset);
+    let client_host = request.get_ext_field("clientHost").unwrap_or("");
+    ctx.consumer_offset_manager.commit_offset(
+        client_host,
+        group,
+        topic,
+        queue_id,
+        commit_offset,
+    );
     RemotingCommand::create_response(ResponseCode::Success, request.opaque)
 }
 
@@ -686,14 +2616,14 @@ fn update_consumer_offset(ctx: &ClientManageContext, request: &RemotingCommand) 
 /// - 无记录且 `minOffset <= 0 && !checkInDisk(..., 0)` → SUCCESS + offset=0（首启，从 0 消费）；
 /// - 否则 → QUERY_NOT_FOUND + remark（148-149 行）。
 ///
-/// Rust 等价（`min_offset_in_queue` 即 `DefaultMessageStore#getMinOffsetInQueue`，
-/// 见 `src/store/default_message_store.rs` → `consume_queue.rs#min_offset_in_queue`）：
-/// std-only 无页缓存/磁盘区分，`DefaultMessageStore.java:1134-1157` 的
-/// `checkInDiskByConsumeOffset(topic, queueId, 0)`（按 consumeOffset 取索引项得
-/// commitLog 物理偏移，再与 `commitLog.getMaxOffset()` 比对判内存/磁盘）无法逐行复刻，
-/// 以 `min > 0` 视为“位点 0 已过期删除、等价落盘不可读”→ `check_in_disk=true`；
-/// 否则（`min <= 0`）视为首启可读 → `false`。显式保留 Java 合取形状
-/// `min <= 0 && !check_in_disk`，行为即 `min <= 0 → SUCCESS 0，否则 QUERY_NOT_FOUND`。
+/// `min_offset_in_queue` 即 `DefaultMessageStore#getMinOffsetInQueue`；
+/// `checkInDiskByConsumeOffset`（`DefaultMessageStore.java:1134-1157`：按 consumeOffset
+/// 取索引项得 commitLog 物理偏移，再与 `commitLog.getMaxOffset()` 比对判内存/磁盘）
+/// 经 ctx 的 `check_in_disk` 钩子注入（store 层装配）。
+///
+/// OUR DEVIATION（std-only 无页缓存/磁盘区分 + 本层无 MessageStore）：
+/// 钩子未装配时回落 `min > 0` 即落盘（位点 0 已过期删除、consumequeue 无删则恒 0
+/// 视为首启可读）。显式保留 Java 合取形状 `min <= 0 && !check_in_disk`。
 fn query_consumer_offset(
     ctx: &ClientManageContext,
     request: &RemotingCommand,
@@ -716,8 +2646,13 @@ fn query_consumer_offset(
     }
     // Java: `minOffset <= 0 && !checkInDiskByConsumeOffset(topic, queueId, 0)`（138-143 行）
     let min_offset = min_offset_in_queue(topic, queue_id);
-    // Rust 等价：`min > 0` 即位点 0 已过期删除（consumequeue 无删则恒 0，见上），视为落盘 → true
-    let check_in_disk_by_consume_offset = min_offset > 0;
+    let check_in_disk_by_consume_offset = ctx
+        .check_in_disk
+        .lock()
+        .unwrap()
+        .clone()
+        .map(|hook| hook(topic, queue_id))
+        .unwrap_or(min_offset > 0);
     if min_offset <= 0 && !check_in_disk_by_consume_offset {
         let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
         resp.set_ext_field("offset", "0");
@@ -1167,5 +3102,588 @@ mod tests {
             &body2,
             vec!["192.168.1.9@1000@x", "192.168.1.10@1000@y"],
         );
+    }
+
+    // -- TopicConfigManager（本任务新增） -------------------------------------
+
+    fn unique_temp_root(tag: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!("rmq_client_mgr_ut_{}_{}_{}", std::process::id(), tag, n))
+    }
+
+    fn seeded_topic_mgr() -> TopicConfigManager {
+        let m = TopicConfigManager::new();
+        m.seed_system_topics(true, 8, "TestCluster", true, "broker-a", true, false, "");
+        m
+    }
+
+    /// Java 有参构造种子（60-149 行）：TBW102/基准/cluster/broker/位点/定时/
+    /// 回复 topic 齐备；trace 关闭时无 trace topic
+    #[test]
+    fn topic_seeds_match_java_constructor() {
+        let m = seeded_topic_mgr();
+        let auto = m.select_topic_config("TBW102").expect("TBW102 种子");
+        assert_eq!((auto.read_queue_nums, auto.write_queue_nums), (8, 8));
+        assert_eq!(
+            auto.perm,
+            perm_name::PERM_INHERIT | perm_name::PERM_READ | perm_name::PERM_WRITE
+        );
+        assert_eq!(
+            m.select_topic_config("BenchmarkTest").unwrap().read_queue_nums,
+            1024
+        );
+        assert_eq!(
+            m.select_topic_config("TestCluster").unwrap().perm,
+            perm_name::PERM_INHERIT | perm_name::PERM_READ | perm_name::PERM_WRITE
+        );
+        assert_eq!(
+            m.select_topic_config("SCHEDULE_TOPIC_XXXX").unwrap().write_queue_nums,
+            18
+        );
+        assert!(m.select_topic_config("TestCluster_REPLY_TOPIC").is_some());
+        assert!(m.select_topic_config("").is_none(), "trace 关闭时无 trace topic");
+    }
+
+    /// Java `createTopicInSendMessageMethod`（157-226 行）：派生数/权/继承；
+    /// 已存在直返不 bump；hook（registerBrokerAll 对等）触发一次
+    #[test]
+    fn topic_create_method_derives_from_default() {
+        let m = seeded_topic_mgr();
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let h = hook_hits.clone();
+        m.set_register_hook(Arc::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        }));
+        let before = m.data_version().counter();
+        let cfg = m
+            .create_topic_in_send_message_method("TopicTest", "TBW102", "10.0.0.1", 4, 0, true)
+            .expect("应派生建档");
+        assert_eq!((cfg.read_queue_nums, cfg.write_queue_nums), (4, 4));
+        assert_eq!(cfg.perm, perm_name::PERM_READ | perm_name::PERM_WRITE);
+        assert_eq!(cfg.topic_sys_flag, 0);
+        assert_eq!(cfg.filter_type, TOPIC_FILTER_TYPE_SINGLE_TAG);
+        assert_eq!(m.data_version().counter(), before + 1);
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        // 已存在直返，不 bump、不二次 hook
+        let again = m
+            .create_topic_in_send_message_method("TopicTest", "TBW102", "10.0.0.1", 4, 0, true)
+            .unwrap();
+        assert_eq!(again.read_queue_nums, 4);
+        assert_eq!(m.data_version().counter(), before + 1);
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// Java 170-176 行：自动创建关时 TBW102 perm 重置为 READ|WRITE，
+    /// INHERIT 检查失败 → 返回 None（Java null）
+    #[test]
+    fn topic_create_method_auto_create_disabled_resets_default_perm() {
+        let m = seeded_topic_mgr();
+        let got = m.create_topic_in_send_message_method("TopicX", "TBW102", "addr", 4, 0, false);
+        assert!(got.is_none(), "默认 topic 无 INHERIT 权应建档失败");
+        assert_eq!(
+            m.select_topic_config("TBW102").unwrap().perm,
+            perm_name::PERM_READ | perm_name::PERM_WRITE
+        );
+        assert!(m.select_topic_config("TopicX").is_none());
+    }
+
+    /// 默认 topic 不存在 → None（Java 181-185 行 warn + null）
+    #[test]
+    fn topic_create_method_missing_default_returns_none() {
+        let m = seeded_topic_mgr();
+        let before = m.data_version().counter();
+        assert!(
+            m.create_topic_in_send_message_method("T", "NO_SUCH", "addr", 4, 0, true)
+                .is_none()
+        );
+        assert_eq!(m.data_version().counter(), before);
+    }
+
+    /// Java BackMethod（228-270 行）+ TranCheckMaxTime（272-310 行，sysFlag=0）
+    #[test]
+    fn topic_back_method_and_tran_check_max_time() {
+        let m = TopicConfigManager::new();
+        let cfg = m.create_topic_in_send_message_back_method(
+            "T-back",
+            4,
+            perm_name::PERM_READ | perm_name::PERM_WRITE,
+            0,
+        );
+        assert_eq!((cfg.read_queue_nums, cfg.write_queue_nums), (4, 4));
+        // 已存在直返同值
+        let again =
+            m.create_topic_in_send_message_back_method("T-back", 9, perm_name::PERM_READ, 0);
+        assert_eq!((again.read_queue_nums, again.perm), (4, 6));
+        let tran = m.create_topic_of_tran_check_max_time(
+            1,
+            perm_name::PERM_READ | perm_name::PERM_WRITE,
+        );
+        assert_eq!(
+            tran.topic_name,
+            topic_validator::RMQ_SYS_TRANS_CHECK_MAX_TIME_TOPIC
+        );
+        assert_eq!(tran.topic_sys_flag, 0);
+        assert_eq!((tran.read_queue_nums, tran.write_queue_nums), (1, 1));
+    }
+
+    /// Java updateTopicUnitFlag（312-333）置/清 + updateTopicUnitSubFlag
+    ///（335-353，仅置位；false 无操作）；不存在 topic 无操作无 bump
+    #[test]
+    fn topic_unit_flags_set_clear_semantics() {
+        let m = TopicConfigManager::new();
+        m.create_topic_in_send_message_back_method("T", 4, 6, 0);
+        m.update_topic_unit_flag("T", true);
+        assert_eq!(m.select_topic_config("T").unwrap().topic_sys_flag & 0x1, 0x1);
+        m.update_topic_unit_flag("T", false);
+        assert_eq!(m.select_topic_config("T").unwrap().topic_sys_flag & 0x1, 0);
+        let c = m.data_version().counter();
+        m.update_topic_unit_flag("NOPE", true);
+        assert_eq!(m.data_version().counter(), c);
+        m.update_topic_unit_sub_flag("T", true);
+        assert_eq!(m.select_topic_config("T").unwrap().topic_sys_flag & 0x2, 0x2);
+        let c2 = m.data_version().counter();
+        m.update_topic_unit_sub_flag("T", false);
+        assert_eq!(m.data_version().counter(), c2);
+        assert_eq!(m.select_topic_config("T").unwrap().topic_sys_flag & 0x2, 0x2);
+    }
+
+    /// Java updateTopicConfig（355-366）/ updateOrderTopicConfig（368-399，
+    /// 空集清全表）/ isOrderTopic / deleteTopicConfig（410-419，未命中不 bump）
+    #[test]
+    fn topic_update_order_delete_bump_version() {
+        let m = TopicConfigManager::new();
+        let mut cfg = TopicConfig::new("T1");
+        cfg.read_queue_nums = 4;
+        cfg.write_queue_nums = 4;
+        m.update_topic_config(cfg);
+        assert!(m.data_version().counter() > 0);
+        let mut set = HashSet::new();
+        set.insert("T1".to_string());
+        m.update_order_topic_config(&set);
+        assert!(m.is_order_topic("T1"));
+        assert!(!m.is_order_topic("NOPE"));
+        m.update_order_topic_config(&HashSet::<String>::new());
+        assert!(!m.is_order_topic("T1"));
+        m.delete_topic_config("T1");
+        assert!(m.select_topic_config("T1").is_none());
+        let c2 = m.data_version().counter();
+        m.delete_topic_config("T1");
+        assert_eq!(m.data_version().counter(), c2);
+    }
+
+    /// encode/decode 往返（含 dataVersion）；非法串 false；空白串 true 无操作
+    #[test]
+    fn topic_encode_decode_roundtrip() {
+        let m = seeded_topic_mgr();
+        m.create_topic_in_send_message_back_method("T-rt", 4, 6, 0);
+        let s = m.encode();
+        assert!(s.contains("\"topicConfigTable\""));
+        assert!(s.contains("\"dataVersion\""));
+        assert!(s.contains("\"T-rt\""));
+        let m2 = TopicConfigManager::new();
+        assert!(m2.decode(&s));
+        assert_eq!(
+            m2.topic_config_table_snapshot(),
+            m.topic_config_table_snapshot()
+        );
+        assert_eq!(m2.data_version().counter(), m.data_version().counter());
+        assert!(!m2.decode("{oops"));
+        assert!(m2.decode("   "));
+        // decode 合并语义（putAll）：既有条目保留
+        let m3 = TopicConfigManager::new();
+        m3.create_topic_in_send_message_back_method("T-keep", 2, 6, 0);
+        assert!(m3.decode(&s));
+        assert!(m3.select_topic_config("T-keep").is_some());
+        assert!(m3.select_topic_config("T-rt").is_some());
+    }
+
+    /// persist 落盘 + load 回读；主坏走 .bak；双坏 false；未装配 root 护栏
+    #[test]
+    fn topic_persist_load_and_bak_fallback() {
+        let bare = TopicConfigManager::new();
+        assert!(!bare.persist());
+        assert!(bare.load());
+        let root = unique_temp_root("topic");
+        let m = TopicConfigManager::new();
+        m.set_store_root_dir(root.clone());
+        let mut cfg = TopicConfig::new("T-p");
+        cfg.read_queue_nums = 4;
+        cfg.write_queue_nums = 4;
+        m.update_topic_config(cfg);
+        assert!(root.join("config").join("topicConfig.json").exists());
+        let m2 = TopicConfigManager::new();
+        m2.set_store_root_dir(root.clone());
+        assert!(m2.load());
+        assert!(m2.select_topic_config("T-p").is_some());
+        std::fs::write(root.join("config").join("topicConfig.json"), b"{corrupt").unwrap();
+        std::fs::write(root.join("config").join("topicConfig.json.bak"), m.encode()).unwrap();
+        let m3 = TopicConfigManager::new();
+        m3.set_store_root_dir(root.clone());
+        assert!(m3.load(), "主坏应回退 .bak");
+        assert!(m3.select_topic_config("T-p").is_some());
+        std::fs::write(root.join("config").join("topicConfig.json.bak"), b"{bad").unwrap();
+        let m4 = TopicConfigManager::new();
+        m4.set_store_root_dir(root.clone());
+        assert!(!m4.load(), "双坏应 false");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -- SubscriptionGroupManager（本任务新增） -------------------------------
+
+    /// Java init（51-97 行）：7 系统组；4 组 broadcast=true
+    #[test]
+    fn sub_init_seeds_and_broadcast_flags() {
+        let m = SubscriptionGroupManager::new();
+        let t = m.subscription_group_table_snapshot();
+        assert_eq!(t.len(), 7);
+        assert!(!t[TOOLS_CONSUMER_GROUP].consume_broadcast_enable);
+        assert!(!t[FILTERSRV_CONSUMER_GROUP].consume_broadcast_enable);
+        assert!(!t[SELF_TEST_CONSUMER_GROUP].consume_broadcast_enable);
+        assert!(t[ONS_HTTP_PROXY_GROUP].consume_broadcast_enable);
+        assert!(t[CID_ONSAPI_PULL_GROUP].consume_broadcast_enable);
+        assert!(t[CID_ONSAPI_PERMISSION_GROUP].consume_broadcast_enable);
+        assert!(t[CID_ONSAPI_OWNER_GROUP].consume_broadcast_enable);
+    }
+
+    /// Java find（120-136 行）：自动创建 + bump；开关关时普通组 None、
+    /// 系统组（CID_RMQ_SYS_ 前缀）仍创建
+    #[test]
+    fn sub_find_autocreate_and_sys_group() {
+        let m = SubscriptionGroupManager::new();
+        let c0 = m.data_version().counter();
+        let g = m.find_subscription_group_config("g-new").unwrap();
+        assert_eq!(g.group_name, "g-new");
+        assert!(g.consume_enable);
+        assert!(g.notify_consumer_ids_changed_enable);
+        assert!(m.data_version().counter() > c0);
+        m.set_auto_create_subscription_group(false);
+        assert!(m.find_subscription_group_config("g-no").is_none());
+        assert!(m.find_subscription_group_config("CID_RMQ_SYS_FOO").is_some());
+    }
+
+    /// Java disableConsume（112-118，未命中无 bump）/ update / delete
+    ///（181-190，未命中不 bump）
+    #[test]
+    fn sub_disable_delete_version_semantics() {
+        let m = SubscriptionGroupManager::new();
+        m.find_subscription_group_config("g-d");
+        m.disable_consume("g-d");
+        assert!(!m.find_subscription_group_config("g-d").unwrap().consume_enable);
+        let c = m.data_version().counter();
+        m.disable_consume("NOPE");
+        assert_eq!(m.data_version().counter(), c);
+        let mut cfg = SubscriptionGroupConfig::new("g-u");
+        cfg.retry_queue_nums = 8;
+        m.update_subscription_group_config(cfg);
+        assert_eq!(
+            m.find_subscription_group_config("g-u").unwrap().retry_queue_nums,
+            8
+        );
+        m.delete_subscription_group_config("g-d");
+        assert!(!m.subscription_group_table_snapshot().contains_key("g-d"));
+        let c2 = m.data_version().counter();
+        m.delete_subscription_group_config("g-d");
+        assert_eq!(m.data_version().counter(), c2);
+    }
+
+    /// encode/decode 往返（含 dataVersion）；persist/load 回读
+    #[test]
+    fn sub_encode_decode_roundtrip_and_persist_load() {
+        let m = SubscriptionGroupManager::new();
+        let mut cfg = SubscriptionGroupConfig::new("g-rt");
+        cfg.retry_queue_nums = 8;
+        cfg.notify_consumer_ids_changed_enable = false;
+        m.update_subscription_group_config(cfg);
+        let s = m.encode();
+        assert!(s.contains("\"subscriptionGroupTable\""));
+        assert!(s.contains("\"g-rt\""));
+        let m2 = SubscriptionGroupManager::new();
+        assert!(m2.decode(&s));
+        let got = m2.find_subscription_group_config("g-rt").unwrap();
+        assert_eq!(got.retry_queue_nums, 8);
+        assert!(!got.notify_consumer_ids_changed_enable);
+        assert_eq!(m2.data_version().counter(), m.data_version().counter());
+        assert!(!m2.decode("{oops"));
+        let root = unique_temp_root("sub");
+        m.set_store_root_dir(root.clone());
+        assert!(m.persist());
+        assert!(root.join("config").join("subscriptionGroup.json").exists());
+        let m3 = SubscriptionGroupManager::new();
+        m3.set_store_root_dir(root.clone());
+        assert!(m3.load());
+        assert!(m3.find_subscription_group_config("g-rt").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -- ConsumerOffsetManager（本任务新增） ----------------------------------
+
+    /// Java 键形 `"topic@group"`（121-124）；无记录 -1（142-153）；
+    /// 回退提交记 warn 但仍落值；clientHost 仅日志用
+    #[test]
+    fn offset_key_shape_and_query_missing() {
+        let m = ConsumerOffsetManager::new();
+        assert_eq!(m.query_offset("g", "T", 0), -1);
+        m.commit_offset("h", "g", "T", 0, 100);
+        assert_eq!(m.query_offset("g", "T", 0), 100);
+        m.commit_offset("h", "g", "T", 0, 50);
+        assert_eq!(m.query_offset("g", "T", 0), 50);
+        assert_eq!(
+            m.encode(),
+            "{\"offsetTable\":{\"T@g\":{\"0\":50}}}"
+        );
+    }
+
+    /// Java whichTopicByConsumer（85-101）/ whichGroupByTopic（103-119）；
+    /// cloneOffset（228-233，源缺失无操作）/ removeOffset（235-249，
+    /// `contains` 预筛 + 精确删，`g10` 不被 `g1` 误删）
+    #[test]
+    fn offset_which_clone_remove() {
+        let m = ConsumerOffsetManager::new();
+        m.commit_offset("h", "g1", "T1", 0, 10);
+        m.commit_offset("h", "g1", "T2", 1, 11);
+        m.commit_offset("h", "g2", "T1", 0, 12);
+        m.commit_offset("h", "g10", "T9", 0, 13);
+        let mut topics: Vec<_> = m.which_topic_by_consumer("g1").into_iter().collect();
+        topics.sort();
+        assert_eq!(topics, vec!["T1".to_string(), "T2".to_string()]);
+        let mut groups: Vec<_> = m.which_group_by_topic("T1").into_iter().collect();
+        groups.sort();
+        assert_eq!(groups, vec!["g1".to_string(), "g2".to_string()]);
+        assert!(m.which_topic_by_consumer("NOPE").is_empty());
+        // 整组 map 快照（Java 222-226 行 null → None）
+        assert_eq!(m.query_offset_map("g1", "T1").unwrap().get(&0), Some(&10));
+        assert!(m.query_offset_map("g1", "NOPE").is_none());
+        // clone
+        m.clone_offset("g1", "g3", "T1");
+        assert_eq!(m.query_offset("g3", "T1", 0), 10);
+        m.clone_offset("NOPE", "g4", "T1");
+        assert!(m.query_offset_map("g4", "T1").is_none());
+        // remove 精确删
+        m.remove_offset("g1");
+        assert_eq!(m.query_offset("g1", "T1", 0), -1);
+        assert_eq!(m.query_offset("g10", "T9", 0), 13);
+    }
+
+    /// Java queryMinOffsetInAllGroup（186-220）：`>= minStore` 才纳入；
+    /// filterGroups 逗号分隔排除
+    #[test]
+    fn offset_min_in_all_group_with_filter() {
+        let m = ConsumerOffsetManager::new();
+        m.commit_offset("h", "g1", "T", 0, 100);
+        m.commit_offset("h", "g2", "T", 0, 200);
+        let got = m.query_min_offset_in_all_group("T", "", |_, _| 150);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got.get(&0), Some(&200));
+        let filtered = m.query_min_offset_in_all_group("T", "g2", |_, _| 150);
+        assert!(filtered.is_empty(), "g2 被过滤后 100 < 150 不纳入");
+        let all_low = m.query_min_offset_in_all_group("T", "", |_, _| 50);
+        assert_eq!(all_low.get(&0), Some(&100), "多组取最小");
+    }
+
+    /// Java scanUnsubscribedTopic（52-69）+ offsetBehindMuchThanData（71-83，
+    /// 全条目 `persisted <= minStore` 才删）：有订阅保留、落后无订阅删除、
+    /// 领先无订阅保留、含 `@` 的 topic key（3 段）跳过
+    #[test]
+    fn offset_scan_unsubscribed_topic() {
+        let m = ConsumerOffsetManager::new();
+        m.commit_offset("h", "g-sub", "T1", 0, 5);
+        m.commit_offset("h", "g-nosub", "T2", 0, 5);
+        m.commit_offset("h", "g-ahead", "T3", 0, 50);
+        m.commit_offset("h", "g", "a@b", 0, 1);
+        m.scan_unsubscribed_topic(|g, t| g == "g-sub" && t == "T1", |_, _| 10);
+        assert_eq!(m.query_offset("g-sub", "T1", 0), 5);
+        assert_eq!(m.query_offset("g-nosub", "T2", 0), -1);
+        assert_eq!(m.query_offset("g-ahead", "T3", 0), 50);
+        assert_eq!(m.query_offset("g", "a@b", 0), 1);
+    }
+
+    /// decode 整体替换（Java 169 行赋值，非 putAll）；空白 true；非法 false；
+    /// persist/load 回读；主坏走 .bak
+    #[test]
+    fn offset_decode_replace_and_persist_load() {
+        let m = ConsumerOffsetManager::new();
+        m.commit_offset("h", "gA", "TA", 0, 1);
+        assert!(m.decode("{\"offsetTable\":{\"TB@gB\":{\"1\":7}}}"));
+        assert_eq!(m.query_offset("gA", "TA", 0), -1, "decode 应替换非合并");
+        assert_eq!(m.query_offset("gB", "TB", 1), 7);
+        assert!(m.decode("   "));
+        assert!(!m.decode("{\"offsetTable\":{\"K\":{\"x\":1}}}"));
+        assert!(!m.decode("{oops"));
+        let root = unique_temp_root("offset");
+        m.set_store_root_dir(root.clone());
+        assert!(m.persist());
+        assert!(root.join("config").join("consumerOffset.json").exists());
+        let m2 = ConsumerOffsetManager::new();
+        m2.set_store_root_dir(root.clone());
+        assert!(m2.load());
+        assert_eq!(m2.query_offset("gB", "TB", 1), 7);
+        std::fs::write(root.join("config").join("consumerOffset.json"), b"xxx").unwrap();
+        std::fs::write(
+            root.join("config").join("consumerOffset.json.bak"),
+            m.encode(),
+        )
+        .unwrap();
+        let m3 = ConsumerOffsetManager::new();
+        m3.set_store_root_dir(root.clone());
+        assert!(m3.load());
+        assert_eq!(m3.query_offset("gB", "TB", 1), 7);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -- 心跳建档/门控 + 会话扇出（本任务新增） -------------------------------
+
+    /// Java heartBeat 86-101 行：心跳为消费组自动建档 `%RETRY%group`
+    ///（`retryQueueNums` 取订阅组配置，perm READ|WRITE，非 unitMode 时 sysFlag=0）
+    #[test]
+    fn heartbeat_body_creates_retry_topic() {
+        let (c, _fake) = ctx_with_notify();
+        let body = hb_body("cid-a", &[("group-a", &[("TopicTest", "*", 100)])], &[]);
+        let req = hb_request("10.0.0.1:20111", body);
+        assert_eq!(
+            client_manage_processor(&c, &req).code,
+            ResponseCode::Success as i32
+        );
+        let cfg = c
+            .topic_config_manager
+            .select_topic_config("%RETRY%group-a")
+            .expect("重试 topic 应建档");
+        assert_eq!((cfg.read_queue_nums, cfg.write_queue_nums), (1, 1));
+        assert_eq!(cfg.perm, perm_name::PERM_READ | perm_name::PERM_WRITE);
+        assert_eq!(cfg.topic_sys_flag, 0);
+        let sub = c
+            .subscription_group_manager
+            .find_subscription_group_config("group-a")
+            .unwrap();
+        assert_eq!(sub.retry_queue_nums, 1);
+    }
+
+    /// Java heartBeat 92-94 行：`unitMode` → `buildSysFlag(false, true)` 即
+    /// `UNIT_SUB` 位（`TopicSysFlag.java` 不在快照内，见 `TOPIC_SYS_FLAG_UNIT_SUB` 注）
+    #[test]
+    fn heartbeat_unit_mode_sets_unit_sub_flag() {
+        let c = ctx();
+        let body = "{\"clientID\":\"cid-u\",\"consumerDataSet\":[{\"groupName\":\"group-u\",\"unitMode\":true,\"subscriptionDataSet\":[{\"topic\":\"TopicTest\",\"subString\":\"*\",\"subVersion\":100}]}],\"producerDataSet\":[]}".as_bytes().to_vec();
+        let req = hb_request("10.0.0.9:20111", body);
+        assert_eq!(
+            client_manage_processor(&c, &req).code,
+            ResponseCode::Success as i32
+        );
+        let cfg = c
+            .topic_config_manager
+            .select_topic_config("%RETRY%group-u")
+            .unwrap();
+        assert_eq!(cfg.topic_sys_flag, TOPIC_SYS_FLAG_UNIT_SUB);
+    }
+
+    /// Java heartBeat 114-118 行门控：`notifyConsumerIdsChangedEnable=false`
+    /// 时 changed 不下发；建档不受影响
+    #[test]
+    fn heartbeat_respects_notify_disabled() {
+        let (c, fake) = ctx_with_notify();
+        let mut cfg = SubscriptionGroupConfig::new("group-n");
+        cfg.notify_consumer_ids_changed_enable = false;
+        c.subscription_group_manager.update_subscription_group_config(cfg);
+        let body = hb_body("cid-n", &[("group-n", &[("TopicTest", "*", 100)])], &[]);
+        let req = hb_request("10.0.0.3:20111", body);
+        assert_eq!(
+            client_manage_processor(&c, &req).code,
+            ResponseCode::Success as i32
+        );
+        assert!(fake.sent.lock().unwrap().is_empty());
+        assert!(
+            c.topic_config_manager
+                .select_topic_config("%RETRY%group-n")
+                .is_some()
+        );
+    }
+
+    /// Java unregisterClient 153-159 + unregisterConsumer 138-140：
+    /// 摘除后门控内下发 CHANGE（剩余成员收到）
+    #[test]
+    fn unregister_consumer_notifies_remaining_members() {
+        let (c, fake) = ctx_with_notify();
+        let mk = |cid: &str, addr: &str| {
+            hb_request(addr, hb_body(cid, &[("group-u2", &[("TopicTest", "*", 100)])], &[]))
+        };
+        client_manage_processor(&c, &mk("cid-a", "10.0.0.1:20111"));
+        client_manage_processor(&c, &mk("cid-b", "10.0.0.2:20111"));
+        fake.sent.lock().unwrap().clear();
+        let mut un = RemotingCommand::create_request(RequestCode::UnregisterClient);
+        un.set_ext_field("clientId", "cid-a");
+        un.set_ext_field("consumerGroup", "group-u2");
+        assert_eq!(
+            client_manage_processor(&c, &un).code,
+            ResponseCode::Success as i32
+        );
+        let sent = fake.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            ("group-u2".to_string(), "10.0.0.2:20111".to_string())
+        );
+    }
+
+    /// `check_in_disk` 钩子覆盖 `min > 0` 回落（Java `checkInDiskByConsumeOffset` 注入点）
+    #[test]
+    fn check_in_disk_hook_overrides_min_fallback() {
+        let c = ctx();
+        let mut q = RemotingCommand::create_request(RequestCode::QueryConsumerOffset);
+        q.set_ext_field("consumerGroup", "group-h");
+        q.set_ext_field("topic", "TopicTest");
+        q.set_ext_field("queueId", "0");
+        c.set_check_in_disk_hook(Arc::new(|_, _| true));
+        let resp = consumer_manage_processor(&c, &q, |_, _| 0);
+        assert_eq!(resp.code, ResponseCode::QueryNotFound as i32);
+        c.set_check_in_disk_hook(Arc::new(|_, _| false));
+        let resp2 = consumer_manage_processor(&c, &q, |_, _| 0);
+        assert_eq!(resp2.code, ResponseCode::Success as i32);
+        assert_eq!(resp2.get_ext_field("offset"), Some("0"));
+    }
+
+    /// ctx `scan_unsubscribed_topic`：订阅存续判定接 `ConsumerManager`，
+    /// 无订阅且落后删除、有订阅保留
+    #[test]
+    fn context_scan_unsubscribed_topic_wires_subscription_lookup() {
+        let c = ctx();
+        let body = hb_body("cid-a", &[("group-a", &[("TopicTest", "*", 100)])], &[]);
+        client_manage_processor(&c, &hb_request("10.0.0.1:20111", body));
+        c.consumer_offset_manager.commit_offset("h", "group-a", "TopicTest", 0, 0);
+        c.consumer_offset_manager.commit_offset("h", "group-x", "Other", 0, 0);
+        c.scan_unsubscribed_topic(|_, _| 0);
+        assert_eq!(
+            c.consumer_offset_manager.query_offset("group-a", "TopicTest", 0),
+            0
+        );
+        assert_eq!(c.consumer_offset_manager.query_offset("group-x", "Other", 0), -1);
+    }
+
+    /// ctx 通道销毁扇出：consumer + producer 双表清理；受影响组排序去重；
+    /// 空组成员无 notify（Java 空 channel 列表扇出等价）
+    #[test]
+    fn channel_close_event_cleans_consumer_and_producer() {
+        let (c, fake) = ctx_with_notify();
+        let body = hb_body("cid-a", &[("group-a", &[("TopicTest", "*", 100)])], &["PID_ONE"]);
+        client_manage_processor(&c, &hb_request("10.0.0.1:20111", body));
+        fake.sent.lock().unwrap().clear();
+        let affected = c.do_channel_close_event("10.0.0.1:20111");
+        assert_eq!(affected, vec!["PID_ONE".to_string(), "group-a".to_string()]);
+        let mut q = RemotingCommand::create_request(RequestCode::GetConsumerListByGroup);
+        q.set_ext_field("consumerGroup", "group-a");
+        assert_eq!(
+            consumer_manage_processor(&c, &q, |_, _| 0).code,
+            ResponseCode::SystemError as i32
+        );
+        assert_eq!(c.producer_manager.get_available_channel("PID_ONE"), None);
+        assert!(fake.sent.lock().unwrap().is_empty());
+    }
+
+    /// ctx 会话超时扇出：刚心跳无过期（120s 超时不可睡眠构造，此处仅覆盖扇出通路）
+    #[test]
+    fn context_scan_not_active_channel_reports_both_tables() {
+        let c = ctx();
+        let body = hb_body("cid-a", &[("group-a", &[("TopicTest", "*", 100)])], &["PID_ONE"]);
+        client_manage_processor(&c, &hb_request("10.0.0.1:20111", body));
+        assert!(c.scan_not_active_channel().is_empty());
     }
 }

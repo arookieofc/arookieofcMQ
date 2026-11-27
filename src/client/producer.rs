@@ -669,6 +669,10 @@ impl DefaultMQProducer {
         msg: &mut Message,
         timeout_ms: u64,
     ) -> Result<SendResult, SendError> {
+        // Java: `DefaultMQProducerImpl#sendKernelImpl` 首行 `MessageClientIDSetter.setUniqID(msg)`
+        //（事务半消息经同一发送口，见 `DefaultMQProducerImpl-tx.java:743`）——
+        // 仅缺失时注入，重试不覆盖；属性随请求头 properties 串进 broker（见 processor 侧解析）。
+        crate::common::message::set_uniq_id(msg);
         let begin_first = now_ms();
         let routing = self.routing_table(&msg.topic.clone());
         if routing.is_empty() {
@@ -862,6 +866,24 @@ mod tests {
         let r = p.send(&mut msg).expect("正常消息应发送成功");
         assert_eq!(r.send_status, SendStatus::SendOk);
         assert!((0..4).contains(&r.message_queue_id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// sendDefaultImpl 同步发送成功后，消息已带 UNIQ_KEY
+    ///（`MessageClientIDSetter#setUniqID`，producer 侧注入；broker 侧永不合成）。
+    #[test]
+    fn send_stamps_uniq_key_when_absent() {
+        let (p, dir) = test_producer("uniq", 4);
+        let mut msg = test_msg();
+        assert!(msg.get_property("UNIQ_KEY").is_none());
+        p.send(&mut msg).expect("发送成功");
+        let id = msg.get_property("UNIQ_KEY").cloned().unwrap();
+        assert_eq!(id.len(), 32);
+        // 预置的不覆盖（Java setUniqID null-only 语义）。
+        let mut msg2 = test_msg();
+        msg2.put_property("UNIQ_KEY", "KEEP");
+        p.send(&mut msg2).expect("发送成功");
+        assert_eq!(msg2.get_property("UNIQ_KEY").unwrap(), "KEEP");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

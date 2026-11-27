@@ -16,6 +16,7 @@
 pub mod client_remoting;
 pub mod consumer;
 pub mod mq_client_api;
+pub mod process_queue;
 pub mod producer;
 pub mod rebalance;
 pub mod transaction;
@@ -23,6 +24,7 @@ pub mod transaction;
 pub use client_remoting::*;
 pub use consumer::*;
 pub use mq_client_api::*;
+pub use process_queue::*;
 pub use producer::*;
 pub use rebalance::*;
 pub use transaction::*;

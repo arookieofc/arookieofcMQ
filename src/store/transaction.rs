@@ -681,8 +681,7 @@ impl TransactionalMessageBridge {
     /// topic/body/queueId/tags/tagsCode/sysFlag=0/属性串/born-host/store-host，
     /// `waitStoreMsgOK=false`；注意 284 行 `setPropertiesString` 在 289 行
     /// `setUniqID` 之前—— 编码进 CommitLog 的属性串**不含 UNIQ_KEY**
-    /// （`setUniqID` 只设 msgId 内存字段）。`from_ext` 会注入 UNIQ_KEY，
-    /// 此处剥除后重编码，对齐 Java 落盘字节。
+    /// （289 行只进内存属性 map，不刷新已冻结的属性串）。
     fn make_op_message_inner(&self, half_queue_offset: i64, half_queue_id: i32) -> MessageExtBrokerInner {
         use std::net::{Ipv4Addr, SocketAddrV4};
         let host = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
@@ -694,9 +693,11 @@ impl TransactionalMessageBridge {
         let mut inner = MessageExtBrokerInner::from_ext(ext);
         // Java: op 消息 tagsCode 按 REMOVETAG tag 计
         inner.tags_code = tags_string_to_tags_code(REMOVETAG);
-        // Java 284/289 行顺序：属性串先定，UNIQ 后设 → 落盘字节无 UNIQ_KEY
-        inner.message_ext.message.properties.remove(message_const::PROPERTY_UNIQ_KEY);
+        // Java 284 行：属性串先冻结（此时无 UNIQ_KEY）——落盘字节恒无 UNIQ_KEY。
         inner.bytes_props = encode_properties(&inner.message_ext.message.properties);
+        // Java 289 行：`setUniqID` 只进内存 map（broker 内建消息同样调用）；
+        // 已冻结的 bytes_props 不受影响（`op_message_bytes_have_no_uniq_key` 锁定）。
+        crate::common::message::set_uniq_id(&mut inner.message_ext.message);
         inner.wait_store_msg_ok = false;
         inner
     }
@@ -1417,12 +1418,49 @@ impl TransactionalMessageService {
 // `org.apache.rocketmq.broker.transaction.TransactionalMessageCheckService`
 // ---------------------------------------------------------------------------
 
+/// Java: `BrokerController#getBrokerConfig` 的事务回查三参投影 ——
+/// `run()` 起步读一次 `checkInterval`（42 行），`onWaitEnd()` 每轮重读
+/// `transactionTimeOut/transactionCheckMax`（50-52 行）。
+/// std-only 以该 trait 注入（broker 层实现实时读 `BrokerConfig`；单测用可变 fake，
+/// 见 `check_once_rereads_timeout_and_max_each_pass`）。
+pub trait TransactionCheckConfig: Send + Sync {
+    /// Java: `BrokerConfig#getTransactionTimeOut`（默认 6000）
+    fn transaction_timeout(&self) -> i64;
+    /// Java: `BrokerConfig#getTransactionCheckMax`（默认 15）
+    fn transaction_check_max(&self) -> i32;
+    /// Java: `BrokerConfig#getTransactionCheckInterval`（默认 60000ms）
+    fn transaction_check_interval(&self) -> u64;
+}
+
+/// `start()` 的快照式配置（构造期三参；`start()` 语义保持：首检延迟一个周期）。
+struct SnapshotCheckConfig {
+    timeout: i64,
+    max: i32,
+    interval: u64,
+}
+
+impl TransactionCheckConfig for SnapshotCheckConfig {
+    fn transaction_timeout(&self) -> i64 {
+        self.timeout
+    }
+    fn transaction_check_max(&self) -> i32 {
+        self.max
+    }
+    fn transaction_check_interval(&self) -> u64 {
+        self.interval
+    }
+}
+
 /// Java: `TransactionalMessageCheckService extends ServiceThread` ——
 /// broker 侧定时回查线程（`waitForRunning(checkInterval)` + `onWaitEnd` 调
 /// `transactionalMessageService.check(timeout, checkMax, listener)`）。
 /// 本移植为 store 侧对等体：`start()` 起后台线程按 `check_interval_millis`
 /// 周期调 `TransactionalMessageService#check`，`shutdown()` 可停止
 /// （Java `shutdown()` 对等；`is_stopped()` 对应 `ServiceThread#isStopped`）。
+///
+/// 配置读取语义（`TransactionalMessageCheckService.java:40-57`）：
+/// `checkInterval` 只在起步读一次，`timeout/checkMax` 每轮重读 ——
+/// `start_dynamic` 即该语义；`start()` 以构造期快照等价实现。
 pub struct TransactionalMessageCheckService {
     service: Arc<TransactionalMessageService>,
     listener: Arc<dyn TransactionalCheckListener + Send + Sync>,
@@ -1479,7 +1517,20 @@ impl TransactionalMessageCheckService {
     /// 每轮先睡一个周期再全量 `check()`（首检同样延迟一个周期，与 Java 一致）。
     /// 启动时先 `load_consume_offsets()`（上次回查进度恢复）。
     /// 重复 `start()` 无操作（幂等）。
+    /// 快照语义：三参取构造期值（`start_dynamic` 为每轮重读语义）。
     pub fn start(&self) {
+        let snapshot = SnapshotCheckConfig {
+            timeout: self.transaction_timeout,
+            max: self.transaction_check_max,
+            interval: self.check_interval_millis,
+        };
+        self.start_dynamic(Arc::new(snapshot));
+    }
+
+    /// Java `run/onWaitEnd` 的逐轮重读语义（40-57 行）：`checkInterval`
+    /// 只在起步读一次（42 行），`timeout/checkMax` 每轮重读（50-52 行）。
+    /// 重复调用无操作（幂等，与 `start()` 一致）。
+    pub fn start_dynamic(&self, config: Arc<dyn TransactionCheckConfig>) {
         let mut guard = self.handle.lock().unwrap();
         if guard.is_some() {
             return;
@@ -1489,18 +1540,31 @@ impl TransactionalMessageCheckService {
         let service = self.service.clone();
         let listener = self.listener.clone();
         let stopped = self.stopped.clone();
-        let timeout = self.transaction_timeout;
-        let max = self.transaction_check_max;
-        let interval = self.check_interval_millis;
         *guard = Some(std::thread::spawn(move || {
+            let interval = config.transaction_check_interval();
             while !stopped.load(Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(interval));
                 if stopped.load(Ordering::SeqCst) {
                     break;
                 }
-                service.check(timeout, max, &*listener);
+                service.check(
+                    config.transaction_timeout(),
+                    config.transaction_check_max(),
+                    &*listener,
+                );
             }
         }));
+    }
+
+    /// 单轮回查（`onWaitEnd` 本体，50-56 行）：从 `config` 现读
+    /// `timeout/checkMax` 后全量 `check()`。单测经此直测重读语义，
+    /// 无需起线程/睡眠。
+    pub fn check_once(&self, config: &dyn TransactionCheckConfig) {
+        self.service.check(
+            config.transaction_timeout(),
+            config.transaction_check_max(),
+            &*self.listener,
+        );
     }
 
     /// Java: `shutdown()` —— 停线程并 join（此处 join 忽略 panic，等同
@@ -1582,6 +1646,10 @@ mod tests {
             .set_property(message_const::PROPERTY_TRANSACTION_PREPARED, "true");
         ext.message
             .set_property(message_const::PROPERTY_PRODUCER_GROUP, group);
+        // Java: producer `sendMessageInTransaction → send → sendKernelImpl` 首行
+        // `setUniqID`（DefaultMQProducerImpl-tx.java:743）——半消息落盘前恒带
+        // UNIQ_KEY（`parseHalfMessageInner` 203-213 行不碰该属性，原样保留）。
+        crate::common::message::set_uniq_id(&mut ext.message);
         MessageExtBrokerInner::from_ext(ext)
     }
 
@@ -1961,7 +2029,7 @@ mod tests {
     }
 
     /// op 落盘字节金子：属性串有 TAGS=d、无 UNIQ_KEY（Java 284/289 行顺序：
-    /// 属性串先定、UNIQ 后设内存字段；`from_ext` 注入的 UNIQ 此处剥除）
+    /// 属性串先冻结、UNIQ 后进内存 map；解码属性来自落盘字节，故恒无 UNIQ_KEY）
     #[test]
     fn op_message_bytes_have_no_uniq_key() {
         let (store, dir) = test_store("op_golden");
@@ -2114,6 +2182,101 @@ mod tests {
         assert_eq!(svc.bridge.fetch_consume_offset(&mq), 0);
         svc.bridge.update_consume_offset(&mq, 7);
         assert_eq!(svc.bridge.fetch_consume_offset(&mq), 7);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 单测用可变配置：计数各访问器调用，值可中途改写
+    ///（Java 每轮重读 `BrokerConfig` 的可观测对等体）。
+    struct CountingCheckConfig {
+        timeout_calls: Mutex<usize>,
+        max_calls: Mutex<usize>,
+        interval_calls: Mutex<usize>,
+        timeout: Mutex<i64>,
+        max: i32,
+        interval: u64,
+    }
+
+    impl TransactionCheckConfig for CountingCheckConfig {
+        fn transaction_timeout(&self) -> i64 {
+            *self.timeout_calls.lock().unwrap() += 1;
+            *self.timeout.lock().unwrap()
+        }
+        fn transaction_check_max(&self) -> i32 {
+            *self.max_calls.lock().unwrap() += 1;
+            self.max
+        }
+        fn transaction_check_interval(&self) -> u64 {
+            *self.interval_calls.lock().unwrap() += 1;
+            self.interval
+        }
+    }
+
+    /// Java 50-52 行：`onWaitEnd` 每轮重读 timeout/checkMax；
+    /// Java 42 行：interval 只在起步读，单轮不读
+    #[test]
+    fn check_once_rereads_timeout_and_max_each_pass() {
+        let (store, dir) = test_store("check_once_cfg");
+        let svc = Arc::new(TransactionalMessageService::new(store, "broker-a"));
+        let listener = Arc::new(CountingCheckListener::default());
+        let checker = TransactionalMessageCheckService::new(svc, listener);
+        let cfg = CountingCheckConfig {
+            timeout_calls: Mutex::new(0),
+            max_calls: Mutex::new(0),
+            interval_calls: Mutex::new(0),
+            timeout: Mutex::new(6000),
+            max: 15,
+            interval: 50,
+        };
+        checker.check_once(&cfg);
+        // 中途改值 → 下一轮读到新值（重读的可观测证明）
+        *cfg.timeout.lock().unwrap() = 1;
+        checker.check_once(&cfg);
+        assert_eq!(*cfg.timeout_calls.lock().unwrap(), 2);
+        assert_eq!(*cfg.max_calls.lock().unwrap(), 2);
+        assert_eq!(
+            *cfg.interval_calls.lock().unwrap(),
+            0,
+            "interval 只在 run() 起步读一次，单轮不读"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `start_dynamic`：interval 只读一次（Java 42 行），timeout 每轮重读
+    ///（Java 50-52 行）；shutdown 可停止
+    #[test]
+    fn start_dynamic_reads_interval_once_and_timeout_per_pass() {
+        let (store, dir) = test_store("check_dyn");
+        let svc = Arc::new(TransactionalMessageService::new(store, "broker-a"));
+        let listener = Arc::new(CountingCheckListener::default());
+        let checker = TransactionalMessageCheckService::new(svc, listener);
+        let cfg = Arc::new(CountingCheckConfig {
+            timeout_calls: Mutex::new(0),
+            max_calls: Mutex::new(0),
+            interval_calls: Mutex::new(0),
+            timeout: Mutex::new(6000),
+            max: 15,
+            interval: 50,
+        });
+        checker.start_dynamic(cfg.clone());
+        checker.start_dynamic(cfg.clone()); // 重复调用幂等（单线程）
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        checker.shutdown();
+        assert!(checker.is_stopped());
+        assert_eq!(
+            *cfg.interval_calls.lock().unwrap(),
+            1,
+            "checkInterval 只在起步读一次"
+        );
+        assert!(
+            *cfg.timeout_calls.lock().unwrap() >= 2,
+            "每轮重读 timeout，300ms/50ms 应多轮，实际 {}",
+            *cfg.timeout_calls.lock().unwrap()
+        );
+        assert_eq!(
+            *cfg.max_calls.lock().unwrap(),
+            *cfg.timeout_calls.lock().unwrap(),
+            "每轮 timeout/checkMax 成对重读"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

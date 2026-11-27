@@ -75,6 +75,11 @@ pub struct RegisterBrokerResult {
 /// 旧 3 元组注册（无 perm 字段）按 Java `TopicConfig` 默认值补齐用
 const DEFAULT_TOPIC_PERM: i32 = crate::common::PERM_READ | crate::common::PERM_WRITE;
 
+/// Java: `RouteInfoManager#BROKER_CHANNEL_EXPIRED_TIME`（51 行：
+/// `1000 * 120` = 120s）—— broker 心跳过期阈值；
+/// `scanNotActiveBroker` 摘除条件即 `now - lastUpdate > 该值`。
+pub const BROKER_CHANNEL_EXPIRED_TIME_MILLIS: i64 = 120_000;
+
 // ---------------------------------------------------------------------------
 // TopicConfigEntry —— REGISTER_BROKER 携带的 topic 配置子集
 // ---------------------------------------------------------------------------
@@ -705,7 +710,8 @@ pub struct RouteInfoManager {
     filter_server_table: Mutex<HashMap<String, Vec<String>>>,
     /// Java: 路由数据版本号（变更时递增，broker 心跳对齐用）
     data_version: AtomicI64,
-    /// Java: brokerHousekeepingInterval（默认 120s）—— 超时摘除 broker
+    /// Java: brokerHousekeepingInterval（默认 120s）—— 超时摘除 broker；
+    /// 默认值取 `BROKER_CHANNEL_EXPIRED_TIME_MILLIS`（Java 51 行）。
     broker_live_timeout_millis: i64,
 }
 
@@ -718,7 +724,7 @@ impl RouteInfoManager {
             cluster_addr_table: Mutex::new(HashMap::new()),
             filter_server_table: Mutex::new(HashMap::new()),
             data_version: AtomicI64::new(0),
-            broker_live_timeout_millis: 120_000,
+            broker_live_timeout_millis: BROKER_CHANNEL_EXPIRED_TIME_MILLIS,
         }
     }
 
@@ -1016,7 +1022,8 @@ impl RouteInfoManager {
 
     /// Java: `RouteInfoManager#scanNotActiveBroker`（442-454 行）—— 定时任务，
     /// 只摘 `lastUpdateTimestamp + BROKER_CHANNEL_EXPIRED_TIME(120s) < now`
-    /// 的过期条目；摘除走 `onChannelDestroy` 精确路径（此处即
+    /// 的过期条目（阈值即 `BROKER_CHANNEL_EXPIRED_TIME_MILLIS`，经
+    /// `broker_live_timeout_millis` 可配）；摘除走 `onChannelDestroy` 精确路径（此处即
     /// `unregister_broker_by_addr`，单条目摘除 + 名空才清表）。
     ///
     /// 偏差：Java 原文还 `RemotingUtil.closeChannel(channel)`；std-only
@@ -1894,6 +1901,38 @@ mod tests {
         );
         // 未知 cluster：Java NPE 被 catch 吃掉 → 空 TopicList
         assert!(mgr.get_topics_by_cluster("NoCluster").is_empty());
+    }
+
+    /// Java `RouteInfoManager` 51 行：`BROKER_CHANNEL_EXPIRED_TIME = 1000 * 120`——
+    /// 常量值与默认构造的超时阈值必须一致（scan 摘除节奏的依据）。
+    #[test]
+    fn broker_channel_expired_time_default() {
+        assert_eq!(
+            BROKER_CHANNEL_EXPIRED_TIME_MILLIS, 120_000,
+            "Java: 1000 * 120"
+        );
+        let mgr = RouteInfoManager::new();
+        assert_eq!(
+            mgr.broker_live_timeout_millis, BROKER_CHANNEL_EXPIRED_TIME_MILLIS,
+            "默认阈值必须取该常量"
+        );
+    }
+
+    /// `getTopicsByCluster` 未知 cluster 空钉住（Java: NPE 被 catch 吃掉 →
+    /// 空 TopicList）：空表与有数据表下均返回空 Vec 且不 panic；
+    /// 已知 cluster 不受影响。
+    #[test]
+    fn unknown_cluster_pins_to_empty() {
+        let empty = RouteInfoManager::new();
+        assert!(empty.get_topics_by_cluster("NoCluster").is_empty());
+        let mgr = RouteInfoManager::new();
+        mgr.register_broker("C1", "broker-a", "127.0.0.1:10911", sample_queues());
+        assert!(mgr.get_topics_by_cluster("NoCluster").is_empty());
+        assert!(mgr.get_topics_by_cluster("").is_empty(), "空串同样无命中");
+        assert!(
+            !mgr.get_topics_by_cluster("C1").is_empty(),
+            "已知 cluster 不受未知查询影响"
+        );
     }
 
     /// Java: isBrokerTopicConfigChanged / queryBrokerTopicConfig /
