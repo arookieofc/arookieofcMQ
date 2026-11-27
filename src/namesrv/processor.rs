@@ -1,10 +1,13 @@
 //! namesrv 处理器 —— 1:1 对齐
 //! `org.apache.rocketmq.namesrv.processor.DefaultRequestProcessor`
 //!
-//! 处理请求（Java 84-133 行分发）：
-//! - REGISTER_BROKER(103)：版本分叉（`MQVersion.V3_0_11`）→
+//! 处理请求（Java 73-133 行分发）：
+//! - REGISTER_BROKER(103)：版本分叉（`MQVersion.V3_0_11` 序数 37）→
 //!   新版 `registerBrokerWithFilterServer` / 旧版 `registerBroker`
+//! - UNREGISTER_BROKER(104)：四字段精确摘除（`unregisterBroker`）
+//! - UPDATE_NAMESRV_CONFIG(318) / GET_NAMESRV_CONFIG(319)：`Configuration` 后端
 //! - GET_ROUTEINFO_BY_TOPIC(105)：`pickupTopicRouteData` → TopicRouteData JSON
+//!  （orderTopicConf 回填受 `orderMessageEnable` 门控；cluster-test 版恒填）
 //! - GET_BROKER_CLUSTER_INFO(106)：ClusterInfo JSON
 //! - WIPE/ADD_WRITE_PERM_OF_BROKER(205/327)：摘/加写权限 + 计数回执
 //! - SYSTEM_TOPIC_LIST(304)/UNIT_TOPIC_LIST(311)/HAS_UNIT_SUB(312)/HAS_UNIT_SUB_UNUNIT(313)
@@ -31,9 +34,19 @@ const ORDER_TOPIC_CONFIG_NAMESPACE: &str = "ORDER_TOPIC_CONFIG";
 /// Java: `MQVersion.Version.V3_0_11` 的序数（`DefaultRequestProcessor#processRequest`
 /// 93-99 行：`value2Version(version).ordinal() >= V3_0_11.ordinal()` 即走
 /// `registerBrokerWithFilterServer`，否则走旧版 `registerBroker`）。
-/// std-only 无 MQVersion 枚举表：4.9.2 枚举按 SNAPSHOT+正式成对排列，
-/// V3_0_11 序数为 28（偏差见 deviations：若上游枚举增删条目需同步此阈值）。
-const MQ_VERSION_V3_0_11_ORDINAL: i32 = 28;
+/// std-only 无 MQVersion 枚举表：4.9.2 枚举按声明顺序排列，
+/// V3_0_0 系 16 项（序数 0-15）+ V3_0_1～V3_0_10 各 SNAPSHOT/正式成对 20 项
+///（序数 16-35），故 V3_0_11_SNAPSHOT=36、V3_0_11=37；
+/// `value2Version(int)` 返回 `values()[value]`（越界钳制到末项），
+/// 故线格式 version 整数即序数，直接比较。
+const MQ_VERSION_V3_0_11_ORDINAL: i32 = 37;
+
+/// Java: `FAQUrl.suggestTodo(FAQUrl.APPLY_TOPIC_URL)`（`common/.../help/FAQUrl.java`）——
+/// `"\nSee " + "http://rocketmq.apache.org/docs/faq/" + " for further details."`；
+/// `getRouteInfoByTopic` 370-372 行 TOPIC_NOT_EXIST remark 后缀（cluster-test
+/// 覆盖分支同样携带）。
+const FAQ_SUGGEST_TODO_APPLY_TOPIC: &str =
+    "\nSee http://rocketmq.apache.org/docs/faq/ for further details.";
 
 /// Java: `NamesrvController#initialize` 87-93 行 ——
 /// `scanNotActiveBroker` 调度：首跑延迟 5s、周期 10s（TimeUnit.SECONDS）。
@@ -49,6 +62,9 @@ pub const NAMESRV_PRINT_KV_INTERVAL_MILLIS: u64 = 600_000;
 /// 后台调度参数（Java `ScheduledExecutorService.scheduleAtFixedRate` 的
 /// initialDelay + period；单测用短周期构造，线上取 `java_defaults`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 偏差：Java `NamesrvController#initialize` 为单线程 `ScheduledThreadPoolExecutor(1)` 的 `scheduleAtFixedRate`
+/// （两任务串行同线程）；此处为两条 OS 线程、各 `sleep-after-task`（fixed-delay 近似）。任务互不碰对方锁，
+/// 稳态语义等价；shutdown 时切片睡眠保证及时退出。
 pub struct NamesrvSchedulerConfig {
     pub scan_initial_delay_millis: u64,
     pub scan_interval_millis: u64,
@@ -66,6 +82,568 @@ impl NamesrvSchedulerConfig {
             print_kv_interval_millis: NAMESRV_PRINT_KV_INTERVAL_MILLIS,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// NamesrvControllerConfig / NamesrvConfiguration —— 对齐
+// `org.apache.rocketmq.common.namesrv.NamesrvConfig` 与
+// `org.apache.rocketmq.common.Configuration`
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.common.namesrv.NamesrvConfig`（4.9.2 全文约 90 行）
+/// 的 std-only 子集 —— 仅本 scope 触达的字段（其余如 rocketmqHome/kvConfigPath
+/// 由调用方直接持有，不经此处）。
+#[derive(Debug, Clone)]
+pub struct NamesrvControllerConfig {
+    /// Java: `clusterTest`（默认 false；`registerProcessor` 分支开关）
+    pub cluster_test: bool,
+    /// Java: `productEnvName`（默认 `"center"`；cluster-test 下 product 环境名）
+    pub product_env_name: String,
+    /// Java: `orderMessageEnable`（默认 false；`getRouteInfoByTopic` 355-361 行
+    /// orderTopicConf 回填门控）
+    pub order_message_enable: bool,
+    /// Java: `configStorePath`（默认 `<user.home>/namesrv/namesrv.properties`；
+    /// `Configuration#setStorePathFromConfig(namesrvConfig, "configStorePath")`
+    /// 的落盘目标，update 写透 + get 全量读回）
+    pub config_store_path: String,
+}
+
+impl NamesrvControllerConfig {
+    /// Java `NamesrvConfig` 字段默认值（见上各字段注）。
+    pub fn java_defaults() -> Self {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_string());
+        Self {
+            cluster_test: false,
+            product_env_name: "center".to_string(),
+            order_message_enable: false,
+            config_store_path: format!("{}/namesrv/namesrv.properties", home),
+        }
+    }
+
+    /// Java: `MixAll#object2Properties`（common MixAll.java 289-313 行）——
+    /// 反射全部非 static 字段（非 null 才入表）；此处四字段恒非空，全入表。
+    pub fn object2properties(&self) -> std::collections::HashMap<String, String> {
+        let mut m = std::collections::HashMap::new();
+        m.insert("clusterTest".to_string(), self.cluster_test.to_string());
+        m.insert("productEnvName".to_string(), self.product_env_name.clone());
+        m.insert(
+            "orderMessageEnable".to_string(),
+            self.order_message_enable.to_string(),
+        );
+        m.insert(
+            "configStorePath".to_string(),
+            self.config_store_path.clone(),
+        );
+        m
+    }
+
+    /// Java: `MixAll#properties2Object`（common MixAll.java 315-352 行）——
+    /// 按 setter 名找键（`setXxx` → 首字母小写 `xxx`），有键才设值；
+    /// 类型转换失败逐 setter 吞掉（`catch (Throwable ignored)`，旧值保留）。
+    /// 此处仅处理传入表内已存在的本对象键（调用方 `mergeIfExist` 已过滤未知键）：
+    /// boolean 按 `Boolean.parseBoolean`（仅 "true" 大小写无关为 true），
+    /// String 直接覆盖。
+    pub fn apply_properties(&mut self, props: &std::collections::HashMap<String, String>) {
+        if let Some(v) = props.get("clusterTest") {
+            self.cluster_test = v.eq_ignore_ascii_case("true");
+        }
+        if let Some(v) = props.get("orderMessageEnable") {
+            self.order_message_enable = v.eq_ignore_ascii_case("true");
+        }
+        if let Some(v) = props.get("productEnvName") {
+            self.product_env_name = v.clone();
+        }
+        if let Some(v) = props.get("configStorePath") {
+            self.config_store_path = v.clone();
+        }
+    }
+}
+
+/// Java: `org.apache.rocketmq.remoting.netty.NettyServerConfig`
+/// （4.9.2 tag 全文约 130 行）的 std-only 配置键子集 —— `Configuration`
+/// `object2Properties` 可见的全部非 static 字段（11 个）：
+/// listenPort / serverWorkerThreads / serverCallbackExecutorThreads /
+/// serverSelectorThreads / serverOnewaySemaphoreValue / serverAsyncSemaphoreValue /
+/// serverChannelMaxIdleTimeSeconds / serverSocketSndBufSize / serverSocketRcvBufSize
+/// / serverPooledByteBufAllocatorEnable / useEpollNativeSelector。
+/// 默认值即 Java 字段初值（socket 缓冲取 `NettySystemConfig` 默认 65535，
+/// 见 `NettySystemConfig.java`：sndbuf/rcvbuf 均为 65535）。
+/// TLS 不在此类中（4.9.2 `NettyServerConfig` 无 TLS 字段），无需建模。
+#[derive(Debug, Clone)]
+pub struct NettyServerConfig {
+    pub listen_port: i32,
+    pub server_worker_threads: i32,
+    pub server_callback_executor_threads: i32,
+    pub server_selector_threads: i32,
+    pub server_oneway_semaphore_value: i32,
+    pub server_async_semaphore_value: i32,
+    pub server_channel_max_idle_time_seconds: i32,
+    pub server_socket_snd_buf_size: i32,
+    pub server_socket_rcv_buf_size: i32,
+    pub server_pooled_byte_buf_allocator_enable: bool,
+    pub use_epoll_native_selector: bool,
+}
+
+impl NettyServerConfig {
+    /// Java `NettyServerConfig` 字段初值（见上各字段注）。
+    pub fn java_defaults() -> Self {
+        Self {
+            listen_port: 8888,
+            server_worker_threads: 8,
+            server_callback_executor_threads: 0,
+            server_selector_threads: 3,
+            server_oneway_semaphore_value: 256,
+            server_async_semaphore_value: 64,
+            server_channel_max_idle_time_seconds: 120,
+            server_socket_snd_buf_size: 65535,
+            server_socket_rcv_buf_size: 65535,
+            server_pooled_byte_buf_allocator_enable: true,
+            use_epoll_native_selector: false,
+        }
+    }
+
+    /// Java: `MixAll#object2Properties` —— 11 字段全入表（int/boolean 恒非空）。
+    pub fn object2properties(&self) -> std::collections::HashMap<String, String> {
+        let mut m = std::collections::HashMap::new();
+        m.insert("listenPort".to_string(), self.listen_port.to_string());
+        m.insert(
+            "serverWorkerThreads".to_string(),
+            self.server_worker_threads.to_string(),
+        );
+        m.insert(
+            "serverCallbackExecutorThreads".to_string(),
+            self.server_callback_executor_threads.to_string(),
+        );
+        m.insert(
+            "serverSelectorThreads".to_string(),
+            self.server_selector_threads.to_string(),
+        );
+        m.insert(
+            "serverOnewaySemaphoreValue".to_string(),
+            self.server_oneway_semaphore_value.to_string(),
+        );
+        m.insert(
+            "serverAsyncSemaphoreValue".to_string(),
+            self.server_async_semaphore_value.to_string(),
+        );
+        m.insert(
+            "serverChannelMaxIdleTimeSeconds".to_string(),
+            self.server_channel_max_idle_time_seconds.to_string(),
+        );
+        m.insert(
+            "serverSocketSndBufSize".to_string(),
+            self.server_socket_snd_buf_size.to_string(),
+        );
+        m.insert(
+            "serverSocketRcvBufSize".to_string(),
+            self.server_socket_rcv_buf_size.to_string(),
+        );
+        m.insert(
+            "serverPooledByteBufAllocatorEnable".to_string(),
+            self.server_pooled_byte_buf_allocator_enable.to_string(),
+        );
+        m.insert(
+            "useEpollNativeSelector".to_string(),
+            self.use_epoll_native_selector.to_string(),
+        );
+        m
+    }
+
+    /// Java: `MixAll#properties2Object` —— 有键才设值；int 解析失败吞掉
+    /// （旧值保留），boolean 按 `Boolean.parseBoolean`。
+    pub fn apply_properties(&mut self, props: &std::collections::HashMap<String, String>) {
+        if let Some(v) = props.get("listenPort") {
+            if let Ok(n) = v.parse() {
+                self.listen_port = n;
+            }
+        }
+        if let Some(v) = props.get("serverWorkerThreads") {
+            if let Ok(n) = v.parse() {
+                self.server_worker_threads = n;
+            }
+        }
+        if let Some(v) = props.get("serverCallbackExecutorThreads") {
+            if let Ok(n) = v.parse() {
+                self.server_callback_executor_threads = n;
+            }
+        }
+        if let Some(v) = props.get("serverSelectorThreads") {
+            if let Ok(n) = v.parse() {
+                self.server_selector_threads = n;
+            }
+        }
+        if let Some(v) = props.get("serverOnewaySemaphoreValue") {
+            if let Ok(n) = v.parse() {
+                self.server_oneway_semaphore_value = n;
+            }
+        }
+        if let Some(v) = props.get("serverAsyncSemaphoreValue") {
+            if let Ok(n) = v.parse() {
+                self.server_async_semaphore_value = n;
+            }
+        }
+        if let Some(v) = props.get("serverChannelMaxIdleTimeSeconds") {
+            if let Ok(n) = v.parse() {
+                self.server_channel_max_idle_time_seconds = n;
+            }
+        }
+        if let Some(v) = props.get("serverSocketSndBufSize") {
+            if let Ok(n) = v.parse() {
+                self.server_socket_snd_buf_size = n;
+            }
+        }
+        if let Some(v) = props.get("serverSocketRcvBufSize") {
+            if let Ok(n) = v.parse() {
+                self.server_socket_rcv_buf_size = n;
+            }
+        }
+        if let Some(v) = props.get("serverPooledByteBufAllocatorEnable") {
+            self.server_pooled_byte_buf_allocator_enable = v.eq_ignore_ascii_case("true");
+        }
+        if let Some(v) = props.get("useEpollNativeSelector") {
+            self.use_epoll_native_selector = v.eq_ignore_ascii_case("true");
+        }
+    }
+}
+
+/// Java: `org.apache.rocketmq.common.Configuration`（4.9.2 全文 302 行）的
+/// namesrv 侧 std-only 对等物 —— `NamesrvController` 持有的 `configuration`
+///（构造 `new Configuration(log, namesrvConfig, nettyServerConfig)` +
+/// `setStorePathFromConfig(namesrvConfig, "configStorePath")`）。
+///
+/// 建模范围：
+/// - `registerConfig` 期：`object2Properties` 快照**两个**被管对象全部非空字段
+///   → `merge` 入 `allConfigs`（namesrv 四字段 + netty 十一字段，共十五键；
+///   `registerConfig(extProperties)` 重载无调用方，不建模）。
+/// - `update`（174-198 行）：`mergeIfExist`（仅已存在键可被覆盖，未知键丢弃）
+///   + 对**每个**被管对象 `properties2Object`（本对象 `apply_properties`：
+///   有键才设值，转换失败该字段吞掉旧值保留）+ `dataVersion.nextVersion()`
+///   + `persist()` 写透落盘（落盘路径每次读 live `configStorePath`，
+///   对齐 `setStorePathFromConfig` + `getStorePath` 读字段语义）。
+/// - `getAllConfigsFormatString`（经 `getAllConfigsInternal`）：重读两个被管对象
+///   当前值合并后 `properties2String`（`"k=v\n"` 逐行）。
+///
+/// 偏差：Java `properties2String` 遍历 `Hashtable`（顺序未定义）；
+/// 此处按 key 排序输出（确定性；线格式为整体字符串，键序不影响解析）。
+/// Java `persist` 失败记日志；此处忽略落盘错误（`let _ =`），语义同为尽力写透。
+/// Java 用读写锁；此处 Mutex（读多写少，临界区极短，等价）。
+/// `order_message_enable` 门控读 live 值；`NamesrvRequestContext.order_message_enable`
+/// 快照位保留作直接构造兼容，两者任一为 true 即回填（生产 UPDATE 路径只翻 live 位）。
+pub struct NamesrvConfiguration {
+    all_configs: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// Java `configObjectList` 中的 namesrvConfig —— live 对象，
+    /// `update` 经 `properties2Object` 就地推进（本对象 `apply_properties`）。
+    live_namesrv: std::sync::Mutex<NamesrvControllerConfig>,
+    /// Java `configObjectList` 中的 nettyServerConfig —— live 对象（同上）。
+    live_netty: std::sync::Mutex<NettyServerConfig>,
+    /// Java `getStorePath()`（`setStorePathFromConfig` 后读 live
+    /// `configStorePath` 字段）：`update` 改该键后后续落盘跟随新路径。
+    store_path: std::sync::Mutex<String>,
+    data_version: std::sync::Mutex<crate::common::data_version::DataVersion>,
+}
+
+impl NamesrvConfiguration {
+    /// Java: `new Configuration(log, namesrvConfig, nettyServerConfig)` +
+    /// `setStorePathFromConfig(namesrvConfig, "configStorePath")` ——
+    /// 两被管对象快照入表（netty 取 `java_defaults`），落盘路径取
+    /// `config_store_path`。另见 `new_with_netty`（显式 netty 版）。
+    pub fn new(config: &NamesrvControllerConfig) -> Self {
+        Self::new_with_netty(config, &NettyServerConfig::java_defaults())
+    }
+
+    /// Java 同上，netty 对象由调用方显式给出（`NamesrvController` 构造语义）。
+    pub fn new_with_netty(
+        namesrv: &NamesrvControllerConfig,
+        netty: &NettyServerConfig,
+    ) -> Self {
+        let mut all_configs = std::collections::HashMap::new();
+        for (k, v) in namesrv.object2properties() {
+            all_configs.insert(k, v);
+        }
+        for (k, v) in netty.object2properties() {
+            all_configs.insert(k, v);
+        }
+        Self {
+            all_configs: std::sync::Mutex::new(all_configs),
+            live_namesrv: std::sync::Mutex::new(namesrv.clone()),
+            live_netty: std::sync::Mutex::new(netty.clone()),
+            store_path: std::sync::Mutex::new(namesrv.config_store_path.clone()),
+            data_version: std::sync::Mutex::new(crate::common::data_version::DataVersion::new()),
+        }
+    }
+
+    /// Java: `Configuration#update`（174-198 行）——`mergeIfExist` 后对每个被管
+    /// 对象 `properties2Object`、版本推进并落盘。
+    /// 仅已存在键可被覆盖（未知键丢弃，与 Java `!to.containsKey(key) → continue` 一致）；
+    /// live 对象逐字段设值（转换失败该字段吞掉旧值保留，见 `apply_properties`）。
+    pub fn update(&self, props: &std::collections::HashMap<String, String>) {
+        {
+            let mut all = self.all_configs.lock().unwrap();
+            for (k, v) in props {
+                if all.contains_key(k) {
+                    all.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        // Java：for (configObject : configObjectList) properties2Object(...)
+        self.live_namesrv.lock().unwrap().apply_properties(props);
+        self.live_netty.lock().unwrap().apply_properties(props);
+        // Java getStorePath() 读 live configStorePath 字段：跟随新路径
+        *self.store_path.lock().unwrap() =
+            self.live_namesrv.lock().unwrap().config_store_path.clone();
+        self.data_version
+            .lock()
+            .unwrap()
+            .next_version();
+        self.persist();
+    }
+
+    /// Java: `getAllConfigsFormatString`（经 `getAllConfigsInternal`：
+    /// 重读被管对象 + `properties2String`）。`"k=v\n"` 逐行，
+    /// key 排序（偏差见本结构体注）。
+    pub fn get_all_configs_format_string(&self) -> String {
+        // Java getAllConfigsInternal：reload from config object（merge 进 allConfigs）
+        let live_ns = self.live_namesrv.lock().unwrap().clone();
+        let live_netty = self.live_netty.lock().unwrap().clone();
+        let mut all = self.all_configs.lock().unwrap();
+        for (k, v) in live_ns.object2properties() {
+            all.insert(k, v);
+        }
+        for (k, v) in live_netty.object2properties() {
+            all.insert(k, v);
+        }
+        let mut keys: Vec<&String> = all.keys().collect();
+        keys.sort();
+        let mut out = String::new();
+        for k in keys {
+            out.push_str(k);
+            out.push('=');
+            out.push_str(&all[k]);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Java `namesrvController.getNamesrvConfig().isOrderMessageEnable()`
+    /// 的 live 读数 —— `getRouteInfoByTopic` 355-361 行门控以此为准
+    ///（`update` 翻转后即时生效）。
+    pub fn is_order_message_enable(&self) -> bool {
+        self.live_namesrv.lock().unwrap().order_message_enable
+    }
+
+    /// live namesrv 对象快照（单测断言 `properties2Object` 落位用）。
+    pub fn namesrv_config_snapshot(&self) -> NamesrvControllerConfig {
+        self.live_namesrv.lock().unwrap().clone()
+    }
+
+    /// live netty 对象快照（单测断言 `properties2Object` 落位用）。
+    pub fn netty_config_snapshot(&self) -> NettyServerConfig {
+        self.live_netty.lock().unwrap().clone()
+    }
+
+    /// Java: `Configuration#persist` —— 全量串写当前落盘路径（尽力，忽略 IO 错）。
+    pub fn persist(&self) {
+        let content = self.get_all_configs_format_string();
+        let store_path = self.store_path.lock().unwrap().clone();
+        if let Some(parent) = std::path::Path::new(&store_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let _ = std::fs::write(&store_path, content);
+    }
+
+    /// 落盘目标（`setStorePathFromConfig` 所指，随 live `configStorePath` 跟动；
+    /// 单测校验写透用）。
+    pub fn store_path(&self) -> String {
+        self.store_path.lock().unwrap().clone()
+    }
+
+    /// 当前配置版本（`update` 每次推进；单测断言写透发生用）。
+    pub fn data_version_counter(&self) -> i64 {
+        self.data_version.lock().unwrap().counter()
+    }
+}
+
+/// Java: `MixAll#string2Properties`(`common/.../MixAll.java` 276-287 行) ——
+/// `Properties.load(InputStream)` 语义：逐行；空行与 `#`/`!` 首字注释跳过；
+/// 分隔符为首个未转义 `=`/`:`/空白（空格/`\t`/`\f`，空白分隔后可跟一个 `=`/`:`）；
+/// 无则整行作 key、值空串；key/value 不预 trim（转义空格属本体）；
+/// 续行（行尾 `\` 拼下行）与 `\\ \t \n \r \f \uXXXX` 转义；
+/// 行尾孤 `\` 丢弃；`\uD800`-`\uDFFF` 按 Java `char` 接受（代理对拼合/孤项 U+FFFD）。
+///
+/// 返回 `None` 仅对 Java 同样返回 null 的情形：UTF-8 失配由调用方转 `SYSTEM_ERROR`
+/// （对齐 Java `UnsupportedEncodingException`）；此处 `None` 对应 `Properties.load`
+/// 抛 `IllegalArgumentException` 的残缺 `\uXXXX`（对齐 `updateConfig` 533-566 行分支）。
+pub fn string2properties(text: &str) -> Option<std::collections::HashMap<String, String>> {
+    // logical lines: trailing odd backslashes continue
+    let mut logical = Vec::new();
+    let mut pending = String::new();
+    for raw in text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let mut backslashes = 0;
+        for b in line.bytes().rev() {
+            if b == b'\\' {
+                backslashes += 1;
+            } else {
+                break;
+            }
+        }
+        if backslashes % 2 == 1 {
+            pending.push_str(&line[..line.len() - 1]);
+        } else {
+            pending.push_str(line);
+            logical.push(std::mem::take(&mut pending));
+        }
+    }
+    if !pending.is_empty() {
+        logical.push(pending);
+    }
+    fn is_ws(c: char) -> bool {
+        c == ' ' || c == '\t' || c == '\x0C'
+    }
+    let mut map = std::collections::HashMap::new();
+    for line in &logical {
+        let chars: Vec<char> = line.chars().collect();
+        let mut s = 0;
+        while s < chars.len() && is_ws(chars[s]) {
+            s += 1;
+        }
+        if s >= chars.len() {
+            continue;
+        }
+        if chars[s] == '#' || chars[s] == '!' {
+            continue;
+        }
+        let mut sep: Option<usize> = None;
+        let mut i = s;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == '=' || c == ':' || is_ws(c) {
+                sep = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let (raw_key, raw_val) = match sep {
+            None => (chars[s..].iter().collect::<String>(), String::new()),
+            Some(q) => {
+                let key: String = chars[s..q].iter().collect();
+                let mut v = q;
+                if is_ws(chars[v]) {
+                    while v < chars.len() && is_ws(chars[v]) {
+                        v += 1;
+                    }
+                    if v < chars.len() && (chars[v] == '=' || chars[v] == ':') {
+                        v += 1;
+                    }
+                } else {
+                    v += 1;
+                }
+                while v < chars.len() && is_ws(chars[v]) {
+                    v += 1;
+                }
+                let val: String = if v < chars.len() {
+                    chars[v..].iter().collect()
+                } else {
+                    String::new()
+                };
+                (key, val)
+            }
+        };
+        let key = unescape_property(&raw_key)?;
+        let value = unescape_property(&raw_val)?;
+        map.insert(key, value);
+    }
+    Some(map)
+}
+
+fn unescape_property(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '\\' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= chars.len() {
+            break;
+        }
+        let e = chars[i + 1];
+        match e {
+            't' => {
+                out.push('\t');
+                i += 2;
+            }
+            'n' => {
+                out.push('\n');
+                i += 2;
+            }
+            'r' => {
+                out.push('\r');
+                i += 2;
+            }
+            'f' => {
+                out.push('\x0C');
+                i += 2;
+            }
+            'u' => {
+                if i + 5 >= chars.len() {
+                    return None;
+                }
+                let mut code: u32 = 0;
+                for k in 0..4 {
+                    code = code * 16 + chars[i + 2 + k].to_digit(16)?;
+                }
+                i += 6;
+                if (0xD800..0xDC00).contains(&code)
+                    && i + 1 < chars.len()
+                    && chars[i] == '\\'
+                    && chars[i + 1] == 'u'
+                    && i + 5 < chars.len()
+                {
+                    let mut low: u32 = 0;
+                    let mut ok = true;
+                    for k in 0..4 {
+                        match chars[i + 2 + k].to_digit(16) {
+                            Some(d) => low = low * 16 + d,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && (0xDC00..0xE000).contains(&low) {
+                        let n = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                        match char::from_u32(n) {
+                            Some(ch) => out.push(ch),
+                            None => out.push('\u{FFFD}'),
+                        }
+                        i += 6;
+                        continue;
+                    }
+                }
+                match char::from_u32(code) {
+                    Some(ch) => out.push(ch),
+                    None => out.push('\u{FFFD}'),
+                }
+            }
+            other => {
+                out.push(other);
+                i += 2;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Java: `NamesrvController#scheduledExecutorService`（+ `shutdown` 时
@@ -108,8 +686,10 @@ fn namesrv_sleep_sliced(stopped: &std::sync::atomic::AtomicBool, total_millis: u
 }
 
 /// 按 fixed-rate 语义起一条后台线程：首跑延迟 `initial` 后执行，
-/// 之后每 `interval` 执行一次（Java `scheduleAtFixedRate` 对等；
+/// 之后每 `interval` 执行一次（Java `scheduleAtFixedRate` 近似；
 /// 睡眠切片化，shutdown 及时生效）。
+/// 偏差：Java 单线程串行两任务，此处每任务一线程且为 sleep-after-task
+///（fixed-delay 近似）；任务互不碰对方锁，稳态语义等价。
 fn spawn_namesrv_periodic_task(
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     name: &str,
@@ -180,24 +760,113 @@ pub fn start_namesrv_schedulers_with_config(
 
 /// 对齐 org.apache.rocketmq.namesrv.processor.DefaultRequestProcessor
 /// 持有的 namesrvController.routeInfoManager + kvConfigManager
+/// + configuration + namesrvConfig（orderMessageEnable 门控用）
 pub struct NamesrvRequestContext {
     pub route_info_manager: Arc<RouteInfoManager>,
     /// Java: namesrvController.getKvConfigManager()
     pub kv_config_manager: Arc<KVConfigManager>,
+    /// Java: namesrvController.getConfiguration()（UPDATE/GET_NAMESRV_CONFIG 后端）
+    pub configuration: Arc<NamesrvConfiguration>,
+    /// Java: namesrvController.getNamesrvConfig().isOrderMessageEnable()
+    ///（`getRouteInfoByTopic` 355-361 行 orderTopicConf 回填门控，默认 false）
+    pub order_message_enable: bool,
 }
 
-/// Java: DefaultRequestProcessor#processRequest 的分发（84-133 行）
+/// Java: `NamesrvController#registerProcessor` ——
+///
+/// ```text
+/// if (namesrvConfig.isClusterTest())
+///     registerDefaultProcessor(new ClusterTestRequestProcessor(...));
+/// else
+///     registerDefaultProcessor(new DefaultRequestProcessor(...));
+/// ```
+///
+/// `cluster_test=false`（Java 默认）→ `namesrv_request_processor`；
+/// `=true` → `cluster_test_request_processor`（仅路由查询分支不同）。
+pub fn dispatch_namesrv_request(
+    ctx: &NamesrvRequestContext,
+    request: &RemotingCommand,
+    cluster_test: bool,
+) -> RemotingCommand {
+    dispatch_namesrv_request_with_channel(ctx, request, cluster_test, None)
+}
+
+/// `dispatch_namesrv_request` 的通道记名版 —— 生产路径经
+/// `RemotingServer` 传入本次连接的通道身份（见 `register_default_processor_with_channel`），
+/// `do_register_broker` 据此记名 `BrokerLiveInfo.channel_id`（Java
+/// `new BrokerLiveInfo(..., channel, ...)`），供断连时 `==` 身份定位；
+/// `None` = 无通道语境（直调单测/进程内调用），按地址回退（Java 479-484 行）。
+pub fn dispatch_namesrv_request_with_channel(
+    ctx: &NamesrvRequestContext,
+    request: &RemotingCommand,
+    cluster_test: bool,
+    channel_id: Option<u64>,
+) -> RemotingCommand {
+    if cluster_test {
+        cluster_test_request_processor_with_channel(ctx, request, channel_id)
+    } else {
+        namesrv_request_processor_with_channel(ctx, request, channel_id)
+    }
+}
+
+/// Java: `DefaultRequestProcessor#processRequest` 的分发（84-133 行）
 pub fn namesrv_request_processor(
     ctx: &NamesrvRequestContext,
     request: &RemotingCommand,
+) -> RemotingCommand {
+    namesrv_request_processor_with_channel(ctx, request, None)
+}
+
+/// `namesrv_request_processor` 的通道记名版（见 `dispatch_namesrv_request_with_channel`）。
+pub fn namesrv_request_processor_with_channel(
+    ctx: &NamesrvRequestContext,
+    request: &RemotingCommand,
+    channel_id: Option<u64>,
+) -> RemotingCommand {
+    dispatch_inner(ctx, request, false, channel_id)
+}
+
+/// Java: `ClusterTestRequestProcessor extends DefaultRequestProcessor`
+///（`namesrv/.../processor/ClusterTestRequestProcessor.java` 全文约 70 行）——
+/// 仅 `getRouteInfoByTopic` 被覆盖：本地命中同样回填 orderTopicConf
+///（注意：覆盖版**不受** `orderMessageEnable` 门控，恒回填）；
+/// 本地未命中 → 经 `adminExt.examineTopicRouteInfo`
+///（`DefaultMQAdminExt`，`instanceName="CLUSTER_TEST_NS_INS_"+productEnvName`）
+/// 向 product 环境拉路由，异常吞掉记日志后仍返回 TOPIC_NOT_EXIST。
+///
+/// 偏差：std-only 无 client/admin 栈，`adminExt` product-env 拉取不建模
+///（恒视为拉取失败 → TOPIC_NOT_EXIST + FAQ 后缀，与 Java 拉取异常路径一致）；
+/// `productEnvName` 保留在 `NamesrvControllerConfig` 内作配置键，
+/// 未装配实际拉取语义。
+pub fn cluster_test_request_processor(
+    ctx: &NamesrvRequestContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    cluster_test_request_processor_with_channel(ctx, request, None)
+}
+
+/// `cluster_test_request_processor` 的通道记名版（见 `dispatch_namesrv_request_with_channel`）。
+pub fn cluster_test_request_processor_with_channel(
+    ctx: &NamesrvRequestContext,
+    request: &RemotingCommand,
+    channel_id: Option<u64>,
+) -> RemotingCommand {
+    dispatch_inner(ctx, request, true, channel_id)
+}
+
+fn dispatch_inner(
+    ctx: &NamesrvRequestContext,
+    request: &RemotingCommand,
+    cluster_test: bool,
+    channel_id: Option<u64>,
 ) -> RemotingCommand {
     match RequestCode::from_i32(request.code) {
         Some(RequestCode::PutKvConfig) => put_kv_config(ctx, request),
         Some(RequestCode::GetKvConfig) => get_kv_config(ctx, request),
         Some(RequestCode::DeleteKvConfig) => delete_kv_config(ctx, request),
         Some(RequestCode::GetKvListByNamespace) => get_kv_list_by_namespace(ctx, request),
-        Some(RequestCode::RegisterBroker) => register_broker(ctx, request),
-        Some(RequestCode::GetTopicRouteInfo) => get_route_info_by_topic(ctx, request),
+        Some(RequestCode::RegisterBroker) => register_broker(ctx, request, channel_id),
+        Some(RequestCode::GetTopicRouteInfo) => get_route_info_by_topic(ctx, request, cluster_test),
         Some(RequestCode::GetBrokerClusterInfo) => get_broker_cluster_info(ctx, request),
         Some(RequestCode::WipeWritePermOfBroker) => wipe_write_perm_of_broker(ctx, request),
         Some(RequestCode::AddWritePermOfBroker) => add_write_perm_of_broker(ctx, request),
@@ -207,18 +876,9 @@ pub fn namesrv_request_processor(
         Some(RequestCode::GetHasUnitSubUnunitTopicList) => {
             get_has_unit_sub_ununit_topic_list(ctx, request)
         }
-        Some(RequestCode::UnregisterBroker) => {
-            // Java: UNREGISTER_BROKER 分支 —— 本版复用 scan 摘除路径
-            let addr = request.get_ext_field("brokerAddr").unwrap_or("");
-            if addr.is_empty() {
-                let mut resp =
-                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
-                resp.remark = Some("brokerAddr is empty".into());
-                return resp;
-            }
-            ctx.route_info_manager.unregister_broker_by_addr(addr);
-            RemotingCommand::create_response(ResponseCode::Success, request.opaque)
-        }
+        Some(RequestCode::UnregisterBroker) => unregister_broker(ctx, request),
+        Some(RequestCode::UpdateNamesrvConfig) => update_config(ctx, request),
+        Some(RequestCode::GetNamesrvConfig) => get_config(ctx, request),
         Some(RequestCode::GetAllTopicList) => {
             // Java: getAllTopicListFromNameserver（427-436 行）——
             //   body = routeInfoManager.getAllTopicList()（TopicList.encode JSON）；
@@ -384,11 +1044,15 @@ fn get_kv_list_by_namespace(
 /// `registerBroker`（287-328 行）。两分支请求头相同
 /// （`RegisterBrokerRequestHeader` camelCase 字段：brokerName / brokerAddr /
 /// clusterName / haServerAddr / brokerId / compressed / bodyCrc32）。
-fn register_broker(ctx: &NamesrvRequestContext, request: &RemotingCommand) -> RemotingCommand {
+fn register_broker(
+    ctx: &NamesrvRequestContext,
+    request: &RemotingCommand,
+    channel_id: Option<u64>,
+) -> RemotingCommand {
     if (request.version as i32) >= MQ_VERSION_V3_0_11_ORDINAL {
-        register_broker_with_filter_server(ctx, request)
+        register_broker_with_filter_server(ctx, request, channel_id)
     } else {
-        register_broker_legacy(ctx, request)
+        register_broker_legacy(ctx, request, channel_id)
     }
 }
 
@@ -400,8 +1064,9 @@ fn register_broker(ctx: &NamesrvRequestContext, request: &RemotingCommand) -> Re
 fn register_broker_with_filter_server(
     ctx: &NamesrvRequestContext,
     request: &RemotingCommand,
+    channel_id: Option<u64>,
 ) -> RemotingCommand {
-    do_register_broker(ctx, request, true)
+    do_register_broker(ctx, request, true, channel_id)
 }
 
 /// Java: `DefaultRequestProcessor#registerBroker`（287-328 行，不带 filterServer）。
@@ -411,8 +1076,9 @@ fn register_broker_with_filter_server(
 fn register_broker_legacy(
     ctx: &NamesrvRequestContext,
     request: &RemotingCommand,
+    channel_id: Option<u64>,
 ) -> RemotingCommand {
-    do_register_broker(ctx, request, false)
+    do_register_broker(ctx, request, false, channel_id)
 }
 
 /// 注册公共流程（两分支仅 `with_filter` 不同）：
@@ -426,16 +1092,39 @@ fn do_register_broker(
     ctx: &NamesrvRequestContext,
     request: &RemotingCommand,
     with_filter: bool,
+    channel_id: Option<u64>,
 ) -> RemotingCommand {
-    // Java: @CFNotNull 字段缺失 → decodeCommandCustomHeader 抛 → SYSTEM_ERROR
+    // Java: RegisterBrokerRequestHeader（common/.../protocol/header/namesrv/RegisterBrokerRequestHeader.java）：
+    // brokerName/brokerAddr/clusterName/haServerAddr/brokerId 均为 @CFNotNull，
+    // bodyCrc32 无注解初值 0（`Integer bodyCrc32 = 0`），checkFields() 为空。
+    // decodeCommandCustomHeader（remoting RemotingCommand.java 234-292 行）逐字段
+    // try/catch 吞错（缺字段抛 + parse 失败都只记日志，字段留 Java 默认：Long null、
+    // Integer 0），故非数字 bodyCrc32 解码失败 → 字段保持默认 0（此处 fail-open 吞掉，
+    // 与 Java 同值）；checksum（DefaultRequestProcessor 250-261 行）仅当
+    // getBodyCrc32() != 0 才比对，0 直接跳过。此处 fail-closed 仅针对 brokerId：
+    // 缺 brokerId 或非数字 → SYSTEM_ERROR（Java 侧后续拆箱 NPE，此处显式拒绝防
+    // master 提升，re-vote 接受）；ha 缺 → None（Java null 透传，不以 "" 代替）。
     let cluster_name = request.get_ext_field("clusterName").unwrap_or("");
     let broker_addr = request.get_ext_field("brokerAddr").unwrap_or("");
     let broker_name = request.get_ext_field("brokerName").unwrap_or("");
-    let ha_server_addr = request.get_ext_field("haServerAddr").unwrap_or("");
-    let broker_id: i64 = request
-        .get_ext_field("brokerId")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let ha_server_addr: Option<&str> = request.get_ext_field("haServerAddr");
+    let broker_id: i64 = match request.get_ext_field("brokerId") {
+        Some(s) => match s.parse() {
+            Ok(v) => v,
+            Err(_) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some("brokerId format error".into());
+                return resp;
+            }
+        },
+        None => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some("brokerId is null".into());
+            return resp;
+        }
+    };
 
     if cluster_name.is_empty() || broker_addr.is_empty() || broker_name.is_empty() {
         let mut resp =
@@ -444,18 +1133,23 @@ fn do_register_broker(
         return resp;
     }
 
-    // Java: checksum(ctx, request, requestHeader) —— bodyCrc32 == 0 跳过，
+    // Java: checksum(ctx, request, requestHeader)（250-261 行）——
+    // bodyCrc32 == 0（含缺省与非数字解码失败留默认 0）跳过，
     // 否则比对 UtilAll.crc32(body)，失配 → SYSTEM_ERROR + "crc32 not match"
-    let body_crc32: i32 = request
-        .get_ext_field("bodyCrc32")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let body_crc32: i32 = match request.get_ext_field("bodyCrc32") {
+        None => 0,
+        // decodeCommandCustomHeader 234-292 行逐字段吞错：Integer.parseInt 失败
+        // 记日志后字段保持默认 0，此处 unwrap_or(0) 同值（checksum 随即跳过）。
+        Some(s) => s.parse().unwrap_or(0),
+    };
     if body_crc32 != 0 {
         let actual = request
             .body
             .as_deref()
+            // Java: UtilAll.crc32(null)==0（UtilAll.java:241-247 行）——
+            // 空 body 按 0 比对，非零 bodyCrc32 即失配拒绝（旧 -1 哨兵误放行已修正）。
             .map(crate::common::message::crc32)
-            .unwrap_or(-1);
+            .unwrap_or(0);
         if actual != body_crc32 {
             let mut resp =
                 RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
@@ -490,7 +1184,7 @@ fn do_register_broker(
 
     let (_, result): (i64, RegisterBrokerResult) = ctx
         .route_info_manager
-        .register_broker_with_topic_configs(
+        .register_broker_with_topic_configs_and_channel(
             cluster_name,
             broker_name,
             broker_id,
@@ -499,12 +1193,18 @@ fn do_register_broker(
             topics,
             data_version,
             filter_server_list,
+            channel_id,
         );
 
     // Java: RegisterBrokerResponseHeader —— haServerAddr / masterAddr
+    // （@CFNullable；null 字段不进 ext，与 Java set 语义一致）
     let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
-    resp.set_ext_field("haServerAddr", &result.ha_server_addr);
-    resp.set_ext_field("masterAddr", &result.master_addr);
+    if let Some(ha) = result.ha_server_addr.as_deref() {
+        resp.set_ext_field("haServerAddr", ha);
+    }
+    if let Some(master) = result.master_addr.as_deref() {
+        resp.set_ext_field("masterAddr", master);
+    }
     // Java 242/323 行：body=ORDER_TOPIC_CONFIG 命名空间 KV 表（无表则无 body）
     if let Some(json_value) = ctx
         .kv_config_manager
@@ -671,11 +1371,92 @@ fn parse_topic_config_wrapper(
     Ok((data_version, topics))
 }
 
+/// Java: `DefaultRequestProcessor#unregisterBroker`（330-345 行）——
+/// `UnRegisterBrokerRequestHeader` 四字段（@CFNotNull 全校验：
+/// brokerName / brokerAddr / clusterName / brokerId）→
+/// `routeInfoManager.unregisterBroker(clusterName, brokerAddr, brokerName, brokerId)`
+/// 精确摘除（Java 304-362 行）；SUCCESS + remark null。
+///
+/// 偏差：Java `checkFields()` 为空实现（缺字段只在 `Long brokerId` 拆箱时 NPE；
+/// 字符串缺失一路 null 透传进 map 操作）；此处缺任一字段 / brokerId 非数字
+/// → SYSTEM_ERROR（与本文件其他 @CFNotNull 分支一致的显式拒绝）。
+fn unregister_broker(ctx: &NamesrvRequestContext, request: &RemotingCommand) -> RemotingCommand {
+    let cluster_name = request.get_ext_field("clusterName").unwrap_or("");
+    let broker_name = request.get_ext_field("brokerName").unwrap_or("");
+    let broker_addr = request.get_ext_field("brokerAddr").unwrap_or("");
+    let broker_id: Option<i64> = request
+        .get_ext_field("brokerId")
+        .and_then(|s| s.parse().ok());
+    if cluster_name.is_empty()
+        || broker_name.is_empty()
+        || broker_addr.is_empty()
+        || broker_id.is_none()
+    {
+        let mut resp =
+            RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        resp.remark = Some("clusterName/brokerName/brokerAddr/brokerId is null".into());
+        return resp;
+    }
+    ctx.route_info_manager.unregister_broker(
+        cluster_name,
+        broker_addr,
+        broker_name,
+        broker_id.unwrap(),
+    );
+    RemotingCommand::create_response(ResponseCode::Success, request.opaque)
+}
+
+/// Java: `DefaultRequestProcessor#updateConfig`（533-566 行）——
+/// body（`MixAll.DEFAULT_CHARSET`=UTF-8）→ `string2Properties` →
+/// `configuration.update`（mergeIfExist 写透）；body 缺失 → 直接 SUCCESS；
+/// 转码失败 → SYSTEM_ERROR + "UnsupportedEncodingException …"；
+/// 解析失败 → SYSTEM_ERROR + "string2Properties error"；成功恒 remark null。
+fn update_config(ctx: &NamesrvRequestContext, request: &RemotingCommand) -> RemotingCommand {
+    if let Some(body) = &request.body {
+        let text = match String::from_utf8(body.clone()) {
+            Ok(t) => t,
+            Err(e) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some(format!("UnsupportedEncodingException {}", e));
+                return resp;
+            }
+        };
+        match string2properties(&text) {
+            Some(props) => ctx.configuration.update(&props),
+            None => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some("string2Properties error".into());
+                return resp;
+            }
+        }
+    }
+    RemotingCommand::create_response(ResponseCode::Success, request.opaque)
+}
+
+/// Java: `DefaultRequestProcessor#getConfig`（568-586 行）——
+/// body=`configuration.getAllConfigsFormatString()`（非空才带 body；
+/// 空/缺 → 无 body）；恒 SUCCESS + remark null。
+/// 转码失败分支（Java `UnsupportedEncodingException` catch）std-only 不可达
+///（内存 String 即 UTF-8），不建模。
+fn get_config(ctx: &NamesrvRequestContext, request: &RemotingCommand) -> RemotingCommand {
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    let content = ctx.configuration.get_all_configs_format_string();
+    if !content.is_empty() {
+        resp.body = Some(content.into_bytes());
+    }
+    resp
+}
+
 /// Java: `DefaultRequestProcessor#queryBrokerTopicConfig`
 /// （RequestCode.QUERY_DATA_VERSION=322；BrokerOuterAPI#needRegister 探询）。
 ///
-/// QueryDataVersionRequestHeader（@CFNotNull 全校验）：
-/// brokerName / brokerAddr / clusterName / brokerId。
+/// QueryDataVersionRequestHeader（Java 类四字段均为 @CFNotNull，但
+/// `RemotingCommand#decodeCommandCustomHeader` 逐字段吞错、checkFields 为空，
+/// 功能路径仅用 brokerAddr）：此处只要求 brokerAddr（Java
+/// `queryBrokerTopicConfig`/`isBrokerTopicConfigChanged` 263-285/198-202 行
+/// 均只读 brokerAddr；其余缺失或非数字不拒绝）。
 /// body：broker 侧 DataVersion 编码。
 ///
 /// 语义（Java 263-285 行）：
@@ -687,21 +1468,13 @@ fn query_broker_topic_config(
     ctx: &NamesrvRequestContext,
     request: &RemotingCommand,
 ) -> RemotingCommand {
-    // Java: decodeCommandCustomHeader(@CFNotNull) —— 缺字段 → SYSTEM_ERROR
-    let broker_name = request.get_ext_field("brokerName").unwrap_or("");
+    // Java 功能语义只用 brokerAddr（RouteInfoManager 198-207 行）；
+    // 其余 header 字段缺失/非数字不拒绝。
     let broker_addr = request.get_ext_field("brokerAddr").unwrap_or("");
-    let cluster_name = request.get_ext_field("clusterName").unwrap_or("");
-    let broker_id: Option<i64> = request
-        .get_ext_field("brokerId")
-        .and_then(|s| s.parse().ok());
-    if broker_name.is_empty()
-        || broker_addr.is_empty()
-        || cluster_name.is_empty()
-        || broker_id.is_none()
-    {
+    if broker_addr.is_empty() {
         let mut resp =
             RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
-        resp.remark = Some("brokerName/brokerAddr/clusterName/brokerId is null".into());
+        resp.remark = Some("brokerAddr is null".into());
         return resp;
     }
 
@@ -744,13 +1517,20 @@ fn query_broker_topic_config(
 /// 命中 → body=`pickupTopicRouteData` 的 `TopicRouteData.encode()` JSON
 /// （`RemotingSerializable` fastjson 形态：queueDatas / brokerDatas /
 /// filterServerTable / orderTopicConf，字段名与 Java 一致），并按 355-361 行
-/// 回填 orderTopicConf：`kvConfigManager.getKVConfigByNamespace(ORDER_TOPIC_CONFIG,
-/// topic)` 非空才填；SUCCESS + remark null。未命中（Java 364-365 行
+/// 回填 orderTopicConf —— **仅当 `orderMessageEnable` 时**
+///（`namesrvConfig.isOrderMessageEnable()` 门控；默认 false 即不填）；
+/// SUCCESS + remark null。未命中（Java 364-365 行
 /// foundQueueData&&foundBrokerData 不成立 → topicRouteData null）→
-/// TOPIC_NOT_EXIST + remark（370-372 行 FAQ 文案）。
+/// TOPIC_NOT_EXIST + remark（370-372 行 FAQ 后缀，见 `FAQ_…` 常量）。
+///
+/// `cluster_test=true`（`ClusterTestRequestProcessor` 覆盖版）：本地命中同样回填，
+/// 但**不受** `orderMessageEnable` 门控（覆盖版无此判断，恒 `setOrderTopicConf`）；
+/// 本地未命中 → product-env 拉取（std-only 无 admin 栈，恒视为失败，
+/// 见 `cluster_test_request_processor` 偏差注）→ 同样 TOPIC_NOT_EXIST + FAQ 后缀。
 fn get_route_info_by_topic(
     ctx: &NamesrvRequestContext,
     request: &RemotingCommand,
+    cluster_test: bool,
 ) -> RemotingCommand {
     let topic = request.get_ext_field("topic").unwrap_or("");
     if topic.is_empty() {
@@ -762,12 +1542,22 @@ fn get_route_info_by_topic(
 
     match ctx.route_info_manager.get_route_info(topic) {
         Some(mut route) => {
-            // Java 355-361 行：orderTopicConf 回填（KV 缺失则不填）
-            if let Some(conf) = ctx
-                .kv_config_manager
-                .get_kv_config(Some(ORDER_TOPIC_CONFIG_NAMESPACE), Some(topic))
+            // Java 355-361 行：orderTopicConf 回填（KV 缺失则不填）；
+            // 默认分支受 orderMessageEnable 门控（Java 读
+            // namesrvController.getNamesrvConfig() live 值，此处读
+            // configuration live；ctx 快照位任一 true 即回填，生产 UPDATE
+            // 路径只翻 live 位，直接构造的单测可置 ctx 位），
+            // cluster-test 覆盖版恒填。
+            if cluster_test
+                || ctx.order_message_enable
+                || ctx.configuration.is_order_message_enable()
             {
-                route.order_topic_conf = Some(conf);
+                if let Some(conf) = ctx
+                    .kv_config_manager
+                    .get_kv_config(Some(ORDER_TOPIC_CONFIG_NAMESPACE), Some(topic))
+                {
+                    route.order_topic_conf = Some(conf);
+                }
             }
             let mut resp =
                 RemotingCommand::create_response(ResponseCode::Success, request.opaque);
@@ -775,12 +1565,12 @@ fn get_route_info_by_topic(
             resp
         }
         None => {
-            // Java 370-372 行（含 FAQ 链接的长 remark，此处取首句对齐）
+            // Java 370-372 行（含 FAQ 后缀的长 remark；cluster-test 拉取失败同文案）
             let mut resp =
                 RemotingCommand::create_response(ResponseCode::TopicNotExist, request.opaque);
             resp.remark = Some(format!(
-                "No topic route info in name server for the topic: {}",
-                topic
+                "No topic route info in name server for the topic: {}{}",
+                topic, FAQ_SUGGEST_TODO_APPLY_TOPIC
             ));
             resp
         }
@@ -919,11 +1709,26 @@ mod tests {
             n
         ));
         let _ = std::fs::remove_file(&p);
+        // configuration 落盘同样走独占 temp 路径（update 写透不污染他处）
+        let mut sp = std::env::temp_dir();
+        sp.push(format!(
+            "arookieofc-namesrv-config-{}-{}.properties",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_file(&sp);
+        let controller_config = NamesrvControllerConfig {
+            config_store_path: sp.to_string_lossy().into_owned(),
+            ..NamesrvControllerConfig::java_defaults()
+        };
         NamesrvRequestContext {
             route_info_manager: Arc::new(RouteInfoManager::new()),
             kv_config_manager: Arc::new(KVConfigManager::new(
                 p.to_string_lossy().into_owned(),
             )),
+            configuration: Arc::new(NamesrvConfiguration::new(&controller_config)),
+            // Java 默认 orderMessageEnable=false；需回填的单测显式置 true
+            order_message_enable: false,
         }
     }
 
@@ -938,7 +1743,7 @@ mod tests {
         req
     }
 
-    /// Java: master 注册 → SUCCESS + 空 haServerAddr/masterAddr；
+    /// Java: master 注册 → SUCCESS + 无 haServerAddr/masterAddr（@CFNullable null 省略）；
 /// slave 后续注册 → 回填 master 地址（RegisterBrokerResponseHeader）
     #[test]
     fn register_master_then_slave_over_network() {
@@ -946,8 +1751,8 @@ mod tests {
         let req = register_request("127.0.0.1:10911", 0, "TopicTest:4:4,OrderTopic:2:2");
         let resp = namesrv_request_processor(&c, &req);
         assert_eq!(resp.code, ResponseCode::Success as i32);
-        assert_eq!(resp.get_ext_field("haServerAddr"), Some(""));
-        assert_eq!(resp.get_ext_field("masterAddr"), Some(""));
+        assert_eq!(resp.get_ext_field("haServerAddr"), None);
+        assert_eq!(resp.get_ext_field("masterAddr"), None);
 
         let slave = register_request("127.0.0.1:10921", 1, "");
         let resp2 = namesrv_request_processor(&c, &slave);
@@ -1113,10 +1918,16 @@ mod tests {
         assert_eq!(resp3.get_ext_field("changed"), Some("true"));
         assert!(resp3.body.is_none(), "无记录则无 body");
 
-        // 缺 @CFNotNull 字段 → SYSTEM_ERROR
+        // 缺 brokerAddr → SYSTEM_ERROR；仅 brokerAddr 即可（其余缺失/非数字不拒绝）
         let missing = RemotingCommand::create_request(RequestCode::QueryDataVersion);
         let resp4 = namesrv_request_processor(&c, &missing);
         assert_eq!(resp4.code, ResponseCode::SystemError as i32);
+        let mut addr_only = RemotingCommand::create_request(RequestCode::QueryDataVersion);
+        addr_only.set_ext_field("brokerAddr", "127.0.0.1:10911");
+        addr_only.set_ext_field("brokerId", "not-a-number");
+        addr_only.body = Some(dv.encode());
+        let resp5 = namesrv_request_processor(&c, &addr_only);
+        assert_eq!(resp5.code, ResponseCode::Success as i32);
     }
 
     /// Java: DELETE_TOPIC_IN_NAMESRV —— 删路由后 GET_ROUTEINFO_BY_TOPIC
@@ -1463,7 +2274,8 @@ mod tests {
         assert_eq!(decode(RequestCode::GetHasUnitSubUnunitTopicList), vec!["UnitSubTopic"]);
     }
 
-    /// Java: REGISTER_BROKER 版本分叉 —— version>=V3_0_11 走
+    /// Java: REGISTER_BROKER 版本分叉 —— version>=V3_0_11（序数 37，
+    /// 见 `MQ_VERSION_V3_0_11_ORDINAL` 注）走
     /// registerBrokerWithFilterServer（filterServerList 落 filterServerTable），
     /// 旧版走 registerBroker（filter 不动，Java 传 null 语义）
     #[test]
@@ -1483,7 +2295,7 @@ mod tests {
         new_req.set_ext_field("brokerAddr", "127.0.0.1:10911");
         new_req.set_ext_field("haServerAddr", "127.0.0.1:10912");
         new_req.set_ext_field("brokerId", "0");
-        new_req.version = 30; // >= V3_0_11 阈值 → 新分支
+        new_req.version = 40; // >= 37（V3_0_11）→ 新分支
         new_req.body = Some(body_with("10.0.0.2:8080"));
         assert_eq!(namesrv_request_processor(&c, &new_req).code, ResponseCode::Success as i32);
         let route = c.route_info_manager.get_route_info("TopicTest").unwrap();
@@ -1500,6 +2312,7 @@ mod tests {
         old_req.set_ext_field("brokerAddr", "127.0.0.1:10911");
         old_req.set_ext_field("haServerAddr", "127.0.0.1:10912");
         old_req.set_ext_field("brokerId", "0");
+        old_req.version = 36; // V3_0_11_SNAPSHOT → 旧分支
         old_req.body = Some(body_with("9.9.9.9:1"));
         assert_eq!(namesrv_request_processor(&c, &old_req).code, ResponseCode::Success as i32);
         let route2 = c.route_info_manager.get_route_info("TopicTest").unwrap();
@@ -1507,6 +2320,59 @@ mod tests {
             route2.filter_server_table.get("127.0.0.1:10911"),
             Some(&vec!["10.0.0.2:8080".to_string()]),
             "旧分支不更新 filterServerTable"
+        );
+    }
+
+    /// Java: `MQVersion.value2Version(v).ordinal() >= V3_0_11.ordinal()` ——
+    /// 边界钉住：36（V3_0_11_SNAPSHOT）走旧分支（filter 不动），
+    /// 37（V3_0_11）走新分支（filter 落表）。
+    #[test]
+    fn register_version_fork_boundary_36_37() {
+        let wrapper = "{\"dataVersion\":{\"counter\":1,\"timestamp\":2},\"topicConfigTable\":{\"TopicTest\":{\"topicName\":\"TopicTest\",\"readQueueNums\":4,\"writeQueueNums\":4,\"perm\":6,\"topicSysFlag\":0}}}";
+        let body_with = |addr: &str| {
+            format!(
+                "{{\"topicConfigSerializeWrapper\":{},\"filterServerList\":[\"{}\"]}}",
+                wrapper, addr
+            )
+            .into_bytes()
+        };
+        let reg = |version: i16, addr: &str| {
+            let mut req = RemotingCommand::create_request(RequestCode::RegisterBroker);
+            req.set_ext_field("clusterName", "DefaultCluster");
+            req.set_ext_field("brokerName", "broker-a");
+            req.set_ext_field("brokerAddr", "127.0.0.1:10911");
+            req.set_ext_field("haServerAddr", "127.0.0.1:10912");
+            req.set_ext_field("brokerId", "0");
+            req.version = version;
+            req.body = Some(body_with(addr));
+            req
+        };
+        // 36 → 旧分支：filterServerList 被忽略（Java 传 null）
+        let c36 = ctx();
+        assert_eq!(
+            namesrv_request_processor(&c36, &reg(36, "10.0.0.36:1")).code,
+            ResponseCode::Success as i32
+        );
+        let route36 = c36.route_info_manager.get_route_info("TopicTest").unwrap();
+        assert!(
+            route36
+                .filter_server_table
+                .get("127.0.0.1:10911")
+                .map(|v| v.is_empty())
+                .unwrap_or(true),
+            "36 走旧分支，filter 不得落表"
+        );
+        // 37 → 新分支：filterServerList 落表
+        let c37 = ctx();
+        assert_eq!(
+            namesrv_request_processor(&c37, &reg(37, "10.0.0.37:1")).code,
+            ResponseCode::Success as i32
+        );
+        let route37 = c37.route_info_manager.get_route_info("TopicTest").unwrap();
+        assert_eq!(
+            route37.filter_server_table.get("127.0.0.1:10911"),
+            Some(&vec!["10.0.0.37:1".to_string()]),
+            "37 走新分支，filter 落表"
         );
     }
 
@@ -1546,6 +2412,42 @@ mod tests {
         assert_eq!(legacy.code, ResponseCode::Success as i32);
     }
 
+    /// Java: `UtilAll#crc32(null)==0`（`UtilAll.java:241-247` 行）+
+    /// checksum（`DefaultRequestProcessor#checksum` 250-261 行）——
+    /// 空 body 按 0 比对：非零 bodyCrc32（含旧 -1 哨兵）即失配拒绝，
+    /// 仅 bodyCrc32 缺省/0 跳过校验。
+    #[test]
+    fn register_checksum_null_body_nonzero_rejected() {
+        let c = ctx();
+        let fill_null = |crc_text: Option<String>| {
+            let mut req = RemotingCommand::create_request(RequestCode::RegisterBroker);
+            req.set_ext_field("clusterName", "DefaultCluster");
+            req.set_ext_field("brokerName", "broker-a");
+            req.set_ext_field("brokerAddr", "127.0.0.1:10911");
+            req.set_ext_field("haServerAddr", "127.0.0.1:10912");
+            req.set_ext_field("brokerId", "0");
+            req.body = None;
+            if let Some(v) = crc_text {
+                req.set_ext_field("bodyCrc32", &v);
+            }
+            req
+        };
+
+        // 空 body + 非零 bodyCrc32 → 失配拒绝
+        let resp = namesrv_request_processor(&c, &fill_null(Some("12345".to_string())));
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("crc32 not match"));
+
+        // 空 body + 旧 -1 哨兵 → 同样拒绝（Java crc32(null)==0，-1 非法）
+        let resp = namesrv_request_processor(&c, &fill_null(Some("-1".to_string())));
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("crc32 not match"));
+
+        // 空 body + 缺省 bodyCrc32（=0）→ 跳过校验放行
+        let ok = namesrv_request_processor(&c, &fill_null(None));
+        assert_eq!(ok.code, ResponseCode::Success as i32);
+    }
+
     /// 偏差：compressed=true 的注册体为 deflater 自定义二进制，
     /// std-only 无 inflate 实现 → SYSTEM_ERROR 明确拒绝（见 deviations）
     #[test]
@@ -1562,6 +2464,106 @@ mod tests {
         let resp = namesrv_request_processor(&c, &req);
         assert_eq!(resp.code, ResponseCode::SystemError as i32);
         assert!(resp.remark.unwrap().contains("compressed"));
+    }
+
+    /// Java decodeCommandCustomHeader（remoting RemotingCommand.java 234-292 行）
+    /// 逐字段吞错 + checksum（DefaultRequestProcessor 250-261 行）仅非 0 比对 ——
+    /// 非数字 bodyCrc32 解码失败留默认 0 → checksum 跳过 → 注册 SUCCESS；
+    /// brokerId 仍 fail-closed（缺/非数字 → SYSTEM_ERROR，re-vote 接受）。
+    #[test]
+    fn register_strict_broker_id_and_body_crc32() {
+        let c = ctx();
+        let mut bad_id = register_request("127.0.0.1:10911", 0, "TopicTest:4:4");
+        bad_id.set_ext_field("brokerId", "abc");
+        let resp = namesrv_request_processor(&c, &bad_id);
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        let mut missing_id = register_request("127.0.0.1:10911", 0, "TopicTest:4:4");
+        missing_id.ext_fields.remove("brokerId");
+        assert_eq!(
+            namesrv_request_processor(&c, &missing_id).code,
+            ResponseCode::SystemError as i32
+        );
+        let mut bad_crc = register_request("127.0.0.1:10911", 0, "TopicTest:4:4");
+        bad_crc.set_ext_field("bodyCrc32", "xyz");
+        // 非数字 bodyCrc32 → Java 解码吞错留 0 → checksum 跳过 → SUCCESS
+        //（checksum 旁路不成立：0 即“无校验”，与缺省一致）
+        assert_eq!(
+            namesrv_request_processor(&c, &bad_crc).code,
+            ResponseCode::Success as i32
+        );
+        // 缺 haServerAddr 即 Java null 透传：注册成功，live 表记 None
+        let mut no_ha = register_request("127.0.0.1:10911", 0, "TopicTest:4:4");
+        no_ha.ext_fields.remove("haServerAddr");
+        assert_eq!(
+            namesrv_request_processor(&c, &no_ha).code,
+            ResponseCode::Success as i32
+        );
+    }
+
+    #[test]
+    fn update_config_rejects_non_utf8_body() {
+        let c = ctx();
+        let mut req = RemotingCommand::create_request(RequestCode::UpdateNamesrvConfig);
+        req.body = Some(vec![0xFF, 0xFE, 0x00]);
+        let resp = namesrv_request_processor(&c, &req);
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert!(resp.remark.unwrap().contains("UnsupportedEncodingException"));
+    }
+
+    #[test]
+    fn production_register_without_channel_reaped_via_addr_fallback() {
+        let c = ctx();
+        let req = register_request("127.0.0.1:10911", 0, "TopicTest:4:4");
+        assert_eq!(
+            namesrv_request_processor(&c, &req).code,
+            ResponseCode::Success as i32
+        );
+        // 生产路径无 channel token（None）：on_channel_destroy 按地址回退摘除
+        c.route_info_manager
+            .on_channel_destroy("127.0.0.1:10911", None);
+        assert!(c.route_info_manager.get_route_info("TopicTest").is_none());
+    }
+
+    /// 生产路径记名注册 → 按身份摘除（Java `RouteInfoManager#onChannelDestroy`
+    /// 462-476 行 `channel ==` 定位；上报的对端地址错位为临时端口亦不影响，
+    /// 身份命中即摘真实条目）。
+    #[test]
+    fn production_register_with_token_then_destroy_by_token_removes() {
+        let c = ctx();
+        let req = register_request("127.0.0.1:10911", 0, "TopicTest:4:4");
+        assert_eq!(
+            dispatch_namesrv_request_with_channel(&c, &req, false, Some(7)).code,
+            ResponseCode::Success as i32
+        );
+        assert!(c.route_info_manager.get_route_info("TopicTest").is_some());
+        c.route_info_manager.on_channel_destroy("10.9.9.9:9999", Some(7));
+        assert!(c.route_info_manager.get_route_info("TopicTest").is_none());
+    }
+
+    /// 陈旧 close 不得误删重注册 broker：同一地址新连接重注册（新身份覆盖 live），
+    /// 旧连接迟到 close 按旧身份定位落空 → 回退键为临时对端地址 → 不命中 →
+    /// 路由保留（Java 479-484 行回退语义）；新身份 close 才摘除。
+    #[test]
+    fn stale_close_after_reregister_does_not_reap() {
+        let c = ctx();
+        let req = register_request("127.0.0.1:10911", 0, "TopicTest:4:4");
+        assert_eq!(
+            dispatch_namesrv_request_with_channel(&c, &req, false, Some(7)).code,
+            ResponseCode::Success as i32
+        );
+        assert_eq!(
+            dispatch_namesrv_request_with_channel(&c, &req, false, Some(8)).code,
+            ResponseCode::Success as i32
+        );
+        // 旧连接迟到 close：旧身份已不在 live 表 → 回退临时地址 → 不命中 → 保留
+        c.route_info_manager.on_channel_destroy("10.9.9.9:9999", Some(7));
+        assert!(
+            c.route_info_manager.get_route_info("TopicTest").is_some(),
+            "陈旧 close 不得误删重注册 broker"
+        );
+        // 新身份 close：命中 → 摘除
+        c.route_info_manager.on_channel_destroy("10.9.9.9:9999", Some(8));
+        assert!(c.route_info_manager.get_route_info("TopicTest").is_none());
     }
 
     /// Java: 注册应答 body=`getKVListByNamespace(ORDER_TOPIC_CONFIG)`
@@ -1591,10 +2593,13 @@ mod tests {
     }
 
     /// Java: getRouteInfoByTopic 355-361 行 —— ORDER_TOPIC_CONFIG 有该 topic
-    /// 才回填 orderTopicConf，否则 body 无该键
+    /// 才回填 orderTopicConf，否则 body 无该键；**门控**：默认
+    /// orderMessageEnable=false 不填（显式置 true 才填）；cluster-test 覆盖版恒填。
     #[test]
     fn route_order_topic_conf_fill() {
-        let c = ctx();
+        // 门控开：回填发生
+        let mut c = ctx();
+        c.order_message_enable = true;
         let mut put = RemotingCommand::create_request(RequestCode::PutKvConfig);
         put.set_ext_field("namespace", "ORDER_TOPIC_CONFIG");
         put.set_ext_field("key", "TopicTest");
@@ -1678,5 +2683,416 @@ mod tests {
         assert!(handle.is_running());
         handle.shutdown();
         assert!(!handle.is_running());
+    }
+
+    /// Java 355-361 行门控：默认 orderMessageEnable=false → 即使 KV 有值也不回填；
+    /// 缺 topic（@CFNotNull）→ SYSTEM_ERROR；未命中 → TOPIC_NOT_EXIST + FAQ 后缀。
+    #[test]
+    fn route_order_fill_gated_off_by_default() {
+        let c = ctx(); // 默认 false
+        let mut put = RemotingCommand::create_request(RequestCode::PutKvConfig);
+        put.set_ext_field("namespace", "ORDER_TOPIC_CONFIG");
+        put.set_ext_field("key", "TopicTest");
+        put.set_ext_field("value", "broker-a:8");
+        namesrv_request_processor(&c, &put);
+        namesrv_request_processor(&c, &register_request("127.0.0.1:10911", 0, "TopicTest:4:4"));
+
+        let mut q = RemotingCommand::create_request(RequestCode::GetTopicRouteInfo);
+        q.set_ext_field("topic", "TopicTest");
+        let route = TopicRouteData::decode_body(
+            &namesrv_request_processor(&c, &q).body.expect("路由必须带 body"),
+        )
+        .unwrap();
+        assert!(
+            route.order_topic_conf.is_none(),
+            "默认门控关闭，不得回填 orderTopicConf"
+        );
+
+        // 未命中 remark 含 FAQ 后缀（Java 370-372 行 suggestTodo 文案）
+        let mut miss = RemotingCommand::create_request(RequestCode::GetTopicRouteInfo);
+        miss.set_ext_field("topic", "NoSuchTopic");
+        let resp = namesrv_request_processor(&c, &miss);
+        assert_eq!(resp.code, ResponseCode::TopicNotExist as i32);
+        let remark = resp.remark.expect("TOPIC_NOT_EXIST 必须带 remark");
+        assert!(remark.contains("No topic route info in name server for the topic: NoSuchTopic"));
+        assert!(
+            remark.contains("http://rocketmq.apache.org/docs/faq/"),
+            "FAQ 后缀缺失：{}",
+            remark
+        );
+    }
+
+    /// Java `ClusterTestRequestProcessor#getRouteInfoByTopic` —— 覆盖版恒回填
+    ///（不受 orderMessageEnable 门控）；本地未命中 → TOPIC_NOT_EXIST + FAQ 后缀
+    ///（product-env 拉取无 admin 栈，恒视为失败）。
+    /// `dispatch_namesrv_request` 按 cluster_test 分流。
+    #[test]
+    fn cluster_test_request_processor_overrides_route_fill() {
+        let c = ctx(); // 门控默认关；cluster-test 版仍须填
+        let mut put = RemotingCommand::create_request(RequestCode::PutKvConfig);
+        put.set_ext_field("namespace", "ORDER_TOPIC_CONFIG");
+        put.set_ext_field("key", "TopicTest");
+        put.set_ext_field("value", "broker-a:8");
+        namesrv_request_processor(&c, &put);
+        namesrv_request_processor(&c, &register_request("127.0.0.1:10911", 0, "TopicTest:4:4"));
+
+        let mut q = RemotingCommand::create_request(RequestCode::GetTopicRouteInfo);
+        q.set_ext_field("topic", "TopicTest");
+        // dispatch 分流：false → 默认版（不填），true → cluster-test 版（填）
+        let plain = TopicRouteData::decode_body(
+            &dispatch_namesrv_request(&c, &q, false).body.expect("路由必须带 body"),
+        )
+        .unwrap();
+        assert!(plain.order_topic_conf.is_none(), "默认版门控关闭不填");
+        let routed = TopicRouteData::decode_body(
+            &dispatch_namesrv_request(&c, &q, true).body.expect("路由必须带 body"),
+        )
+        .unwrap();
+        assert_eq!(
+            routed.order_topic_conf.as_deref(),
+            Some("broker-a:8"),
+            "cluster-test 版恒回填"
+        );
+
+        // 未命中同样 TOPIC_NOT_EXIST + FAQ 后缀
+        let mut miss = RemotingCommand::create_request(RequestCode::GetTopicRouteInfo);
+        miss.set_ext_field("topic", "NoSuchTopic");
+        let resp = cluster_test_request_processor(&c, &miss);
+        assert_eq!(resp.code, ResponseCode::TopicNotExist as i32);
+        assert!(
+            resp.remark.unwrap().contains("http://rocketmq.apache.org/docs/faq/"),
+            "cluster-test 未命中同样带 FAQ 后缀"
+        );
+    }
+
+    /// Java `unregisterBroker` 330-345 行 —— 四字段精确摘除：
+    /// 摘 slave 不影响 master；缺任一字段 / brokerId 非数字 → SYSTEM_ERROR。
+    #[test]
+    fn unregister_broker_precise_four_fields() {
+        let c = ctx();
+        namesrv_request_processor(&c, &register_request("127.0.0.1:10911", 0, "TopicTest:4:4"));
+        let mut slave = RemotingCommand::create_request(RequestCode::RegisterBroker);
+        slave.set_ext_field("clusterName", "DefaultCluster");
+        slave.set_ext_field("brokerName", "broker-a");
+        slave.set_ext_field("brokerAddr", "127.0.0.1:10921");
+        slave.set_ext_field("brokerId", "1");
+        slave.set_ext_field("topicConfigList", "");
+        namesrv_request_processor(&c, &slave);
+
+        let mut unreg = RemotingCommand::create_request(RequestCode::UnregisterBroker);
+        unreg.set_ext_field("clusterName", "DefaultCluster");
+        unreg.set_ext_field("brokerName", "broker-a");
+        unreg.set_ext_field("brokerAddr", "127.0.0.1:10921");
+        unreg.set_ext_field("brokerId", "1");
+        let resp = namesrv_request_processor(&c, &unreg);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert!(resp.remark.is_none(), "Java 原文 setRemark(null)");
+        let route = c.route_info_manager.get_route_info("TopicTest").expect("master 路由保留");
+        assert_eq!(route.broker_datas[0].broker_addrs.len(), 1);
+        assert!(route.broker_datas[0].broker_addrs.contains_key(&0));
+
+        // 精确性：同地址不同 Id 不得误伤 —— 仍在的 master 按错 Id 摘 → 无操作
+        let mut wrong_id = RemotingCommand::create_request(RequestCode::UnregisterBroker);
+        wrong_id.set_ext_field("clusterName", "DefaultCluster");
+        wrong_id.set_ext_field("brokerName", "broker-a");
+        wrong_id.set_ext_field("brokerAddr", "127.0.0.1:10911");
+        wrong_id.set_ext_field("brokerId", "1"); // master 实际 Id=0
+        assert_eq!(
+            namesrv_request_processor(&c, &wrong_id).code,
+            ResponseCode::Success as i32
+        );
+        assert!(
+            c.route_info_manager.get_route_info("TopicTest").is_some(),
+            "Id 不符不得摘除该地址条目"
+        );
+
+        // 缺字段 → SYSTEM_ERROR
+        for missing in ["clusterName", "brokerName", "brokerAddr", "brokerId"] {
+            let mut bad = RemotingCommand::create_request(RequestCode::UnregisterBroker);
+            bad.set_ext_field("clusterName", "DefaultCluster");
+            bad.set_ext_field("brokerName", "broker-a");
+            bad.set_ext_field("brokerAddr", "127.0.0.1:10911");
+            bad.set_ext_field("brokerId", "0");
+            bad.ext_fields.remove(missing);
+            assert_eq!(
+                namesrv_request_processor(&c, &bad).code,
+                ResponseCode::SystemError as i32,
+                "缺 {} 须 SYSTEM_ERROR",
+                missing
+            );
+        }
+        // brokerId 非数字 → SYSTEM_ERROR
+        let mut nan = RemotingCommand::create_request(RequestCode::UnregisterBroker);
+        nan.set_ext_field("clusterName", "DefaultCluster");
+        nan.set_ext_field("brokerName", "broker-a");
+        nan.set_ext_field("brokerAddr", "127.0.0.1:10911");
+        nan.set_ext_field("brokerId", "abc");
+        assert_eq!(
+            namesrv_request_processor(&c, &nan).code,
+            ResponseCode::SystemError as i32
+        );
+    }
+
+    /// Java `updateConfig` / `getConfig`（533-586 行）——
+    /// update 已有键生效 + 版本推进 + 写透落盘；未知键丢弃；
+    /// 空 body 更新直接 SUCCESS；get 回读全量 `k=v` 行。
+    #[test]
+    fn update_and_get_namesrv_config_roundtrip() {
+        let c = ctx();
+        let before = c.configuration.data_version_counter();
+        let mut upd = RemotingCommand::create_request(RequestCode::UpdateNamesrvConfig);
+        upd.body = Some("orderMessageEnable=true\nproductEnvName=test-center\n".into());
+        let resp = namesrv_request_processor(&c, &upd);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert!(resp.remark.is_none(), "Java 原文 setRemark(null)");
+        assert_eq!(
+            c.configuration.data_version_counter(),
+            before + 1,
+            "update 推进版本"
+        );
+
+        let get = RemotingCommand::create_request(RequestCode::GetNamesrvConfig);
+        let resp2 = namesrv_request_processor(&c, &get);
+        assert_eq!(resp2.code, ResponseCode::Success as i32);
+        assert!(resp2.remark.is_none());
+        let text = String::from_utf8(resp2.body.expect("get 必须带 body")).unwrap();
+        assert!(text.contains("orderMessageEnable=true"), "更新生效：{}", text);
+        assert!(text.contains("productEnvName=test-center"), "更新生效：{}", text);
+        assert!(text.contains("clusterTest=false"), "未动键保留：{}", text);
+    }
+
+    /// update 未知键丢弃（Java `mergeIfExist` 语义）；空 body 直接 SUCCESS；
+    /// 残缺 `\u` 转义 → "string2Properties error"。
+    #[test]
+    fn update_config_drops_unknown_keys_and_empty_body() {
+        let c = ctx();
+        let before = c.configuration.data_version_counter();
+        // 未知键：丢弃但整体仍 SUCCESS（Java 无报错路径）
+        let mut upd = RemotingCommand::create_request(RequestCode::UpdateNamesrvConfig);
+        upd.body = Some("noSuchKey=1\norderMessageEnable=true\n".into());
+        assert_eq!(
+            namesrv_request_processor(&c, &upd).code,
+            ResponseCode::Success as i32
+        );
+        let text = String::from_utf8(
+            namesrv_request_processor(
+                &c,
+                &RemotingCommand::create_request(RequestCode::GetNamesrvConfig),
+            )
+            .body
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!text.contains("noSuchKey"), "未知键不得入库：{}", text);
+        assert!(text.contains("orderMessageEnable=true"));
+        assert_eq!(c.configuration.data_version_counter(), before + 1);
+
+        // 空 body → 直接 SUCCESS（Java body null 路径）
+        let empty = RemotingCommand::create_request(RequestCode::UpdateNamesrvConfig);
+        assert_eq!(
+            namesrv_request_processor(&c, &empty).code,
+            ResponseCode::Success as i32
+        );
+
+        // 残缺 \u 转义 → SYSTEM_ERROR + "string2Properties error"
+        let mut bad = RemotingCommand::create_request(RequestCode::UpdateNamesrvConfig);
+        bad.body = Some("orderMessageEnable=\\u12\n".into());
+        let resp = namesrv_request_processor(&c, &bad);
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("string2Properties error"));
+    }
+
+    /// update 写透落盘：落盘文件内容与 get 回读一致（Java `persist` 语义）。
+    #[test]
+    fn update_config_persists_to_store_path() {
+        let c = ctx();
+        let mut upd = RemotingCommand::create_request(RequestCode::UpdateNamesrvConfig);
+        upd.body = Some("productEnvName=persist-check\n".into());
+        assert_eq!(
+            namesrv_request_processor(&c, &upd).code,
+            ResponseCode::Success as i32
+        );
+        let via_get = String::from_utf8(
+            namesrv_request_processor(
+                &c,
+                &RemotingCommand::create_request(RequestCode::GetNamesrvConfig),
+            )
+            .body
+            .unwrap(),
+        )
+        .unwrap();
+        // store_path 即 ctx 内 configuration 的落盘目标：找 namesrv 目录下最新文件太间接，
+        // 此处断言 get 回读含更新值（persist 与 get 同源 `getAllConfigsInternal`）
+        assert!(via_get.contains("productEnvName=persist-check"));
+        // 落盘文件与回读一致（Java `persist` 写 `getAllConfigsInternal` 串）
+        let on_disk =
+            std::fs::read_to_string(c.configuration.store_path()).expect("update 须写透落盘");
+        assert_eq!(on_disk, via_get, "落盘内容与 get 回读一致");
+    }
+
+    /// Java `NamesrvController` 构造 + `Configuration#update`（174-198 行）——
+    /// UPDATE 已知名 namesrv 键经 `properties2Object` 落 live 对象，
+    /// `getRouteInfoByTopic` 355-361 行门控即时翻转（快照位保持 false 兼容旧单测）。
+    #[test]
+    fn update_order_message_enable_flips_route_gating() {
+        let c = ctx(); // 快照位与 live 位默认皆 false
+        let mut put = RemotingCommand::create_request(RequestCode::PutKvConfig);
+        put.set_ext_field("namespace", "ORDER_TOPIC_CONFIG");
+        put.set_ext_field("key", "TopicTest");
+        put.set_ext_field("value", "broker-a:8");
+        namesrv_request_processor(&c, &put);
+        namesrv_request_processor(&c, &register_request("127.0.0.1:10911", 0, "TopicTest:4:4"));
+        let mut q = RemotingCommand::create_request(RequestCode::GetTopicRouteInfo);
+        q.set_ext_field("topic", "TopicTest");
+        let before = TopicRouteData::decode_body(
+            &namesrv_request_processor(&c, &q).body.expect("路由必须带 body"),
+        )
+        .unwrap();
+        assert!(before.order_topic_conf.is_none(), "UPDATE 前门控关，不回填");
+        // UPDATE 翻转 live 位
+        let mut upd = RemotingCommand::create_request(RequestCode::UpdateNamesrvConfig);
+        upd.body = Some("orderMessageEnable=true\n".into());
+        assert_eq!(
+            namesrv_request_processor(&c, &upd).code,
+            ResponseCode::Success as i32
+        );
+        assert!(!c.order_message_enable, "快照位不受 UPDATE 影响");
+        assert!(c.configuration.is_order_message_enable(), "live 位须翻转");
+        let after = TopicRouteData::decode_body(
+            &namesrv_request_processor(&c, &q).body.expect("路由必须带 body"),
+        )
+        .unwrap();
+        assert_eq!(
+            after.order_topic_conf.as_deref(),
+            Some("broker-a:8"),
+            "UPDATE 后门控开，回填"
+        );
+    }
+
+    /// Java `NettyServerConfig` 被管键 —— UPDATE 生效且 GET 往返
+    ///（`mergeIfExist` + `getAllConfigsInternal` 重读两 live 对象）；未知键仍丢弃；
+    /// 非法 int 吞错旧值保留（`properties2Object` 逐 setter 吞 Throwable）。
+    #[test]
+    fn netty_keys_update_get_roundtrip() {
+        let c = ctx();
+        // 默认值建模（Java `NettyServerConfig` 字段初值 / `NettySystemConfig` 65535）
+        let via_get = String::from_utf8(
+            namesrv_request_processor(
+                &c,
+                &RemotingCommand::create_request(RequestCode::GetNamesrvConfig),
+            )
+            .body
+            .expect("get 必须带 body"),
+        )
+        .unwrap();
+        for want in [
+            "listenPort=8888",
+            "serverWorkerThreads=8",
+            "serverCallbackExecutorThreads=0",
+            "serverSelectorThreads=3",
+            "serverOnewaySemaphoreValue=256",
+            "serverAsyncSemaphoreValue=64",
+            "serverChannelMaxIdleTimeSeconds=120",
+            "serverSocketSndBufSize=65535",
+            "serverSocketRcvBufSize=65535",
+            "serverPooledByteBufAllocatorEnable=true",
+            "useEpollNativeSelector=false",
+        ] {
+            assert!(via_get.contains(want), "缺 netty 默认键 {want}");
+        }
+        // UPDATE netty 键 + 混合未知键（未知键进表但 GET 重读 live 时丢弃）
+        let mut upd = RemotingCommand::create_request(RequestCode::UpdateNamesrvConfig);
+        upd.body = Some(
+            "listenPort=19999\nserverWorkerThreads=16\nserverAsyncSemaphoreValue=oops\nnoSuchKey=1\n"
+                .into(),
+        );
+        assert_eq!(
+            namesrv_request_processor(&c, &upd).code,
+            ResponseCode::Success as i32
+        );
+        assert_eq!(c.configuration.netty_config_snapshot().listen_port, 19999);
+        assert_eq!(
+            c.configuration.netty_config_snapshot().server_worker_threads,
+            16
+        );
+        assert_eq!(
+            c.configuration.netty_config_snapshot().server_async_semaphore_value,
+            64,
+            "非法 int 吞错，旧值保留"
+        );
+        let after = String::from_utf8(
+            namesrv_request_processor(
+                &c,
+                &RemotingCommand::create_request(RequestCode::GetNamesrvConfig),
+            )
+            .body
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(after.contains("listenPort=19999"));
+        assert!(after.contains("serverWorkerThreads=16"));
+        assert!(after.contains("serverAsyncSemaphoreValue=64"));
+        assert!(!after.contains("noSuchKey"), "未知键 GET 不回显");
+    }
+
+    /// `string2Properties`（`MixAll` 276-287 行子集）—— 注释/空行跳过，
+    /// `:` 分隔与无分隔符（空值）兼容，转义与续行展开。
+    #[test]
+    fn string2properties_parses_java_flavor() {
+        let m = string2properties(
+            "# comment\n! bang\norderMessageEnable = true\nproductEnvName:test-center\nbareKey\n",
+        )
+        .expect("合法输入须解析成功");
+        assert_eq!(m.get("orderMessageEnable").map(|s| s.as_str()), Some("true"));
+        assert_eq!(m.get("productEnvName").map(|s| s.as_str()), Some("test-center"));
+        assert_eq!(m.get("bareKey").map(|s| s.as_str()), Some(""));
+        // 转义 + 续行
+        let m2 = string2properties("k=a\\tb\\\\c\\u0041\ncont=first\\\nsecond\n").unwrap();
+        assert_eq!(m2.get("k").map(|s| s.as_str()), Some("a\tb\\cA"));
+        assert_eq!(m2.get("cont").map(|s| s.as_str()), Some("firstsecond"));
+        // 残缺 \u → None（Java Properties.load 抛 → string2Properties 返回 null）
+        assert!(string2properties("k=\\u12xy").is_none());
+        assert!(string2properties("k=\\uZZZZ").is_none());
+        // 空白分隔（JDK Properties.load 接受空格/\t/\f 作分隔符）
+        let m3 = string2properties("k1 v1\nk2\tv2\nk3\x0C v3\n").unwrap();
+        assert_eq!(m3.get("k1").map(|s| s.as_str()), Some("v1"));
+        assert_eq!(m3.get("k2").map(|s| s.as_str()), Some("v2"));
+        assert_eq!(m3.get("k3").map(|s| s.as_str()), Some("v3"));
+        // 转义尾空格不被 trim（属键值本体）
+        let m4 = string2properties("k\\ =v\\ \n").unwrap();
+        assert_eq!(m4.get("k ").map(|s| s.as_str()), Some("v "));
+        // 行尾孤反斜杠丢弃（Java 静默吞掉）
+        let m5 = string2properties("a=1\\\n").unwrap();
+        assert_eq!(m5.get("a").map(|s| s.as_str()), Some("1"));
+        // 代理项接受：拼合为增补字符，孤项以 U+FFFD 代入（Java char 语义）
+        let m6 = string2properties("e=\\uD83D\\uDE00\n").unwrap();
+        assert_eq!(m6.get("e").map(|s| s.as_str()), Some("\u{1F600}"));
+        let m7 = string2properties("s=\\uD800\n").unwrap();
+        assert_eq!(m7.get("s").map(|s| s.as_str()), Some("\u{FFFD}"));
+    }
+
+    /// `NamesrvControllerConfig::java_defaults` —— clusterTest=false、
+    /// productEnvName="center"、orderMessageEnable=false（Java `NamesrvConfig`
+    /// 字段初值；configStorePath 指向默认 namesrv.properties）。
+    #[test]
+    fn controller_config_java_defaults() {
+        let cfg = NamesrvControllerConfig::java_defaults();
+        assert!(!cfg.cluster_test);
+        assert_eq!(cfg.product_env_name, "center");
+        assert!(!cfg.order_message_enable);
+        assert!(
+            cfg.config_store_path.ends_with("namesrv/namesrv.properties"),
+            "默认落盘路径：{}",
+            cfg.config_store_path
+        );
+        let conf = NamesrvConfiguration::new(&cfg);
+        let text = conf.get_all_configs_format_string();
+        for want in [
+            "clusterTest=false",
+            "productEnvName=center",
+            "orderMessageEnable=false",
+        ] {
+            assert!(text.contains(want), "缺 {}：{}", want, text);
+        }
     }
 }

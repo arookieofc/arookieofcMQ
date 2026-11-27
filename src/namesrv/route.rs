@@ -8,6 +8,7 @@
 //! Namesrv 维护 topic → broker 队列映射表；Client 通过 GET_ROUTEINFO_BY_TOPIC 拉取。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -56,7 +57,12 @@ pub struct BrokerLiveInfo {
     /// QUERY_DATA_VERSION 探询即比对它）
     pub data_version: crate::common::data_version::DataVersion,
     /// Java: haServerAddr —— master 的 HA 服务地址（slave 同步用）
-    pub ha_server_addr: String,
+    pub ha_server_addr: Option<String>,
+    /// Java: `BrokerLiveInfo.channel`（Netty `Channel`）的 std-only 身份对等物 ——
+    /// 调用方分配的通道 token（`register_..._and_channel` 记入）；
+    /// `on_channel_destroy` 以它做 `==` 身份比对（Java 462-476 行 `==` 语义），
+    /// `None` = 未知通道 → 按 remoteAddr 回退（Java 479-484 行）。
+    pub channel_id: Option<u64>,
 }
 
 /// Java: RegisterBrokerResult —— REGISTER_BROKER 的应答体
@@ -66,9 +72,9 @@ pub struct BrokerLiveInfo {
 #[derive(Debug, Clone, Default)]
 pub struct RegisterBrokerResult {
     /// Java: haServerAddr
-    pub ha_server_addr: String,
+    pub ha_server_addr: Option<String>,
     /// Java: masterAddr
-    pub master_addr: String,
+    pub master_addr: Option<String>,
 }
 
 /// Java `TopicConfig` 默认 perm（`PERM_READ | PERM_WRITE = 6`）——
@@ -708,7 +714,10 @@ pub struct RouteInfoManager {
     /// 新版 REGISTER_BROKER（`registerBrokerWithFilterServer`）回填，
     /// `pickupTopicRouteData` 按 brokerAddr 逐个抄入路由应答）
     filter_server_table: Mutex<HashMap<String, Vec<String>>>,
-    /// Java: 路由数据版本号（变更时递增，broker 心跳对齐用）
+    /// 偏差：`RouteInfoManager.java` 无此字段（路由变更不计数；
+    /// `DataVersion` 只存在于各 `BrokerLiveInfo` 与 topic 配置内）。
+    /// std-only 本地变更计数器（register/unregister/delete 递增），仅内部单调标记用，
+    /// 不参与任何线格式。
     data_version: AtomicI64,
     /// Java: brokerHousekeepingInterval（默认 120s）—— 超时摘除 broker；
     /// 默认值取 `BROKER_CHANNEL_EXPIRED_TIME_MILLIS`（Java 51 行）。
@@ -750,18 +759,18 @@ impl RouteInfoManager {
             broker_name,
             0,
             broker_addr,
-            "",
+            None,
             queues,
             crate::common::data_version::DataVersion::new(),
         )
         .0
     }
 
-    /// Java: registerBroker 完整形态（4.9.2，103-111 行）—— 旧版
+    /// Java: registerBroker 完整形态（4.9.2，103-196 行）—— 旧版
     /// `registerBroker` 入口（`processRequest` 97-98 行版本分叉的低版本侧，
     /// body 为 `TopicConfigSerializeWrapper`，`filterServerList=null`）。
     ///
-    /// 偏差：Java 原文（4.9.2，103-111 行）入参为 `TopicConfigSerializeWrapper`
+    /// 偏差：Java 原文（4.9.2，103-196 行）入参为 `TopicConfigSerializeWrapper`
     ///（含各 topic 的真实 `perm`/`topicSysFlag` 与 `dataVersion`）；std-only 旧调用链
     ///（`namesrv::processor` 的 `topicConfigList` 内联格式 `topic:read:write`）只带读写队列数，
     ///此处按 Java `TopicConfig` 默认值（`perm=6`/`topicSysFlag=0`）补齐后转调
@@ -774,7 +783,7 @@ impl RouteInfoManager {
         broker_name: &str,
         broker_id: i64,
         broker_addr: &str,
-        ha_server_addr: &str,
+        ha_server_addr: Option<&str>,
         queues: Vec<(String, i32, i32)>,
         data_version: crate::common::data_version::DataVersion,
     ) -> (i64, RegisterBrokerResult) {
@@ -800,6 +809,7 @@ impl RouteInfoManager {
             &data_version,
             false,
             None,
+            None,
         )
     }
 
@@ -820,7 +830,7 @@ impl RouteInfoManager {
         broker_name: &str,
         broker_id: i64,
         broker_addr: &str,
-        ha_server_addr: &str,
+        ha_server_addr: Option<&str>,
         topics: Vec<TopicConfigEntry>,
         data_version: crate::common::data_version::DataVersion,
         filter_server_list: Option<Vec<String>>,
@@ -835,6 +845,38 @@ impl RouteInfoManager {
             &data_version,
             true,
             filter_server_list,
+            None,
+        )
+    }
+
+    /// `register_broker_with_topic_configs` 的通道记名版 ——
+    /// `channel_id` 记入 `BrokerLiveInfo.channel_id`
+    ///（Java 160-168 行 `new BrokerLiveInfo(..., channel, ...)`），
+    /// 供 `on_channel_destroy` 做 `==` 身份定位（Java 462-476 行）。
+    /// 无通道语境的调用沿用无 channel 版（`channel_id=None` → 摘除时按地址回退）。
+    pub fn register_broker_with_topic_configs_and_channel(
+        &self,
+        cluster: &str,
+        broker_name: &str,
+        broker_id: i64,
+        broker_addr: &str,
+        ha_server_addr: Option<&str>,
+        topics: Vec<TopicConfigEntry>,
+        data_version: crate::common::data_version::DataVersion,
+        filter_server_list: Option<Vec<String>>,
+        channel_id: Option<u64>,
+    ) -> (i64, RegisterBrokerResult) {
+        self.register_broker_impl(
+            cluster,
+            broker_name,
+            broker_id,
+            broker_addr,
+            ha_server_addr,
+            &topics,
+            &data_version,
+            true,
+            filter_server_list,
+            channel_id,
         )
     }
 
@@ -851,11 +893,12 @@ impl RouteInfoManager {
         broker_name: &str,
         broker_id: i64,
         broker_addr: &str,
-        ha_server_addr: &str,
+        ha_server_addr: Option<&str>,
         topics: &[TopicConfigEntry],
         data_version: &crate::common::data_version::DataVersion,
         check_version_gate: bool,
         filter_server_list: Option<Vec<String>>,
+        channel_id: Option<u64>,
     ) -> (i64, RegisterBrokerResult) {
         let mut result = RegisterBrokerResult::default();
         // 1. Java 117-122: clusterAddrTable.put(cluster, {brokerName})
@@ -901,13 +944,15 @@ impl RouteInfoManager {
             }
         }
 
-        // 5. Java 160-168: brokerLiveTable.put（覆盖写；dataVersion 存快照）
+        // 5. Java 160-168: brokerLiveTable.put（覆盖写；dataVersion 存快照，
+        // channel 记名——Java `new BrokerLiveInfo(..., channel, ...)`）
         self.broker_live_table.lock().unwrap().insert(
             broker_addr.to_string(),
             BrokerLiveInfo {
                 last_update_timestamp: Self::now_millis(),
                 data_version: data_version.clone(),
-                ha_server_addr: ha_server_addr.to_string(),
+                ha_server_addr: ha_server_addr.map(|s| s.to_string()),
+                channel_id,
             },
         );
 
@@ -934,7 +979,7 @@ impl RouteInfoManager {
             if let Some(master_addr) = master_addr {
                 if let Some(info) = self.broker_live_table.lock().unwrap().get(&master_addr) {
                     result.ha_server_addr = info.ha_server_addr.clone();
-                    result.master_addr = master_addr;
+                    result.master_addr = Some(master_addr);
                 }
             }
         }
@@ -1023,11 +1068,13 @@ impl RouteInfoManager {
     /// Java: `RouteInfoManager#scanNotActiveBroker`（442-454 行）—— 定时任务，
     /// 只摘 `lastUpdateTimestamp + BROKER_CHANNEL_EXPIRED_TIME(120s) < now`
     /// 的过期条目（阈值即 `BROKER_CHANNEL_EXPIRED_TIME_MILLIS`，经
-    /// `broker_live_timeout_millis` 可配）；摘除走 `onChannelDestroy` 精确路径（此处即
-    /// `unregister_broker_by_addr`，单条目摘除 + 名空才清表）。
+    /// `broker_live_timeout_millis` 可配）；过期条目逐个走 `on_channel_destroy`
+    ///（Java 449-452：先 `closeChannel` 再 `onChannelDestroy(remoteAddr, channel)`）。
     ///
     /// 偏差：Java 原文还 `RemotingUtil.closeChannel(channel)`；std-only
-    /// 无 Netty Channel 建模，只做内存摘除。
+    /// 无 Netty Channel 建模（通道断开由 `remoting::net` 的
+    /// `ChannelEventListener::on_channel_close` 回调驱动，该回调同样转调
+    /// `on_channel_destroy`），只做内存摘除。
     pub fn scan_not_active_broker(&self) {
         let now = Self::now_millis();
         let mut expired = Vec::new();
@@ -1035,20 +1082,54 @@ impl RouteInfoManager {
             let live = self.broker_live_table.lock().unwrap();
             for (addr, info) in live.iter() {
                 if now - info.last_update_timestamp > self.broker_live_timeout_millis {
-                    expired.push(addr.clone());
+                    expired.push((addr.clone(), info.channel_id));
                 }
             }
         }
         if expired.is_empty() {
             return;
         }
-        for addr in &expired {
-            self.unregister_broker_by_addr(addr);
+        for (addr, channel_id) in &expired {
+            self.on_channel_destroy(addr, *channel_id);
         }
     }
 
+    /// Java: `RouteInfoManager#onChannelDestroy`（456-575 行）——通道断开/过期
+    /// 摘除。`remote_addr` 为断开连接的远端地址，`channel_id` 为通道身份 token
+    ///（Java `Channel` 的 std-only 对等物，见 `register_broker_impl` 参数注）。
+    ///
+    /// 复刻原文两段式（读锁探询 → 写锁摘除；此处 Mutex 分段加锁等价）：
+    /// 1. 读锁扫 `brokerLiveTable`，找 `channel ==` 身份命中的条目
+    ///    （Java 462-476：`channel` 判空 + `==` 引用比对，无 `.equals`）；
+    ///    命中 → `brokerAddrFound=true`；
+    /// 2. 未命中 → 回退为 `remoteAddr` 本身（Java 479-484：
+    ///    `if (!brokerAddrFound) brokerAddr = remoteAddr`）；
+    /// 3. 写锁全量清理（Java 486-575）：摘 live + filterServer 条目；定位该地址
+    ///    归属（首个匹配即停，Java 494-519）精确摘 `brokerAddrTable`；遍历
+    ///    `clusterAddrTable` 摘名（空 cluster 并删，Java 521-541）；`topicQueueTable`
+    ///    按名清路由（Java 543-567）。
+    ///
+    /// 偏差：Java 原文还 `RemotingUtil.closeChannel(channel)`（scan 侧已关，
+    /// 事件侧通道已断）；std-only 无 Channel 建模，只做内存表摘除。
+    pub fn on_channel_destroy(&self, remote_addr: &str, channel_id: Option<u64>) {
+        // 1-2. Java 462-484：channel 身份定位，找不到回退 remoteAddr。
+        // `channel_id=None`（未知通道，如旧注册路径）直接回退地址匹配。
+        let broker_addr: String = if let Some(id) = channel_id {
+            let live = self.broker_live_table.lock().unwrap();
+            live.iter()
+                .find(|(_, info)| info.channel_id == Some(id))
+                .map(|(addr, _)| addr.clone())
+                .unwrap_or_else(|| remote_addr.to_string())
+        } else {
+            remote_addr.to_string()
+        };
+        // 3. 精确摘除复用地址路径（与 Java 486-575 同表同顺序）。
+        self.unregister_broker_by_addr(&broker_addr);
+    }
+
     /// Java: `RouteInfoManager#unregisterBroker`（304-362 行）——按
-    /// (clusterName, brokerName, brokerId) 精确摘除（UNREGISTER_BROKER 请求路径）。
+    /// (clusterName, brokerAddr, brokerName, brokerId) 精确摘除（UNREGISTER_BROKER 请求路径，
+    /// Java 签名 `unregisterBroker(clusterName, brokerAddr, brokerName, brokerId)`）。
     ///
     /// - brokerLiveTable 按 brokerAddr 摘（Java 312）；
     ///   filterServerTable 按 brokerAddr 并摘（Java 318）；
@@ -1063,8 +1144,8 @@ impl RouteInfoManager {
     pub fn unregister_broker(
         &self,
         cluster_name: &str,
-        broker_name: &str,
         broker_addr: &str,
+        broker_name: &str,
         broker_id: i64,
     ) {
         // Java 312: brokerLiveTable.remove(brokerAddr)
@@ -1473,6 +1554,63 @@ impl RouteInfoManager {
     }
 }
 
+// ---------------------------------------------------------------------------
+// BrokerHousekeepingService —— 对齐
+// `org.apache.rocketmq.namesrv.routeinfo.BrokerHousekeepingService`
+// ---------------------------------------------------------------------------
+
+/// Java: `BrokerHousekeepingService implements ChannelEventListener`
+///（4.9.2 全文 52 行：构造持 `NamesrvController`，四回调中
+/// `onChannelClose/onChannelException` 转 `namesrvController.getRouteInfoManager()
+/// .onChannelDestroy(remoteAddr, channel)`，`onChannelConnect/onChannelIdle`
+/// 记日志/不处理）。
+///
+/// std-only `remoting::net::ChannelEventListener` 透传（远端地址字符串 +
+/// 通道身份编号），此处转调 `on_channel_destroy(remote_addr, Some(channel_id))`
+///（Java `onChannelClose/onChannelException(remoteAddr, channel)` 转
+/// `onChannelDestroy` 的 `==` 身份定位；scan 过期路径同样带表内 `channel_id`）。
+/// 调用方在构造监听服务器后 `register_channel_listener` 注册
+///（对齐 `NamesrvController#initialize` 80 行构造 `NettyRemotingServer` 入参）。
+pub struct BrokerHousekeepingService {
+    route_info_manager: Arc<RouteInfoManager>,
+}
+
+impl BrokerHousekeepingService {
+    /// Java: `new BrokerHousekeepingService(namesrvController)` —— 此处直接持
+    /// `RouteInfoManager`（controller 仅作 `getRouteInfoManager` 中转，无他用）。
+    pub fn new(route_info_manager: Arc<RouteInfoManager>) -> Self {
+        Self { route_info_manager }
+    }
+
+    /// 共用摘除入口：close/exception/idle 三者都转 destroy
+    ///（Java 原文三者实现体相同），转发同一通道身份。
+    fn on_channel_gone(&self, remote_addr: &str, channel_id: u64) {
+        self.route_info_manager
+            .on_channel_destroy(remote_addr, Some(channel_id));
+    }
+}
+
+impl crate::remoting::net::ChannelEventListener for BrokerHousekeepingService {
+    /// Java: `onChannelConnect` 仅记日志 —— 此处 no-op（与 trait 默认一致）。
+    fn on_channel_connect(&self, _remote_addr: &str, _channel_id: u64) {}
+    /// Java: `onChannelClose(remoteAddr, channel)` → `onChannelDestroy`。
+    fn on_channel_close(&self, remote_addr: &str, channel_id: u64) {
+        self.on_channel_gone(remote_addr, channel_id);
+    }
+    /// Java: `onChannelException(remoteAddr, channel)` → `onChannelDestroy`。
+    fn on_channel_exception(&self, remote_addr: &str, channel_id: u64) {
+        self.on_channel_gone(remote_addr, channel_id);
+    }
+    /// Java: `onChannelIdle(remoteAddr, channel)` → `onChannelDestroy`
+    ///（Java 原文 idle 同样摘除）。
+    ///
+    /// 偏差：std-only `read_frame` 错/关不可分、无 idle 检测
+    ///（见 `remoting::net` 偏差注），此回调实际不可达；保留以对齐四方法全文。
+    fn on_channel_idle(&self, remote_addr: &str, channel_id: u64) {
+        self.on_channel_gone(remote_addr, channel_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,7 +1659,7 @@ mod tests {
             "broker-a",
             0,
             "127.0.0.1:10911",
-            "127.0.0.1:10912",
+            Some("127.0.0.1:10912"),
             sample_queues(),
             DataVersion::new(),
         );
@@ -1531,12 +1669,12 @@ mod tests {
             "broker-a",
             1,
             "127.0.0.1:10921",
-            "",
+            None,
             vec![], // Java: slave 不携带 topic 配置
             DataVersion::new(),
         );
-        assert_eq!(result.master_addr, "127.0.0.1:10911", "必须回填 master 地址");
-        assert_eq!(result.ha_server_addr, "127.0.0.1:10912", "必须回填 HA 地址");
+        assert_eq!(result.master_addr.as_deref(), Some("127.0.0.1:10911"), "必须回填 master 地址");
+        assert_eq!(result.ha_server_addr.as_deref(), Some("127.0.0.1:10912"), "必须回填 HA 地址");
         // slave 不更新 topicQueueTable（Java: 只在 MASTER_ID 分支 createAndUpdateQueueData）
         let route = mgr.get_route_info("TopicTest").unwrap();
         assert_eq!(route.queue_datas.len(), 1, "slave 不得注入 QueueData");
@@ -1548,17 +1686,17 @@ mod tests {
     #[test]
     fn same_addr_re_register_with_new_id_replaces_old_entry() {
         let mgr = RouteInfoManager::new();
-        mgr.register_broker_with_id("C1", "broker-a", 1, "10.0.0.1:10911", "", vec![], DataVersion::new());
+        mgr.register_broker_with_id("C1", "broker-a", 1, "10.0.0.1:10911", None, vec![], DataVersion::new());
         // 同地址改注册为 master(brokerId=0)
-        mgr.register_broker_with_id("C1", "broker-a", 0, "10.0.0.1:10911", "", vec![], DataVersion::new());
+        mgr.register_broker_with_id("C1", "broker-a", 0, "10.0.0.1:10911", None, vec![], DataVersion::new());
         let route_brokers = mgr.get_route_info("NoSuchTopic"); // 无 topic 也不影响 addr 表
         assert!(route_brokers.is_none());
         // 直接查 brokerAddrTable 语义: 用 register 结果验证 —— 再注册 slave 应看到 master 存在
-        let (_, result) = mgr.register_broker_with_id("C1", "broker-b", 1, "10.0.0.2:10921", "", vec![], DataVersion::new());
-        assert_eq!(result.master_addr, "", "broker-b 无 master（隔离验证）");
+        let (_, result) = mgr.register_broker_with_id("C1", "broker-b", 1, "10.0.0.2:10921", None, vec![], DataVersion::new());
+        assert!(result.master_addr.is_none(), "broker-b 无 master（隔离验证）");
         // broker-a 同地址只剩一个条目: 通过再次注册 slave 验证 master 可见
-        let (_, r2) = mgr.register_broker_with_id("C1", "broker-a", 1, "10.0.0.1:10922", "", vec![], DataVersion::new());
-        assert_eq!(r2.master_addr, "10.0.0.1:10911", "升主后旧 slave ID 已被摘除, master 在位");
+        let (_, r2) = mgr.register_broker_with_id("C1", "broker-a", 1, "10.0.0.1:10922", None, vec![], DataVersion::new());
+        assert_eq!(r2.master_addr.as_deref(), Some("10.0.0.1:10911"), "升主后旧 slave ID 已被摘除, master 在位");
     }
 
     /// Java: pickupTopicRouteData —— foundBrokerData=false（QueueData 指向的
@@ -1618,7 +1756,7 @@ mod tests {
             "broker-a",
             0,
             "127.0.0.1:10911",
-            "",
+            None,
             vec![TopicConfigEntry::new("TopicTest", 4, 4, 6, 0)],
             v.clone(),
             None,
@@ -1629,7 +1767,7 @@ mod tests {
             "broker-a",
             0,
             "127.0.0.1:10911",
-            "",
+            None,
             vec![TopicConfigEntry::new("TopicTest", 8, 8, 6, 0)],
             v.clone(),
             None,
@@ -1647,7 +1785,7 @@ mod tests {
             "broker-a",
             0,
             "127.0.0.1:10911",
-            "",
+            None,
             vec![TopicConfigEntry::new("TopicTest", 8, 8, 6, 0)],
             v.clone(),
             None,
@@ -1687,7 +1825,7 @@ mod tests {
             "broker-a",
             0,
             "10.0.0.1:10911",
-            "",
+            None,
             vec![
                 TopicConfigEntry::new("TopicTest", 4, 4, 4, 1), // 只读 + sysFlag=1
                 TopicConfigEntry::new("OrderTopic", 2, 2, 6, 0),
@@ -1703,21 +1841,21 @@ mod tests {
         assert_eq!(route2.queue_datas[0].topic_sys_flag, 0);
     }
 
-    /// Java 304-362：unregister 按 (clusterName,brokerName,brokerId) 精确摘除——
+    /// Java 304-362：unregister 按 (clusterName,brokerAddr,brokerName,brokerId) 精确摘除——
     /// 摘 slave 不影响 master；名下地址清空才删名/清 cluster/清 topic
     #[test]
     fn unregister_precise_by_cluster_name_id() {
         let mgr = RouteInfoManager::new();
         mgr.register_broker_with_id(
-            "C1", "broker-a", 0, "10.0.0.1:10911", "",
+            "C1", "broker-a", 0, "10.0.0.1:10911", None,
             sample_queues(), DataVersion::new(),
         );
         mgr.register_broker_with_id(
-            "C1", "broker-a", 1, "10.0.0.1:10921", "",
+            "C1", "broker-a", 1, "10.0.0.1:10921", None,
             vec![], DataVersion::new(),
         );
         // 精确摘 slave：master 路由/cluster 条目保留
-        mgr.unregister_broker("C1", "broker-a", "10.0.0.1:10921", 1);
+        mgr.unregister_broker("C1", "10.0.0.1:10921", "broker-a", 1);
         let route = mgr.get_route_info("TopicTest").expect("master 路由必须保留");
         assert_eq!(route.broker_datas[0].broker_addrs.len(), 1);
         assert_eq!(
@@ -1730,7 +1868,7 @@ mod tests {
             "名下仍有地址，cluster 条目保留"
         );
         // 摘 master：名清空 → cluster/ topic 并清
-        mgr.unregister_broker("C1", "broker-a", "10.0.0.1:10911", 0);
+        mgr.unregister_broker("C1", "10.0.0.1:10911", "broker-a", 0);
         assert!(mgr.get_route_info("TopicTest").is_none());
         assert!(mgr.get_topics_by_cluster("C1").is_empty(), "空 cluster 并删，防泄漏");
     }
@@ -1741,11 +1879,11 @@ mod tests {
     fn unregister_by_addr_keeps_sibling_entries() {
         let mgr = RouteInfoManager::new();
         mgr.register_broker_with_id(
-            "C1", "broker-a", 0, "10.0.0.1:10911", "",
+            "C1", "broker-a", 0, "10.0.0.1:10911", None,
             sample_queues(), DataVersion::new(),
         );
         mgr.register_broker_with_id(
-            "C1", "broker-a", 1, "10.0.0.1:10921", "",
+            "C1", "broker-a", 1, "10.0.0.1:10921", None,
             vec![], DataVersion::new(),
         );
         // 摘 slave 地址：master 的地址条目与路由保留
@@ -1761,7 +1899,7 @@ mod tests {
 
         // 同地址双名（异常态）：摘地址只影响首个命中的名，另一名路由仍在
         mgr.register_broker_with_id(
-            "C1", "broker-b", 0, "10.0.0.1:10999", "",
+            "C1", "broker-b", 0, "10.0.0.1:10999", None,
             vec![("SharedAddrTopic".to_string(), 1, 1)], DataVersion::new(),
         );
         mgr.unregister_broker_by_addr("10.0.0.1:10999");
@@ -1775,7 +1913,7 @@ mod tests {
         let mgr = RouteInfoManager::new();
         mgr.register_broker("C1", "broker-a", "10.0.0.1:10911", sample_queues());
         mgr.register_broker_with_id(
-            "C1", "broker-b", 0, "10.0.0.1:10921", "",
+            "C1", "broker-b", 0, "10.0.0.1:10921", None,
             vec![("BatchTopic".to_string(), 2, 2)], DataVersion::new(),
         );
         // 回拨 broker-b 的心跳时间戳，模拟超时
@@ -1804,13 +1942,13 @@ mod tests {
             "broker-a",
             0,
             "127.0.0.1:10911",
-            "",
+            None,
             vec![TopicConfigEntry::new("TopicTest", 4, 4, 4, 1)],
             v,
             None,
         );
         mgr.register_broker_with_id(
-            "DefaultCluster", "broker-a", 1, "127.0.0.1:10921", "",
+            "DefaultCluster", "broker-a", 1, "127.0.0.1:10921", None,
             vec![], DataVersion::new(),
         );
         let route = mgr.get_route_info("TopicTest").unwrap();
@@ -1954,7 +2092,7 @@ mod tests {
             "broker-a",
             0,
             "127.0.0.1:10911",
-            "",
+            None,
             sample_queues(),
             v1.clone(),
         );
@@ -1982,7 +2120,7 @@ mod tests {
             "broker-a",
             0,
             "10.0.0.1:10911",
-            "",
+            None,
             vec![TopicConfigEntry::new("TopicTest", 4, 4, 6, 0)],
             v.clone(),
             Some(vec!["127.0.0.1:2222".to_string()]),
@@ -2006,7 +2144,7 @@ mod tests {
             "broker-a",
             0,
             "10.0.0.1:10911",
-            "",
+            None,
             vec![TopicConfigEntry::new("TopicTest", 4, 4, 6, 0)],
             v.clone(),
             Some(vec![]),
@@ -2019,17 +2157,17 @@ mod tests {
         );
         // None（旧版路径）→ 不动已有记录
         mgr.register_broker_with_id(
-            "C1", "broker-a", 0, "10.0.0.1:10911", "",
+            "C1", "broker-a", 0, "10.0.0.1:10911", None,
             vec![("TopicTest".to_string(), 4, 4)], DataVersion::new(),
         );
         // unregister → filter 记录并清
-        mgr.unregister_broker("C1", "broker-a", "10.0.0.1:10911", 0);
+        mgr.unregister_broker("C1", "10.0.0.1:10911", "broker-a", 0);
         mgr.register_broker_with_topic_configs(
             "C1",
             "broker-a",
             0,
             "10.0.0.1:10911",
-            "",
+            None,
             vec![TopicConfigEntry::new("TopicTest", 4, 4, 6, 0)],
             v.clone(),
             None,
@@ -2079,7 +2217,7 @@ mod tests {
         let mgr = RouteInfoManager::new();
         mgr.register_broker("DefaultCluster", "broker-a", "127.0.0.1:10911", sample_queues());
         mgr.register_broker_with_id(
-            "DefaultCluster", "broker-a", 1, "127.0.0.1:10921", "",
+            "DefaultCluster", "broker-a", 1, "127.0.0.1:10921", None,
             vec![], DataVersion::new(),
         );
         let text = String::from_utf8(mgr.get_all_cluster_info()).unwrap();
@@ -2142,7 +2280,7 @@ mod tests {
             "broker-a",
             0,
             "10.0.0.1:10911",
-            "",
+            None,
             vec![
                 TopicConfigEntry::new("UnitTopic", 4, 4, 6, 1), // 仅 unit
                 TopicConfigEntry::new("UnitSubTopic", 4, 4, 6, 2), // 仅 unit-sub
@@ -2198,5 +2336,101 @@ mod tests {
         );
         // 非法行首仍报错
         assert!(TopicRouteData::decode_body(b"X\x01garbage\n").is_err());
+    }
+
+    /// Java `onChannelDestroy` 462-484：channel 身份命中时按身份摘除，
+    /// 而非 remoteAddr —— 断开回调上报的远端地址即使陈旧/错位，
+    /// 命中身份的条目仍被精确摘除。
+    #[test]
+    fn on_channel_destroy_prefers_channel_identity_over_remote_addr() {
+        let mgr = RouteInfoManager::new();
+        let v = DataVersion::decode(br#"{"counter":1,"timestamp":100}"#).unwrap();
+        mgr.register_broker_with_topic_configs_and_channel(
+            "C1", "broker-a", 0, "10.0.0.1:10911", None,
+            vec![TopicConfigEntry::new("TopicTest", 4, 4, 6, 0)],
+            v, None, Some(7),
+        );
+        // remoteAddr 报错位地址（网络层看到的对端与注册地址不一致），
+        // channel 身份命中 → 仍摘除身份所在的真实条目。
+        mgr.on_channel_destroy("10.9.9.9:9999", Some(7));
+        assert!(
+            mgr.get_route_info("TopicTest").is_none(),
+            "身份命中的条目须摘除（不受错位 remoteAddr 影响）"
+        );
+    }
+
+    /// Java `onChannelDestroy` 479-484：channel 未命中（未知 token / None）
+    /// → 回退 remoteAddr 摘除。
+    #[test]
+    fn on_channel_destroy_falls_back_to_remote_addr() {
+        let mgr = RouteInfoManager::new();
+        mgr.register_broker("C1", "broker-a", "10.0.0.1:10911", sample_queues());
+        // 未知 token → 回退地址
+        mgr.on_channel_destroy("10.0.0.1:10911", Some(999));
+        assert!(mgr.get_route_info("TopicTest").is_none(), "未知 token 按地址摘");
+        // None（事件层无通道语境，如 BrokerHousekeepingService）→ 按地址摘
+        mgr.register_broker("C1", "broker-a", "10.0.0.1:10911", sample_queues());
+        mgr.on_channel_destroy("10.0.0.1:10911", None);
+        assert!(mgr.get_route_info("TopicTest").is_none(), "None 按地址摘");
+        // 双不知：无记录 → 无操作不炸
+        mgr.on_channel_destroy("10.9.9.9:10911", Some(1234));
+    }
+
+    /// Java `scanNotActiveBroker` 449-452：过期条目走 onChannelDestroy 精确路径
+    ///（含 channel 身份）；scan 须把表内 channel_id 带过去。
+    #[test]
+    fn scan_routes_expired_through_channel_identity() {
+        let mgr = RouteInfoManager::new();
+        let v = DataVersion::decode(br#"{"counter":1,"timestamp":100}"#).unwrap();
+        mgr.register_broker_with_topic_configs_and_channel(
+            "C1", "broker-a", 0, "10.0.0.1:10911", None,
+            vec![TopicConfigEntry::new("TopicTest", 4, 4, 6, 0)],
+            v, None, Some(42),
+        );
+        {
+            let mut live = mgr.broker_live_table.lock().unwrap();
+            live.get_mut("10.0.0.1:10911").unwrap().last_update_timestamp = 0;
+        }
+        mgr.scan_not_active_broker();
+        assert!(mgr.get_route_info("TopicTest").is_none(), "过期须经 destroy 摘除");
+    }
+
+    /// `BrokerHousekeepingService` 四回调：close/exception/idle 摘除，
+    /// connect 不摘（Java `onChannelConnect` 仅日志）。
+    /// 无记名注册（`channel_id=None`）时按地址回退摘除（Java 479-484 行）。
+    #[test]
+    fn housekeeping_service_callbacks() {
+        use crate::remoting::net::ChannelEventListener;
+        let mgr = Arc::new(RouteInfoManager::new());
+        mgr.register_broker("C1", "broker-a", "10.0.0.1:10911", sample_queues());
+        let svc = BrokerHousekeepingService::new(Arc::clone(&mgr));
+        svc.on_channel_connect("10.0.0.1:10911", 11);
+        assert!(mgr.get_route_info("TopicTest").is_some(), "connect 不摘除");
+        svc.on_channel_exception("10.0.0.1:10911", 11);
+        assert!(mgr.get_route_info("TopicTest").is_none(), "exception 摘除");
+        mgr.register_broker("C1", "broker-a", "10.0.0.1:10911", sample_queues());
+        svc.on_channel_idle("10.0.0.1:10911", 12);
+        assert!(mgr.get_route_info("TopicTest").is_none(), "idle 摘除");
+        mgr.register_broker("C1", "broker-a", "10.0.0.1:10911", sample_queues());
+        svc.on_channel_close("10.0.0.1:10911", 13);
+        assert!(mgr.get_route_info("TopicTest").is_none(), "close 摘除");
+    }
+
+    /// 生产路径记名语义：同一通道身份的 close 转发命中 live 表身份 → 摘除，
+    /// 与上报的 remoteAddr 无关（Java `==` 定位，462-476 行）。
+    #[test]
+    fn housekeeping_close_forwards_channel_identity() {
+        use crate::remoting::net::ChannelEventListener;
+        let mgr = Arc::new(RouteInfoManager::new());
+        let v = DataVersion::decode(br#"{"counter":1,"timestamp":100}"#).unwrap();
+        mgr.register_broker_with_topic_configs_and_channel(
+            "C1", "broker-a", 0, "10.0.0.1:10911", None,
+            vec![TopicConfigEntry::new("TopicTest", 4, 4, 6, 0)],
+            v, None, Some(7),
+        );
+        let svc = BrokerHousekeepingService::new(Arc::clone(&mgr));
+        // 对端地址为临时端口（与注册监听地址不同），身份命中仍摘除
+        svc.on_channel_close("10.0.0.1:54321", 7);
+        assert!(mgr.get_route_info("TopicTest").is_none(), "身份命中须摘除");
     }
 }

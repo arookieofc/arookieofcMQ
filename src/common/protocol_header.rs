@@ -2310,7 +2310,7 @@ impl CommandCustomHeader for GetBrokerClusterAclConfigResponseHeader {
 // ---------------------------------------------------------------------------
 
 /// Java: `RegisterBrokerRequestHeader`
-/// （`namesrv/RegisterBrokerRequestHeader.java` 全文）。
+/// （`common/protocol/header/namesrv/RegisterBrokerRequestHeader.java` 全文）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegisterBrokerRequestHeader {
     /// Java: `brokerName`（`@CFNotNull`）
@@ -2319,8 +2319,8 @@ pub struct RegisterBrokerRequestHeader {
     pub broker_addr: String,
     /// Java: `clusterName`（`@CFNotNull`）
     pub cluster_name: String,
-    /// Java: `haServerAddr`（`@CFNotNull`）
-    pub ha_server_addr: String,
+    /// Java: `haServerAddr`（`@CFNotNull`，但 `decodeCommandCustomHeader` 吞错留 null；此处 `None` 即 null 透传）
+    pub ha_server_addr: Option<String>,
     /// Java: `brokerId`（`@CFNotNull`）
     pub broker_id: i64,
     /// Java: `compressed`（无注解原生 `boolean`，缺省 `false`）
@@ -2335,7 +2335,7 @@ impl RegisterBrokerRequestHeader {
             broker_name: req_str(cmd, "brokerName")?,
             broker_addr: req_str(cmd, "brokerAddr")?,
             cluster_name: req_str(cmd, "clusterName")?,
-            ha_server_addr: req_str(cmd, "haServerAddr")?,
+            ha_server_addr: opt_str(cmd, "haServerAddr"),
             broker_id: req_i64(cmd, "brokerId")?,
             compressed: get_bool(cmd, "compressed"),
             body_crc32: get_i32(cmd, "bodyCrc32")?,
@@ -2349,7 +2349,7 @@ impl RegisterBrokerRequestHeader {
         fields.insert("brokerName".to_string(), self.broker_name.clone());
         fields.insert("brokerAddr".to_string(), self.broker_addr.clone());
         fields.insert("clusterName".to_string(), self.cluster_name.clone());
-        fields.insert("haServerAddr".to_string(), self.ha_server_addr.clone());
+        put_opt(&mut fields, "haServerAddr", &self.ha_server_addr);
         fields.insert("brokerId".to_string(), self.broker_id.to_string());
         fields.insert("compressed".to_string(), self.compressed.to_string());
         fields.insert("bodyCrc32".to_string(), self.body_crc32.to_string());
@@ -2365,7 +2365,7 @@ impl CommandCustomHeader for RegisterBrokerRequestHeader {
 }
 
 /// Java: `RegisterBrokerResponseHeader`
-/// （`namesrv/RegisterBrokerResponseHeader.java` 全文）。
+/// （`common/protocol/header/namesrv/RegisterBrokerResponseHeader.java` 全文）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegisterBrokerResponseHeader {
     /// Java: `haServerAddr`（`@CFNullable`）
@@ -2400,7 +2400,7 @@ impl CommandCustomHeader for RegisterBrokerResponseHeader {
 }
 
 /// Java: `UnRegisterBrokerRequestHeader`
-/// （`namesrv/UnRegisterBrokerRequestHeader.java` 全文）。
+/// （`common/protocol/header/namesrv/UnRegisterBrokerRequestHeader.java` 全文）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnRegisterBrokerRequestHeader {
     /// Java: `brokerName`（`@CFNotNull`）
@@ -2648,7 +2648,7 @@ impl CommandCustomHeader for GetKVListByNamespaceRequestHeader {
 }
 
 /// Java: `QueryDataVersionRequestHeader`
-/// （`namesrv/QueryDataVersionRequestHeader.java` 全文）。
+/// （`common/protocol/header/namesrv/QueryDataVersionRequestHeader.java` 全文）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryDataVersionRequestHeader {
     /// Java: `brokerName`（`@CFNotNull`）
@@ -2691,7 +2691,7 @@ impl CommandCustomHeader for QueryDataVersionRequestHeader {
 }
 
 /// Java: `QueryDataVersionResponseHeader`
-/// （`namesrv/QueryDataVersionResponseHeader.java` 全文）。
+/// （`common/protocol/header/namesrv/QueryDataVersionResponseHeader.java` 全文）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryDataVersionResponseHeader {
     /// Java: `changed`（`@CFNotNull` 盒装 `Boolean`；`parseBoolean` 语义）

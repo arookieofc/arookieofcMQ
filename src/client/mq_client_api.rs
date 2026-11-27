@@ -19,7 +19,10 @@ use crate::common::message::{MessageExt, decode_properties, message_const};
 use crate::common::mix_all;
 use crate::namesrv::route::{TopicList, TopicRouteData};
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
-use crate::remoting::net::{InvokeCallback, InvokeError, RemotingClient};
+use crate::remoting::net::{
+    InvokeCallback, InvokeError, RemotingClient, cached_invoke_oneway, cached_invoke_sync,
+    ensure_cached_channel,
+};
 use crate::store::transaction::EndTransactionRequestHeader;
 use std::sync::{
     Arc,
@@ -69,12 +72,13 @@ fn build_send_reply_request_v2(
 /// Java: MQClientAPIImpl —— 顶层唯一的 remoting 封装器。
 ///
 /// Java 版持有 `NettyRemotingClient`（带 channel 表，按 addr 复用连接）；
-/// std-only 版 `RemotingClient` 是单连接对象，故按 addr 现建
-/// （Java `getAndCreateChannel(addr)` 的每地址语义不变）。
+/// std-only 版经 `remoting::net` 的常驻 per-address 通道表
+/// （`cached_invoke_sync`/`cached_invoke_oneway`）对齐：每个地址一条常驻连接，
+/// 成功复用、仅失败摘除（正常回包不断连，Java `invokeSync` 同义）。
+/// 并发请求在 per-addr 流锁下串行（Java Netty 多路复用偏差，见 `net.rs` 注）。
 pub struct MQClientAPIImpl {
-    /// Java: this.remotingClient
-    client: RemotingClient,
-    /// Java: topAddressList —— RPC 层无需感知，仅用于日志
+    /// Java: remotingClient 的目标地址（常驻通道表键；`new` 时不再建连，
+    /// 首调 `getAndCreateChannel` 语义懒建连，Java 构造期同样不连）。
     pub addr: String,
     /// Java: `ClientConfig#namespace` —— `processSendResponse` 去命名空间用
     /// （`NamespaceUtil.withoutNamespace`），默认空（无命名空间）。
@@ -82,13 +86,26 @@ pub struct MQClientAPIImpl {
 }
 
 impl MQClientAPIImpl {
-    /// Java: MQClientAPIImpl 构造（remotingClient 随地址惰性建立）
+    /// Java: MQClientAPIImpl 构造（通道按地址懒建连，首调复用常驻连接）
     pub fn new(addr: &str) -> Result<Self, String> {
         Ok(Self {
-            client: RemotingClient::connect(addr).map_err(|e| e.to_string())?,
             addr: addr.to_string(),
             namespace: String::new(),
         })
+    }
+
+    /// 常驻通道同步调用（`cached_invoke_sync`，整轮流锁，失败摘除复建）。
+    fn invoke_sync_request(
+        &self,
+        request: RemotingCommand,
+    ) -> Result<RemotingCommand, String> {
+        cached_invoke_sync(&self.addr, request).map_err(|e| e.to_string())
+    }
+
+    /// 常驻通道 oneway 调用（`cached_invoke_oneway`，非阻塞许可门，
+    /// 取不到即 `WouldBlock`，与既有 `invoke_oneway` 语义一致）。
+    fn invoke_oneway_request(&self, request: RemotingCommand) -> Result<(), String> {
+        cached_invoke_oneway(&self.addr, request, 0).map_err(|e| e.to_string())
     }
 
     /// Java: `ClientConfig#setNamespace` —— 设置后 `process_send_response`
@@ -113,7 +130,7 @@ impl MQClientAPIImpl {
         let mut request = RemotingCommand::create_request(RequestCode::GetTopicRouteInfo);
         request.set_ext_field("topic", topic);
 
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         match response.code {
             c if c == ResponseCode::TopicNotExist as i32 => {
                 if allow_topic_not_exist {
@@ -153,7 +170,7 @@ impl MQClientAPIImpl {
         flag: i32,
     ) -> Result<SendResult, String> {
         let request = Self::build_send_request(topic, queue_id, body, properties, flag);
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         // Java: sendMessageSync → processSendResponse（FLUSH_*/SLAVE_NOT_AVAILABLE
         // 映射为 SendResult 状态而非抛错；此前实现把非 SUCCESS 一律 Err，
         // 现与 process_send_response 统一，见方法上的偏差注）。
@@ -210,7 +227,7 @@ impl MQClientAPIImpl {
         flag: i32,
     ) -> Result<(), String> {
         let request = Self::build_send_request(topic, queue_id, body, properties, flag);
-        self.client.invoke_oneway(request).map_err(|e| e.to_string())
+        self.invoke_oneway_request(request)
     }
 
     /// Java: `MQClientAPIImpl#processSendResponse`（643-707 行）。
@@ -348,7 +365,7 @@ impl MQClientAPIImpl {
         request.set_ext_field("subVersion", "0");
         request.set_ext_field("suspendTimeoutMillis", "0");
 
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         // Java: processPullResponse —— SUCCESS→FOUND / PULL_NOT_FOUND→NO_NEW_MSG /
         // PULL_RETRY_IMMEDIATELY→NO_MATCHED_MSG / PULL_OFFSET_MOVED→OFFSET_ILLEGAL；
         // 其他码 throw MQBrokerException
@@ -436,7 +453,7 @@ impl MQClientAPIImpl {
         request.set_ext_field("queueId", &queue_id.to_string());
         request.set_ext_field("commitOffset", &commit_offset.to_string());
 
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "update consumer offset failed, code={}, remark={:?}",
@@ -469,7 +486,7 @@ impl MQClientAPIImpl {
         request.set_ext_field("topic", topic);
         request.set_ext_field("queueId", &queue_id.to_string());
 
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         // Java: switch (response.getCode()) { case SUCCESS → decode offset; default → throw }
         match response.code {
             c if c == ResponseCode::Success as i32 => {
@@ -506,7 +523,7 @@ impl MQClientAPIImpl {
         request.set_ext_field("clientId", client_id);
         request.set_ext_field("clientAddr", client_id);
         request.body = Some(heartbeat_body_json.as_bytes().to_vec());
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!("heartbeat failed, code={}", response.code));
         }
@@ -517,7 +534,7 @@ impl MQClientAPIImpl {
     pub fn unregister_client(&self, client_id: &str) -> Result<(), String> {
         let mut request = RemotingCommand::create_request(RequestCode::UnregisterClient);
         request.set_ext_field("clientId", client_id);
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!("unregister failed, code={}", response.code));
         }
@@ -533,7 +550,7 @@ impl MQClientAPIImpl {
     /// 非 SUCCESS（含 body=null 的 default 分支）→ MQClientException。
     pub fn get_topic_list_from_name_server(&self) -> Result<Vec<String>, String> {
         let request = RemotingCommand::create_request(RequestCode::GetAllTopicList);
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         // Java: case SUCCESS → body != null 才 decode，否则落 default → throw
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
@@ -558,7 +575,7 @@ impl MQClientAPIImpl {
     pub fn get_topics_by_cluster(&self, cluster: &str) -> Result<Vec<String>, String> {
         let mut request = RemotingCommand::create_request(RequestCode::GetTopicsByCluster);
         request.set_ext_field("cluster", cluster);
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "get topics by cluster failed, code={}, remark={:?}",
@@ -580,8 +597,8 @@ impl MQClientAPIImpl {
     // B8 管理查询口 —— 对齐 MQClientAPIImpl.java 管理面方法
     //
     // 全局偏差（本节所有方法共有，不再逐项重复）：
-    // 1. Java 方法首参 `addr` + `timeoutMillis`：std-only 版 `RemotingClient`
-    //    建连时已绑定地址（`new(addr)`），`invoke_sync` 为阻塞语义、无超时
+    // 1. Java 方法首参 `addr` + `timeoutMillis`：std-only 版经构造地址
+    //    复用常驻通道（`cached_invoke_sync`），阻塞语义、无超时
     //    参数（同 `EndTransactionSender` 注释的既有偏差）；
     // 2. Java 经 `MixAll.brokerVIPChannel(vipEnable, addr)` 选 VIP 端口；
     //    std-only 无 VIP 通道概念，直连构造地址；
@@ -603,7 +620,7 @@ impl MQClientAPIImpl {
         // Java: GetConsumerListByGroupRequestHeader{consumerGroup}
         let mut request = RemotingCommand::create_request(RequestCode::GetConsumerListByGroup);
         request.set_ext_field("consumerGroup", group);
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "get consumer id list failed, code={}, remark={:?}",
@@ -648,7 +665,7 @@ impl MQClientAPIImpl {
         request.set_ext_field("delayLevel", &delay_level.to_string());
         request.set_ext_field("originMsgId", origin_msg_id);
         request.set_ext_field("maxReconsumeTimes", &max_reconsume_times.to_string());
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "consumer send message back failed, code={}, remark={:?}",
@@ -676,7 +693,7 @@ impl MQClientAPIImpl {
         // Java: createRequestCommand(LOCK_BATCH_MQ, null) + setBody(requestBody.encode())
         let mut request = RemotingCommand::create_request(RequestCode::LockBatchMq);
         request.body = Some(encode_lock_batch_body(consumer_group, client_id, mqs));
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "lock batch mq failed, code={}, remark={:?}",
@@ -713,10 +730,10 @@ impl MQClientAPIImpl {
         request.body = Some(encode_lock_batch_body(consumer_group, client_id, mqs));
         if oneway {
             // Java: remotingClient.invokeOneway(addr, request, timeoutMillis)
-            self.client.invoke_oneway(request).map_err(|e| e.to_string())?;
+            self.invoke_oneway_request(request)?;
             return Ok(());
         }
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "unlock batch mq failed, code={}, remark={:?}",
@@ -742,7 +759,7 @@ impl MQClientAPIImpl {
         request.set_ext_field("topic", topic);
         request.set_ext_field("queueId", &queue_id.to_string());
         request.set_ext_field("commitOffset", &commit_offset.to_string());
-        self.client.invoke_oneway(request).map_err(|e| e.to_string())
+        self.invoke_oneway_request(request)
     }
 
     /// Java: `MQClientAPIImpl#getMaxOffset`（857-879 行）
@@ -754,7 +771,7 @@ impl MQClientAPIImpl {
         let mut request = RemotingCommand::create_request(RequestCode::GetMaxOffset);
         request.set_ext_field("topic", topic);
         request.set_ext_field("queueId", &queue_id.to_string());
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "get max offset failed, code={}, remark={:?}",
@@ -780,7 +797,7 @@ impl MQClientAPIImpl {
         let mut request = RemotingCommand::create_request(RequestCode::GetMinOffset);
         request.set_ext_field("topic", topic);
         request.set_ext_field("queueId", &queue_id.to_string());
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "get min offset failed, code={}, remark={:?}",
@@ -812,7 +829,7 @@ impl MQClientAPIImpl {
         request.set_ext_field("topic", topic);
         request.set_ext_field("queueId", &queue_id.to_string());
         request.set_ext_field("timestamp", &timestamp.to_string());
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "search offset failed, code={}, remark={:?}",
@@ -841,7 +858,7 @@ impl MQClientAPIImpl {
     pub fn view_message(&self, phy_offset: i64) -> Result<MessageExt, String> {
         let mut request = RemotingCommand::create_request(RequestCode::ViewMessageById);
         request.set_ext_field("offset", &phy_offset.to_string());
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "view message failed, code={}, remark={:?}",
@@ -891,7 +908,7 @@ impl MQClientAPIImpl {
         request.set_ext_field("beginTimestamp", &begin_timestamp.to_string());
         request.set_ext_field("endTimestamp", &end_timestamp.to_string());
         request.set_ext_field("_UNIQUE_KEY_QUERY", &unique_key.to_string());
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "query message failed, code={}, remark={:?}",
@@ -917,7 +934,7 @@ impl MQClientAPIImpl {
     pub fn get_topic_stats_info(&self, topic: &str) -> Result<Vec<u8>, String> {
         let mut request = RemotingCommand::create_request(RequestCode::GetTopicStatsInfo);
         request.set_ext_field("topic", topic);
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "get topic stats info failed, code={}, remark={:?}",
@@ -952,7 +969,7 @@ impl MQClientAPIImpl {
         if let Some(t) = topic {
             request.set_ext_field("topic", t);
         }
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "get consume stats failed, code={}, remark={:?}",
@@ -994,7 +1011,7 @@ impl MQClientAPIImpl {
         request.set_ext_field("topicFilterType", topic_filter_type);
         request.set_ext_field("topicSysFlag", &topic_sys_flag.to_string());
         request.set_ext_field("order", &order.to_string());
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "create topic failed, code={}, remark={:?}",
@@ -1017,7 +1034,7 @@ impl MQClientAPIImpl {
         let mut request =
             RemotingCommand::create_request(RequestCode::UpdateAndCreateSubscriptionGroup);
         request.body = Some(config_json.as_bytes().to_vec());
-        let response = self.client.invoke_sync(request).map_err(|e| e.to_string())?;
+        let response = self.invoke_sync_request(request)?;
         if response.code != ResponseCode::Success as i32 {
             return Err(format!(
                 "create subscription group failed, code={}, remark={:?}",
@@ -1515,7 +1532,7 @@ struct AsyncSendAttempt {
 }
 
 impl AsyncSendAttempt {
-    /// 发起本次尝试：短连 client → `invoke_async`（opaque 由其覆盖）。
+    /// 发起本次尝试：常驻通道探针 → `invoke_async`（opaque 由其覆盖）。
     ///
     /// 建连同步失败时直接走 `operation_complete(Err(Connect))`
     /// （Java: `sendMessageAsync` 同步抛 `RemotingConnectException` 即被
@@ -1532,7 +1549,7 @@ impl AsyncSendAttempt {
             .shared
             .timeout_ms
             .saturating_sub(self.shared.begin.elapsed().as_millis() as u64);
-        match RemotingClient::connect(&self.addr) {
+        match ensure_cached_channel(&self.addr) {
             Ok(_) => {
                 let next = Self {
                     shared: Arc::clone(&self.shared),
@@ -1541,7 +1558,8 @@ impl AsyncSendAttempt {
                     attempt_begin: Instant::now(),
                 };
                 // 会师注记：`invoke_async` 为关联函数（`net.rs` 回调执行器版），
-                // 建连检查仍经 `connect` 前置（Java 同步抛 Connect 口径）。
+                // 建连检查经 `ensure_cached_channel` 前置（常驻通道不断连；
+                // Java 同步抛 Connect 口径）。
                 RemotingClient::invoke_async(&self.addr, request, remain, Arc::new(next));
             }
             Err(e) => {
@@ -1768,7 +1786,7 @@ fn strip_namespace(topic: &str, namespace: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// 37 发射口（Java: MQClientAPIImpl#endTransactionOneway 经 remotingClient.invokeOneway(addr, request, 3000) 发出）。
-/// 生产走 TCP 短连；单测注入 Fake（见 client::transaction 测试）。
+/// 生产走常驻通道；单测注入 Fake（见 client::transaction 测试）。
 pub trait EndTransactionSender: Send + Sync {
     fn end_transaction_oneway(
         &self,
@@ -1778,8 +1796,9 @@ pub trait EndTransactionSender: Send + Sync {
     ) -> Result<(), String>;
 }
 
-/// 生产发送口：RemotingClient::connect(broker_addr) 再 invoke_oneway(request)。
-/// Java 的 timeoutMillis=3000 在 std-only 无对应（invoke_oneway 阻塞建连 + 写出，无超时参数），此处为阻塞语义——偏差已注。
+/// 生产发送口：常驻 per-address 通道 `cached_invoke_oneway(broker_addr, …)`。
+/// Java 的 timeoutMillis=3000 在 std-only 无对应（非阻塞许可门 + 阻塞写出；
+/// 成功复用不断连，失败摘除，见 `remoting::net` 注）——偏差已注。
 pub struct TcpEndTransactionSender;
 
 impl EndTransactionSender for TcpEndTransactionSender {
@@ -1796,9 +1815,8 @@ impl EndTransactionSender for TcpEndTransactionSender {
         }
         request.remark = remark.map(|s| s.to_string());
         // Java: remotingClient.invokeOneway(addr, request, 3000)
-        // （invoke_oneway 内部 mark_oneway，见 net.rs）
-        let client = RemotingClient::connect(broker_addr).map_err(|e| e.to_string())?;
-        client.invoke_oneway(request).map_err(|e| e.to_string())
+        // （cached 通道内 mark_oneway，见 net.rs）
+        cached_invoke_oneway(broker_addr, request, 0).map_err(|e| e.to_string())
     }
 }
 
@@ -1817,7 +1835,10 @@ impl<T: EndTransactionSender + ?Sized> EndTransactionSender for std::sync::Arc<T
 #[cfg(test)]
 mod tests {    use super::*;
     use crate::namesrv::kvconfig::KVConfigManager;
-    use crate::namesrv::processor::{namesrv_request_processor, NamesrvRequestContext};
+    use crate::namesrv::processor::{
+        namesrv_request_processor, NamesrvConfiguration, NamesrvControllerConfig,
+        NamesrvRequestContext,
+    };
     use crate::namesrv::route::RouteInfoManager;
     use crate::remoting::net::{ProcessorFn, RemotingServer};
     use std::sync::{Arc, Mutex};
@@ -1834,11 +1855,22 @@ mod tests {    use super::*;
             n
         ));
         let _ = std::fs::remove_file(&p);
+        let controller_config = NamesrvControllerConfig {
+            config_store_path: format!(
+                "{}-client-{}-{}.properties",
+                std::env::temp_dir().join("arookieofc-nsconfig").to_string_lossy(),
+                std::process::id(),
+                n
+            ),
+            ..NamesrvControllerConfig::java_defaults()
+        };
         NamesrvRequestContext {
             route_info_manager: Arc::new(RouteInfoManager::new()),
             kv_config_manager: Arc::new(KVConfigManager::new(
                 p.to_string_lossy().into_owned(),
             )),
+            configuration: Arc::new(NamesrvConfiguration::new(&controller_config)),
+            order_message_enable: false,
         }
     }
 
