@@ -15,14 +15,15 @@
 use crate::common::data_version::DataVersion;
 use crate::namesrv::route::RegisterBrokerResult;
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
-use crate::remoting::net::RemotingClient;
+use crate::remoting::net::{cached_invoke_sync, ensure_cached_channel};
 
 /// Java: BrokerOuterAPI（持有 remotingClient 与 nameServerAddressList）
 ///
 /// Java 版 `NettyRemotingClient` 内部按地址维护 channel 表
 /// （`getAndCreateChannel(addr)`），invokeSync(addr, ...) 时取/建对应
-/// channel；std-only 版 `RemotingClient` 为单连接对象，故在每次调用时
-/// 按地址现建（语义同 Java 的 per-address channel）。
+/// channel；std-only 版经 `remoting::net` 的常驻 per-address 通道表
+/// （`cached_invoke_sync`）对齐：每个 namesrv 地址一条常驻连接，
+/// 成功复用、仅失败摘除（正常回包不断连，Java `invokeSync` 同义）。
 pub struct BrokerOuterAPI {
     /// Java: remotingClient.getNameServerAddressList()
     pub name_server_address_list: Vec<String>,
@@ -100,24 +101,25 @@ impl BrokerOuterAPI {
         // Java: request.setBody(topicConfigWrapper.encode()) —— dataVersion 随体上行
         request.body = Some(data_version.encode());
 
-        // Java: invokeSync 内 getAndCreateChannel(namesrvAddr) —— 按地址取/建连接
-        let client = RemotingClient::connect(namesrv_addr)
-            .map_err(|e| format!("connect {} failed: {}", namesrv_addr, e))?;
-        let response = client
-            .invoke_sync(request)
+        // Java: invokeSync 内 getAndCreateChannel(namesrvAddr) —— 常驻通道取/建，
+        // 成功复用不断连（`cached_invoke_sync`；失败才摘除，见 `remoting::net` 注）。
+        // 建连探针先行（Java 同步抛 RemotingConnectException 口径），再整轮调用。
+        if let Err(e) = ensure_cached_channel(namesrv_addr) {
+            return Err(format!("connect {} failed: {}", namesrv_addr, e));
+        }
+        let response = cached_invoke_sync(namesrv_addr, request)
             .map_err(|e| format!("invoke {} failed: {}", namesrv_addr, e))?;
 
         // Java: SUCCESS 分支 → RegisterBrokerResponseHeader 解包
+        // （@CFNullable 缺键即 None，与 Java null 语义一致）
         if response.code == ResponseCode::Success as i32 {
             return Ok(RegisterBrokerResult {
                 master_addr: response
                     .get_ext_field("masterAddr")
-                    .unwrap_or("")
-                    .to_string(),
+                    .map(|s| s.to_string()),
                 ha_server_addr: response
                     .get_ext_field("haServerAddr")
-                    .unwrap_or("")
-                    .to_string(),
+                    .map(|s| s.to_string()),
             });
         }
         // Java: default → MQBrokerException(code, remark)
@@ -185,10 +187,10 @@ impl BrokerOuterAPI {
         request.set_ext_field("brokerId", &broker_id.to_string());
         request.body = Some(data_version.encode());
 
-        let client = RemotingClient::connect(namesrv_addr)
-            .map_err(|e| format!("connect {} failed: {}", namesrv_addr, e))?;
-        let response = client
-            .invoke_sync(request)
+        if let Err(e) = ensure_cached_channel(namesrv_addr) {
+            return Err(format!("connect {} failed: {}", namesrv_addr, e));
+        }
+        let response = cached_invoke_sync(namesrv_addr, request)
             .map_err(|e| format!("invoke {} failed: {}", namesrv_addr, e))?;
 
         // Java: switch(response.getCode()) — 仅 SUCCESS 分支取值
@@ -224,9 +226,9 @@ impl BrokerOuterAPI {
             request.set_ext_field("brokerAddr", broker_addr);
             request.set_ext_field("brokerName", broker_name);
             request.set_ext_field("brokerId", &broker_id.to_string());
-            // Java: 单点失败仅 log.warn，不中断其他 namesrv
-            if let Ok(client) = RemotingClient::connect(namesrv) {
-                let _ = client.invoke_sync(request);
+            // Java: 单点失败仅 log.warn，不中断其他 namesrv（常驻通道调用，失败摘除）
+            if ensure_cached_channel(namesrv).is_ok() {
+                let _ = cached_invoke_sync(namesrv, request);
             }
         }
     }
@@ -236,7 +238,10 @@ impl BrokerOuterAPI {
 mod tests {
     use super::*;
     use crate::namesrv::kvconfig::KVConfigManager;
-    use crate::namesrv::processor::{namesrv_request_processor, NamesrvRequestContext};
+    use crate::namesrv::processor::{
+        namesrv_request_processor, NamesrvConfiguration, NamesrvControllerConfig,
+        NamesrvRequestContext,
+    };
     use std::sync::Arc;
     use crate::namesrv::route::RouteInfoManager;
 
@@ -251,11 +256,22 @@ mod tests {
             n
         ));
         let _ = std::fs::remove_file(&p);
+        let controller_config = NamesrvControllerConfig {
+            config_store_path: format!(
+                "{}-outer-{}-{}.properties",
+                std::env::temp_dir().join("arookieofc-nsconfig").to_string_lossy(),
+                std::process::id(),
+                n
+            ),
+            ..NamesrvControllerConfig::java_defaults()
+        };
         NamesrvRequestContext {
             route_info_manager: Arc::new(RouteInfoManager::new()),
             kv_config_manager: Arc::new(KVConfigManager::new(
                 p.to_string_lossy().into_owned(),
             )),
+            configuration: Arc::new(NamesrvConfiguration::new(&controller_config)),
+            order_message_enable: false,
         }
     }
 

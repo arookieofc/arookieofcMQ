@@ -34,9 +34,10 @@ use arookieofcMQ::broker::processor::{
 };
 use arookieofcMQ::client::mq_client_api::MQClientAPIImpl;
 use arookieofcMQ::namesrv::processor::{
-    namesrv_request_processor, NamesrvRequestContext,
+    dispatch_namesrv_request_with_channel, start_namesrv_schedulers, NamesrvConfiguration,
+    NamesrvControllerConfig, NamesrvRequestContext,
 };
-use arookieofcMQ::namesrv::route::RouteInfoManager;
+use arookieofcMQ::namesrv::route::{BrokerHousekeepingService, RouteInfoManager};
 use arookieofcMQ::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 use arookieofcMQ::remoting::net::{RemotingClient, RemotingServer};
 use arookieofcMQ::store::commit_log::MessageStoreConfig;
@@ -67,8 +68,23 @@ fn main() {
     println!("🚀 arookieofcMQ —— 三角色全链路演示（namesrv + broker + client）\n");
 
     // ========== 1. NameServer（Java: NamesrvStartup → NamesrvController）==========
+    // Java: NamesrvController#initialize 装配链 —— kvConfigManager.load() /
+    // new NettyRemotingServer(nettyServerConfig, brokerHousekeepingService) /
+    // remotingExecutor 定长池 / registerProcessor（clusterTest 分支）/
+    // scanNotActiveBroker 调度（首跑 5s、周期 10s）+ printAllPeriodically
+    //（首跑 1min、周期 10min）/ TLS FileWatchService（tlsMode != DISABLED 才装）。
+    //
+    // 偏差（std-only，无线格式影响）：
+    // - remotingExecutor（serverWorkerThreads 定长池）不建模：RemotingServer 每连接
+    //   一线程同步跑 processor（见 `remoting::net` 注），演示负载下同构；
+    // - TLS FileWatchService 不建模：std-only 无 TLS（明文 TCP），无证书可热载；
+    // - Configuration 被管对象为 NamesrvControllerConfig 四字段 + NettyServerConfig
+    //   十一字段（见 processor 注；UPDATE/GET 往返十五键）。
     let namesrv = RemotingServer::bind("127.0.0.1:9876").expect("端口 9876 绑定失败");
     let namesrv = Arc::new(namesrv);
+    // Java: NamesrvController 构造 —— NamesrvConfig + Configuration
+    //（setStorePathFromConfig(namesrvConfig, "configStorePath")）
+    let controller_config = NamesrvControllerConfig::java_defaults();
     // Java: namesrvController.routeInfoManager / kvConfigManager（processor 与 housekeeping 共享）
     let route_manager = Arc::new(RouteInfoManager::new());
     // Java: NamesrvController#initialize 内 kvConfigManager.load()；
@@ -78,30 +94,42 @@ fn main() {
         "namesrv-kvconfig.json",
     ));
     kv_manager.load();
+    // Java: NamesrvController 持有的 configuration（UPDATE/GET_NAMESRV_CONFIG 后端）
+    let configuration = Arc::new(NamesrvConfiguration::new(&controller_config));
     {
         let ctx = Arc::new(NamesrvRequestContext {
             route_info_manager: route_manager.clone(),
             kv_config_manager: kv_manager.clone(),
+            configuration: configuration.clone(),
+            // Java: namesrvConfig.isOrderMessageEnable()（默认 false）
+            order_message_enable: controller_config.order_message_enable,
         });
-        // Java: namesrvController.getRemotingServer().registerProcessor(
-        //       RequestCode.REGISTER_BROKER / GET_ROUTEINFO_BY_TOPIC, processor)
-        namesrv.register_default_processor(Arc::new(move |req| {
-            namesrv_request_processor(&ctx, req)
+        // Java: new NettyRemotingServer(nettyServerConfig, brokerHousekeepingService) ——
+        // 通道断开经 housekeeping 转 onChannelDestroy（生产 register 记连接通道身份，
+        // close 转发同一身份做 `==` 定位；scan 兜底过期（120s），断连后至多一个扫描周期可见）。
+        namesrv.register_channel_listener(Arc::new(BrokerHousekeepingService::new(
+            route_manager.clone(),
+        )));
+        // Java: registerProcessor —— clusterTest 分支（默认 false → DefaultRequestProcessor）
+        // 通道记名版：本次连接身份传入分发，register 记名 live 表（Java
+        // `new BrokerLiveInfo(..., channel, ...)`），断连时同一身份摘除。
+        let cluster_test = controller_config.cluster_test;
+        namesrv.register_default_processor_with_channel(Arc::new(move |req, channel_id| {
+            dispatch_namesrv_request_with_channel(&ctx, req, cluster_test, Some(channel_id))
         }));
     }
     let ns = namesrv.clone();
     std::thread::spawn(move || ns.run());
 
-    // Java: NamesrvController#start —— scheduleAtFixedRate(
-    //       routeInfoManager::scanNotActiveBroker, 5, 10, SECONDS)
-    // 演示期 broker 持续在线（扫描只处理断连 broker），此处体现拓扑完整性
-    let scan_route = route_manager.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(5)); // initialDelay = 5s
-        loop {
-            std::thread::sleep(Duration::from_secs(10)); // period = 10s
-            scan_route.scan_not_active_broker();
-        }
+    // Java: NamesrvController#initialize 87-101 行后台调度 ——
+    // scanNotActiveBroker（首跑 5s、周期 10s）+ kvConfigManager.printAllPeriodically
+    //（首跑 1min、周期 10min）；shutdown 时 join（见末尾清理）。
+    // 演示期 broker 持续在线（扫描只处理断连 broker），此处体现拓扑完整性。
+    let schedulers = start_namesrv_schedulers(&NamesrvRequestContext {
+        route_info_manager: route_manager.clone(),
+        kv_config_manager: kv_manager.clone(),
+        configuration: configuration.clone(),
+        order_message_enable: controller_config.order_message_enable,
     });
 
     // ========== 2. Broker（Java: BrokerStartup → BrokerController）==========
@@ -617,6 +645,9 @@ fn main() {
     println!("🔔 订阅变更 → NOTIFY_CONSUMER_IDS_CHANGED(40) → client rebalance 回调已触发");
 
     // ---- 清理（Java: shutdown 钩子; 服务器线程因 accept 循环不返回, 进程直接退出）----
+    // Java: NamesrvController#shutdown —— remotingServer/remotingExecutor/
+    // scheduledExecutorService 依次停（此处调度器 join；fileWatchService 无 TLS 不建模）。
+    schedulers.shutdown();
     let _ = std::fs::remove_dir_all(store_dir);
     let _ = std::fs::remove_file("namesrv-kvconfig.json");
     println!("\n✨ 三角色全链路演示完成（client → namesrv 路由 → broker → 协议帧 → processor → store → 拉回）");

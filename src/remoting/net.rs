@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +23,14 @@ use super::protocol;
 
 /// Java: Pair<NettyRequestProcessor, ExecutorService> —— 处理器注册表
 pub type ProcessorFn = Arc<dyn Fn(&RemotingCommand) -> RemotingCommand + Send + Sync>;
+
+/// Java: `NettyRequestProcessor#processRequest(ctx, request)` 的通道记名版 ——
+/// 第二参为本次连接的通道身份（`ctx.channel()` 的 std-only 对等物，
+/// 见 `RouteInfoManager#register_broker_with_topic_configs_and_channel`）。
+/// namesrv 注册用此型（`register_default_processor_with_channel`），
+/// 其余 processor 沿用无通道的 `ProcessorFn`。
+pub type ChannelAwareProcessorFn =
+    Arc<dyn Fn(&RemotingCommand, u64) -> RemotingCommand + Send + Sync>;
 
 // ---------------------------------------------------------------------------
 // RPCHook —— 对齐 `org.apache.rocketmq.remoting.RPCHook`
@@ -52,6 +60,28 @@ pub trait RpcHook: Send + Sync + 'static {
         request: &RemotingCommand,
         response: &RemotingCommand,
     );
+}
+
+// ---------------------------------------------------------------------------
+// 通道监听 —— 对齐 `org.apache.rocketmq.remoting.ChannelEventListener`
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.remoting.ChannelEventListener`（4.9.2 tag
+/// `remoting/src/main/java/org/apache/rocketmq/remoting/ChannelEventListener.java`
+/// 全文 4 方法：connect/close/exception/idle）。
+///
+/// namesrv 侧实现见 `crate::namesrv::route::BrokerHousekeepingService`
+///（`NamesrvController#initialize` 80 行以其构造 `NettyRemotingServer`）。
+pub trait ChannelEventListener: Send + Sync + 'static {
+    /// Java: `onChannelConnect(remoteAddr, channel)`。`channel_id` 为本次连接的
+    /// 通道身份（与处理器侧记名同一编号；namesrv 侧断连时据此 `==` 定位）。
+    fn on_channel_connect(&self, _remote_addr: &str, _channel_id: u64) {}
+    /// Java: `onChannelClose(remoteAddr, channel)`。
+    fn on_channel_close(&self, _remote_addr: &str, _channel_id: u64) {}
+    /// Java: `onChannelException(remoteAddr, channel)`。
+    fn on_channel_exception(&self, _remote_addr: &str, _channel_id: u64) {}
+    /// Java: `onChannelIdle(remoteAddr, channel)`。
+    fn on_channel_idle(&self, _remote_addr: &str, _channel_id: u64) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -177,6 +207,16 @@ pub struct RemotingServer {
     processor_table: Mutex<HashMap<i32, ProcessorFn>>,
     /// Java: defaultProcessor（未注册 code 时兜底）
     default_processor: Mutex<Option<ProcessorFn>>,
+    /// Java: `NettyRemotingServer` 构造入参的 `ChannelEventListener`
+    ///（namesrv 即 `BrokerHousekeepingService`）；`register_channel_listener`
+    /// 注册后，accept 建连触发 connect、连接线程退出触发 close。
+    channel_listener: Mutex<Option<Arc<dyn ChannelEventListener>>>,
+    /// 通道记名版默认处理器（namesrv `DefaultRequestProcessor` 注册位；
+    /// 分发时优先于无通道的 `default_processor`，见 `dispatch`）。
+    default_channel_aware_processor: Mutex<Option<ChannelAwareProcessorFn>>,
+    /// 连接级通道身份分配器（`ctx.channel()` 的 std-only 对等编号；
+    /// accept 逐连接 `fetch_add`，0 保留为“无身份”，首个连接为 1）。
+    next_channel_id: AtomicU64,
     /// Java: `rpcHooks`（`NettyRemotingAbstract.java:88` 行）+
     /// `registerRPCHook`（`NettyRemotingServer.java` 去重追加同义）。
     rpc_hooks: Mutex<Vec<Arc<dyn RpcHook>>>,
@@ -197,6 +237,9 @@ impl RemotingServer {
             listener: TcpListener::bind(addr)?,
             processor_table: Mutex::new(HashMap::new()),
             default_processor: Mutex::new(None),
+            channel_listener: Mutex::new(None),
+            default_channel_aware_processor: Mutex::new(None),
+            next_channel_id: AtomicU64::new(1),
             rpc_hooks: Mutex::new(Vec::new()),
             semaphore_oneway: Arc::new(Semaphore::new(SERVER_ONEWAY_PERMITS)),
             semaphore_async: Arc::new(Semaphore::new(SERVER_ASYNC_PERMITS)),
@@ -215,9 +258,26 @@ impl RemotingServer {
             .insert(code as i32, f);
     }
 
-    /// Java: registerDefaultProcessor
+    /// Java: `registerDefaultProcessor`
     pub fn register_default_processor(&self, f: ProcessorFn) {
         *self.default_processor.lock().unwrap() = Some(f);
+    }
+
+    /// 通道记名版 `registerDefaultProcessor`（namesrv 注册位）——
+    /// 处理器签名多一个本次连接的通道身份 `u64`（Java `ctx.channel()` 对等物）；
+    /// 分发时优先于无通道的 `default_processor`（见 `dispatch`），
+    /// 断连回调转发同一身份（见 `run`），使 `onChannelDestroy` 走 `==` 定位，
+    /// 陈旧连接的 close 不得经地址回退误删重注册 broker。
+    pub fn register_default_processor_with_channel(&self, f: ChannelAwareProcessorFn) {
+        *self.default_channel_aware_processor.lock().unwrap() = Some(f);
+    }
+
+    /// Java: `NettyRemotingServer` 构造入参 `ChannelEventListener`
+    ///（`NamesrvController#initialize` 80 行传入 `brokerHousekeepingService`）。
+    /// 后注册覆盖先注册（单 namesrv 单监听；与 `register_rpc_hook` 去重追加不同，
+    /// 通道监听 Java 侧构造期唯一）。
+    pub fn register_channel_listener(&self, listener: Arc<dyn ChannelEventListener>) {
+        *self.channel_listener.lock().unwrap() = Some(listener);
     }
 
     /// Java: `registerRPCHook`（`NettyRemotingServer.java`）：非空去重追加。
@@ -253,15 +313,37 @@ impl RemotingServer {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
                     // Java: channelActive → pipeline 就绪；每连接一线程跑读循环
+                    // 通道身份：逐连接分配（Java `ctx.channel()` 对等物），
+                    // 注册记名与断连回调转发同一编号（见 `on_channel_destroy` 语义）。
+                    let channel_id = self.next_channel_id.fetch_add(1, Ordering::SeqCst);
+                    let remote = stream
+                        .peer_addr()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|_| "unknown".to_string());
+                    if let Some(l) = self.channel_listener.lock().unwrap().clone() {
+                        l.on_channel_connect(&remote, channel_id);
+                    }
                     let this = Arc::clone(self);
-                    std::thread::spawn(move || this.serve_connection(stream));
+                    std::thread::spawn(move || {
+                        this.serve_connection(stream, channel_id);
+                        // Java: channelInactive/exception → listener.onChannelClose/
+                        // onChannelException（namesrv 侧三者都转 onChannelDestroy）。
+                        // std-only `read_frame` 错/关不可分（无 idle 检测，见偏差注），
+                        // 此处统一走 close；幂等（二次摘除无记录即停）。
+                        // 同一 channel_id 转发：陈旧 close 经 `==` 定位落空后，
+                        // 回退键为对端临时地址，不命中任何 broker 监听地址 → 不误删
+                        //（Java `parseChannelRemoteAddr(channel)` 同理为临时端口）。
+                        if let Some(l) = this.channel_listener.lock().unwrap().clone() {
+                            l.on_channel_close(&remote, channel_id);
+                        }
+                    });
                 }
                 Err(_) => continue,
             }
         }
     }
 
-    fn serve_connection(&self, mut stream: TcpStream) {
+    fn serve_connection(&self, mut stream: TcpStream, channel_id: u64) {
         loop {
             let cmd = match protocol::read_frame(&mut stream) {
                 Ok(c) => c,
@@ -281,7 +363,7 @@ impl RemotingServer {
                     hook.do_before_request(&remote_addr, &cmd);
                 }
             }
-            let (mut response, matched) = self.dispatch(&cmd);
+            let (mut response, matched) = self.dispatch(&cmd, channel_id);
             // Java: processRequestCommand —— 对所有响应路径统一强制
             //   response.setOpaque(opaque); response.markResponseType();
             // 处理器无须（也不能）自己决定 opaque 与响应标记
@@ -312,6 +394,14 @@ impl RemotingServer {
         if self.processor_table.lock().unwrap().contains_key(&code) {
             return true;
         }
+        if self
+            .default_channel_aware_processor
+            .lock()
+            .unwrap()
+            .is_some()
+        {
+            return true;
+        }
         self.default_processor.lock().unwrap().is_some()
     }
 
@@ -319,12 +409,22 @@ impl RemotingServer {
     /// 返回 `(响应, 是否命中处理器)`：未命中时第二元为 false，
     /// 调用方（serve_connection）据此决定是否触发 RPC hooks
     ///（Java 无匹配路径直写无 hooks 同义）。
-    fn dispatch(&self, cmd: &RemotingCommand) -> (RemotingCommand, bool) {
+    /// 通道记名版默认处理器优先于无通道版（namesrv 注册位含连接身份，
+    /// `channel_id` 即 `run` 分配的本次连接编号）。
+    fn dispatch(&self, cmd: &RemotingCommand, channel_id: u64) -> (RemotingCommand, bool) {
         let table = self.processor_table.lock().unwrap();
         if let Some(processor) = table.get(&cmd.code) {
             return (processor(cmd), true);
         }
         drop(table);
+        if let Some(channel_aware) = self
+            .default_channel_aware_processor
+            .lock()
+            .unwrap()
+            .as_ref()
+        {
+            return (channel_aware(cmd, channel_id), true);
+        }
         if let Some(default) = self.default_processor.lock().unwrap().as_ref() {
             return (default(cmd), true);
         }
@@ -393,6 +493,199 @@ fn fire_global_before_hooks(addr: &str, request: &RemotingCommand) {
     for hook in hooks.iter() {
         hook.do_before_request(addr, request);
     }
+}
+
+fn fire_global_after_hooks(addr: &str, request: &RemotingCommand, response: &RemotingCommand) {
+    let hooks = global_rpc_hooks().lock().unwrap();
+    for hook in hooks.iter() {
+        hook.do_after_response(addr, request, response);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 常驻 per-address 通道表 —— 对齐 `NettyRemotingClient#channelTables`
+// (`NettyRemotingClient.java` 80 行 `channelTables` +
+// `getAndCreateChannel` 398-485 行 + `invokeSync` 366-395 行)。
+// ---------------------------------------------------------------------------
+
+/// Java: `channelTables` 的 std-only 对齐 —— 每个地址一条常驻 `TcpStream`，
+/// 请求—响应整轮持有流锁（发帧 + 读帧），成功复用；仅在发送/接收/超时失败时
+/// 摘除并丢弃（Java `invokeSync` 386-395 行 `closeChannel` 同义：发送异常关、
+/// 超时按 `clientCloseSocketIfTimeout` 关；正常回包不断连）。
+///
+/// 偏差（已知前提，无线格式影响）：Java Netty 在同一 channel 上多路复用并发
+/// 请求（`responseTable` 按 opaque 配对）；std-only 无 channel 多路复用，
+/// 同一地址的并发请求在 per-addr 流锁下串行（先到先得 FIFO 语义由 `Mutex`
+/// 排队近似，非严格公平——见 `Semaphore` 注同类偏差）。
+struct CachedChannel {
+    stream: Mutex<TcpStream>,
+    next_opaque: AtomicI64,
+}
+
+fn channel_table() -> &'static Mutex<HashMap<String, Arc<CachedChannel>>> {
+    static TABLE: std::sync::OnceLock<Mutex<HashMap<String, Arc<CachedChannel>>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Java: `getAndCreateChannel(addr)` —— 命中复用，否则建连入表。
+fn get_or_create_channel(addr: &str) -> std::io::Result<Arc<CachedChannel>> {
+    if let Some(cached) = channel_table().lock().unwrap().get(addr).cloned() {
+        return Ok(cached);
+    }
+    let stream = TcpStream::connect(addr)?;
+    let fresh = Arc::new(CachedChannel {
+        stream: Mutex::new(stream),
+        next_opaque: AtomicI64::new(0),
+    });
+    let mut table = channel_table().lock().unwrap();
+    if let Some(existing) = table.get(addr).cloned() {
+        return Ok(existing);
+    }
+    table.insert(addr.to_string(), Arc::clone(&fresh));
+    Ok(fresh)
+}
+
+/// Java: `closeChannel(addr, channel)` 的摘除语义 —— 仅当表内仍是本次失败的
+/// 同一连接时摘除（重建后的新连接不得被陈旧失败误删）。
+fn remove_channel(addr: &str, expected: &Arc<CachedChannel>) {
+    let mut table = channel_table().lock().unwrap();
+    if let Some(current) = table.get(addr) {
+        if Arc::ptr_eq(current, expected) {
+            table.remove(addr);
+        }
+    }
+}
+
+/// 建连探针（不断开）：确保 `addr` 的常驻通道存在。供调用方在发包前做
+/// Java `getAndCreateChannel` 同义的连通性检查（`RemotingConnectException` 口径）。
+pub fn ensure_cached_channel(addr: &str) -> std::io::Result<()> {
+    get_or_create_channel(addr).map(|_| ())
+}
+
+/// Java: `invokeSync(addr, request, timeout)` 的常驻通道版 —— 取/建 per-addr
+/// 连接，整轮（写帧 + 读帧 + opaque 配对）持有流锁；失败摘除连接并返回错误，
+/// 成功复用不断连（Java 正常回包不断连同义）。
+pub fn cached_invoke_sync(
+    addr: &str,
+    mut request: RemotingCommand,
+) -> std::io::Result<RemotingCommand> {
+    let channel = get_or_create_channel(addr)?;
+    // Java: doBeforeRpcHooks(addr, request)（`NettyRemotingClient.java:372` 行；
+    // 静态入口无实例，以进程级全局 hooks 代之，见 `RemotingClient#rpc_hooks` 偏差注）。
+    fire_global_before_hooks(addr, &request);
+    request.opaque = channel.next_opaque.fetch_add(1, Ordering::SeqCst);
+    let mut guard = channel.stream.lock().unwrap();
+    let stream: &mut TcpStream = &mut *guard;
+    let outcome = (|| {
+        protocol::write_frame(stream, &request)?;
+        let response = protocol::read_frame(stream)?;
+        if response.opaque != request.opaque {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "opaque mismatch",
+            ));
+        }
+        Ok(response)
+    })();
+    drop(guard);
+    match outcome {
+        Ok(response) => {
+            // Java: doAfterRpcHooks（同文件 378 行；异常路径跳过同义）
+            fire_global_after_hooks(addr, &request, &response);
+            Ok(response)
+        }
+        Err(e) => {
+            remove_channel(addr, &channel);
+            Err(e)
+        }
+    }
+}
+
+/// Java: `invokeSync` 的超时版（`invokeSyncImpl` 剩余超时语义，
+/// 见 `RemotingClient::invoke_sync_timeout`）—— 常驻通道 + 整轮流锁；
+/// 失败摘除连接。进出时恢复该连接的超时设置为无（`None`），不污染后续调用。
+pub fn cached_invoke_sync_timeout(
+    addr: &str,
+    mut request: RemotingCommand,
+    timeout_ms: u64,
+) -> std::io::Result<RemotingCommand> {
+    let channel = get_or_create_channel(addr)?;
+    fire_global_before_hooks(addr, &request);
+    request.opaque = channel.next_opaque.fetch_add(1, Ordering::SeqCst);
+    let timeout = Duration::from_millis(timeout_ms);
+    let mut guard = channel.stream.lock().unwrap();
+    let stream: &mut TcpStream = &mut *guard;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.set_read_timeout(Some(timeout))?;
+    let outcome = (|| {
+        protocol::write_frame(stream, &request)?;
+        let response = protocol::read_frame(stream)?;
+        if response.opaque != request.opaque {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "opaque mismatch",
+            ));
+        }
+        Ok(response)
+    })();
+    let _ = stream.set_write_timeout(None);
+    let _ = stream.set_read_timeout(None);
+    drop(guard);
+    match outcome {
+        Ok(response) => {
+            fire_global_after_hooks(addr, &request, &response);
+            Ok(response)
+        }
+        Err(e) => {
+            remove_channel(addr, &channel);
+            Err(e)
+        }
+    }
+}
+
+/// Java: `invokeOneway(addr, request, timeout)` 的常驻通道版 ——
+/// `markOnewayRPC` + oneway 许可门（`invokeOnewayImpl:534` 行同义，
+/// 取不到许可时 `timeout==0` → `WouldBlock`，否则 `TimedOut`）；
+/// 写出失败摘除连接，成功复用不断连。
+pub fn cached_invoke_oneway(
+    addr: &str,
+    mut request: RemotingCommand,
+    timeout_ms: u64,
+) -> std::io::Result<()> {
+    let channel = get_or_create_channel(addr)?;
+    // Java: doBeforeRpcHooks（`NettyRemotingClient.java:545` 行；oneway 只有 before）
+    fire_global_before_hooks(addr, &request);
+    let _permit = global_oneway_semaphore()
+        .try_acquire(timeout_ms)
+        .ok_or_else(|| {
+            if timeout_ms == 0 {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "invokeOnewayImpl invoke too fast",
+                )
+            } else {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "invokeOnewayImpl tryAcquire semaphore timeout, {}ms",
+                        timeout_ms
+                    ),
+                )
+            }
+        })?;
+    request.opaque = channel.next_opaque.fetch_add(1, Ordering::SeqCst);
+    request.mark_oneway();
+    let mut guard = channel.stream.lock().unwrap();
+    let outcome = protocol::write_frame(&mut *guard, &request);
+    drop(guard);
+    // Java `write` 监听器 `once.release()`（成功失败都释放）同义
+    drop(_permit);
+    if let Err(e) = outcome {
+        remove_channel(addr, &channel);
+        return Err(e);
+    }
+    Ok(())
 }
 
 impl RemotingClient {
@@ -1287,6 +1580,99 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
     }
 
+    #[test]
+    fn channel_listener_connect_and_close_hookup() {
+        struct Recording {
+            connected: Mutex<Vec<(String, u64)>>,
+            closed: Mutex<Vec<(String, u64)>>,
+        }
+        impl ChannelEventListener for Recording {
+            fn on_channel_connect(&self, remote_addr: &str, channel_id: u64) {
+                self.connected
+                    .lock()
+                    .unwrap()
+                    .push((remote_addr.to_string(), channel_id));
+            }
+            fn on_channel_close(&self, remote_addr: &str, channel_id: u64) {
+                self.closed
+                    .lock()
+                    .unwrap()
+                    .push((remote_addr.to_string(), channel_id));
+            }
+        }
+        let server = RemotingServer::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let rec = Arc::new(Recording {
+            connected: Mutex::new(Vec::new()),
+            closed: Mutex::new(Vec::new()),
+        });
+        server.register_channel_listener(rec.clone());
+        let server = Arc::new(server);
+        let srv = server.clone();
+        std::thread::spawn(move || srv.run());
+        {
+            let _client = RemotingClient::connect(&addr.to_string()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while rec.connected.lock().unwrap().is_empty() && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!rec.connected.lock().unwrap().is_empty());
+            // 同一连接 connect/close 转发同一通道身份（注册记名与摘除定位同一编号）
+            let connect_id = rec.connected.lock().unwrap()[0].1;
+            assert_ne!(connect_id, 0, "通道身份不得为保留值 0");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while rec.closed.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!rec.closed.lock().unwrap().is_empty());
+        assert_eq!(
+            rec.closed.lock().unwrap()[0].1,
+            rec.connected.lock().unwrap()[0].1,
+            "同一连接的 close 须转发与 connect 相同的通道身份"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    /// 通道记名分发：`register_default_processor_with_channel` 注册的处理
+    /// 器收到本次连接的通道身份（非 0），且同一连接多次请求身份稳定。
+    #[test]
+    fn channel_aware_default_processor_receives_stable_channel_id() {
+        let server = RemotingServer::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        server.register_default_processor_with_channel(Arc::new(|cmd, channel_id| {
+            let mut resp = RemotingCommand::create_response(ResponseCode::Success, cmd.opaque);
+            resp.set_ext_field("channelId", &channel_id.to_string());
+            resp
+        }));
+        let server = Arc::new(server);
+        let srv = server.clone();
+        std::thread::spawn(move || srv.run());
+
+        let client = RemotingClient::connect(&addr.to_string()).unwrap();
+        let first = client
+            .invoke_sync(RemotingCommand::create_request(RequestCode::HeartBeat))
+            .expect("记名默认处理器须命中");
+        let second = client
+            .invoke_sync(RemotingCommand::create_request(RequestCode::HeartBeat))
+            .expect("同一连接第二次请求须命中");
+        let id1: u64 = first
+            .get_ext_field("channelId")
+            .expect("须回传通道身份")
+            .parse()
+            .expect("通道身份须为数字");
+        let id2: u64 = second
+            .get_ext_field("channelId")
+            .expect("须回传通道身份")
+            .parse()
+            .expect("通道身份须为数字");
+        assert_ne!(id1, 0, "通道身份不得为保留值 0");
+        assert_eq!(id1, id2, "同一连接的通道身份须稳定");
+
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
     // -----------------------------------------------------------------------
     // invokeAsync 地基单测
     // -----------------------------------------------------------------------
@@ -1747,6 +2133,103 @@ mod tests {
             "全局 hook 须记录到 SendMessage before，实际: {:?}",
             *ev
         );
+
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    /// 常驻通道复用：同一地址两次 `cached_invoke_sync` 共用同一连接
+    /// （server 侧只见一次 connect；Java `channelTables` 复用同义），
+    /// 且通道身份稳定（记名处理器两次见同一 channel_id）。
+    #[test]
+    fn cached_channel_reused_across_calls() {
+        struct Counting {
+            n: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ChannelEventListener for Counting {
+            fn on_channel_connect(&self, _remote_addr: &str, _channel_id: u64) {
+                self.n
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let server = RemotingServer::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        server.register_channel_listener(Arc::new(Counting {
+            n: connects.clone(),
+        }));
+        server.register_default_processor_with_channel(Arc::new(|cmd, channel_id| {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::Success, cmd.opaque);
+            resp.set_ext_field("channelId", &channel_id.to_string());
+            resp
+        }));
+        let server = Arc::new(server);
+        let srv = server.clone();
+        std::thread::spawn(move || srv.run());
+
+        let first = cached_invoke_sync(
+            &addr,
+            RemotingCommand::create_request(RequestCode::HeartBeat),
+        )
+        .expect("首次常驻调用须成功");
+        let second = cached_invoke_sync(
+            &addr,
+            RemotingCommand::create_request(RequestCode::HeartBeat),
+        )
+        .expect("二次常驻调用须成功（复用不断连）");
+        assert_eq!(first.code, ResponseCode::Success as i32);
+        assert_eq!(second.code, ResponseCode::Success as i32);
+        assert_eq!(
+            first.get_ext_field("channelId"),
+            second.get_ext_field("channelId"),
+            "同一常驻连接的通道身份须稳定"
+        );
+        // 等 server 侧建连回调落地后断言只建连一次
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while connects.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            connects.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "两次调用须复用同一连接（server 只见一次 connect）"
+        );
+
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    /// 失败摘除：首次建连失败不留毒化表项 —— 端口释放后重绑 server，
+    /// 同一地址再次调用即成功（Java `closeChannel` 摘除后重建同义）。
+    #[test]
+    fn cached_channel_failure_evicts_and_reconnects() {
+        // 占一个端口后释放，得到“当前空闲”的地址
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        assert!(
+            cached_invoke_sync(
+                &addr,
+                RemotingCommand::create_request(RequestCode::HeartBeat)
+            )
+            .is_err(),
+            "无监听须失败"
+        );
+
+        let server = RemotingServer::bind(&addr).expect("释放端口须可重绑");
+        server.register_processor(RequestCode::HeartBeat, Arc::new(|cmd| {
+            RemotingCommand::create_response(ResponseCode::Success, cmd.opaque)
+        }));
+        let server = Arc::new(server);
+        let srv = server.clone();
+        std::thread::spawn(move || srv.run());
+        let resp = cached_invoke_sync(
+            &addr,
+            RemotingCommand::create_request(RequestCode::HeartBeat),
+        )
+        .expect("摘除后重建须成功");
+        assert_eq!(resp.code, ResponseCode::Success as i32);
 
         std::thread::sleep(Duration::from_millis(10));
     }
