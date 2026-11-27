@@ -112,28 +112,56 @@ impl InProcessBroker {
 
     /// Java: PullMessageProcessor#processRequest —— 处理 PULL_MESSAGE 请求
     pub fn get_message(&self, topic: &str, queue_id: i32, offset: i64, max_nums: i32) -> PullResult {
-        let result = self
-            .message_store
-            .get_message(topic, queue_id, offset, max_nums as u32);
-        let status = match result.status {
-            GetMessageStatus::Found => PullStatus::Found,
-            GetMessageStatus::NoMatchedMessage => PullStatus::NoMatchedMsg,
-            GetMessageStatus::NoMessageInQueue => PullStatus::NoNewMsg,
-            GetMessageStatus::OffsetOverflowBadly => PullStatus::OffsetIllegal,
-            GetMessageStatus::OffsetOverflowOne => PullStatus::OffsetIllegal,
-            GetMessageStatus::OffsetTooSmall => PullStatus::OffsetIllegal,
-            // Java GetMessageStatus 新增状态（A6b 落地）：OFFSET_FOUND_NULL→纠偏；
-            // NO_MATCHED_LOGIC_QUEUE/MESSAGE_WAS_REMOVING→按无匹配处理
-            GetMessageStatus::OffsetFoundNull => PullStatus::OffsetIllegal,
-            GetMessageStatus::NoMatchedLogicQueue => PullStatus::NoMatchedMsg,
-            GetMessageStatus::MessageWasRemoving => PullStatus::NoMatchedMsg,
-        };
+        self.get_message_filtered("", topic, queue_id, offset, max_nums, None)
+    }
+
+    /// Java: PullMessageProcessor#processRequest + ExpressionMessageFilter —— 带订阅过滤的拉取
+    /// （`MessageFilter` 即 store 形态；`None` = 无过滤，等价 `get_message`）。
+    ///
+    /// Wave B7 pull 面经此入口透传 TAG/SQL92 selector（SQL92 占位全过，见
+    /// `MessageFilter::calc_bitmap_list_match` 偏差注释）。
+    pub fn get_message_filtered(
+        &self,
+        group: &str,
+        topic: &str,
+        queue_id: i32,
+        offset: i64,
+        max_nums: i32,
+        filter: Option<&crate::store::default_message_store::MessageFilter>,
+    ) -> PullResult {
+        let result = self.message_store.get_message_with_filter(
+            group,
+            topic,
+            queue_id,
+            offset,
+            max_nums as u32,
+            filter,
+        );
         PullResult {
-            pull_status: status,
+            pull_status: map_get_message_status(result.status),
             next_begin_offset: result.next_begin_offset,
             min_offset: 0,
             max_offset: result.max_offset,
             msg_found_list: result.msg_found_list,
         }
+    }
+}
+
+/// Java: PullMessageProcessor 回码 → `PullStatus`（与 `MQClientAPIImpl#pullMessage`
+/// 的 `processPullResponse` 同构；裸调用形态见
+/// `crate::client::mq_client_api::MQClientAPIImpl::pull_message`）。
+fn map_get_message_status(status: GetMessageStatus) -> PullStatus {
+    match status {
+        GetMessageStatus::Found => PullStatus::Found,
+        GetMessageStatus::NoMatchedMessage => PullStatus::NoMatchedMsg,
+        GetMessageStatus::NoMessageInQueue => PullStatus::NoNewMsg,
+        GetMessageStatus::OffsetOverflowBadly => PullStatus::OffsetIllegal,
+        GetMessageStatus::OffsetOverflowOne => PullStatus::OffsetIllegal,
+        GetMessageStatus::OffsetTooSmall => PullStatus::OffsetIllegal,
+        // Java GetMessageStatus 新增状态（A6b 落地）：OFFSET_FOUND_NULL→纠偏；
+        // NO_MATCHED_LOGIC_QUEUE/MESSAGE_WAS_REMOVING→按无匹配处理
+        GetMessageStatus::OffsetFoundNull => PullStatus::OffsetIllegal,
+        GetMessageStatus::NoMatchedLogicQueue => PullStatus::NoMatchedMsg,
+        GetMessageStatus::MessageWasRemoving => PullStatus::NoMatchedMsg,
     }
 }
