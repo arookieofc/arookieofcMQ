@@ -626,12 +626,13 @@ pub struct RemotingCommand {
 /// Java: `org.apache.rocketmq.remoting.CommandCustomHeader`（4.9.2 tag
 /// `remoting/src/main/java/org/apache/rocketmq/remoting/CommandCustomHeader.java`
 /// 全文仅一个方法 `checkFields()`）+ `RemotingCommand#decodeCommandCustomHeader`
-/// 的填充校验语义（`RemotingCommand.java:238-290` 行）。
+/// 的填充校验语义（`RemotingCommand.java:234-292` 行）。
 ///
 /// 统一解码规则（Rust 侧所有 `from_ext_fields` 一律按此执行，替代 Java 反射填充；
 /// Wave C1 收敛口径）：
 /// 1. 缺键：字段带 `@CFNotNull` → `Err("<field> is null")`。
-///    Java 原文（`RemotingCommand.java:256-260`）同样 throw，但该 throw 落在
+///    Java 原文（`RemotingCommand.java:256-258` 缺键 throw 落 `try` 内被
+///    `catch (Throwable)` 吞掉只打日志、字段留初值（String=null / 数值=0），随后
 ///    `try` 内被 `catch (Throwable)` 吞掉只打日志、字段留初值（String=null /
 ///    数值=0），随后 `checkFields()` 才真正决定成败 —— 多数 header 的
 ///    `checkFields()` 为空实现（如 `SendMessageRequestHeader` /
@@ -643,7 +644,7 @@ pub struct RemotingCommand {
 ///    （Java `field.set` 抛错同样被 catch 吞 + 日志，初值保留；Rust 直接判错，
 ///    上层行为一致）；
 /// 3. 填充完后调 [`CommandCustomHeader::check_fields`]（Java
-///    `objectHeader.checkFields()`，`RemotingCommand.java:286` 行），各 header
+///    `objectHeader.checkFields()`，`RemotingCommand.java:288` 行），各 header
 ///    自带的值校验（如 `EndTransactionRequestHeader` 的 commitOrRollback
 ///    精确相等）。
 ///
