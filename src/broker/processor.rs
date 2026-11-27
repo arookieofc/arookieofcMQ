@@ -234,16 +234,29 @@ pub fn pull_message_processor(
 /// Java: `EndTransactionProcessor#processRequest`（`END_TRANSACTION`=37）。
 ///
 /// 分支矩阵（`fromTransactionCheck × commitOrRollback`，slave 守卫除外——
-/// std-only 单机无 slave 角色）：
-/// - `NOT_TYPE`（任一来源）→ warn `pending status` 后返回 `null`
+/// std-only 单机无 slave 角色；Java 原文第一占位为 channel 远端地址，
+/// std-only 无 channel，以 `producerGroup` 代入，`RequestHeader` 用 Debug 格式，
+/// `remark` 取 `request.remark`（None 记 `"null"`））：
+/// - `fromCheck=true × NOT_TYPE`（未知值经 `checkFields` 已拒收，不可达，
+///   兜底同 NOT 处理）→ warn `Check producer[group] transaction state, but it's`
+///   `pending status.RequestHeader: hdr Remark: remark` 后返回 `null`
 ///   （broker 不动作，等下次回查；此处 oneway 下无响应帧，测试路径返回
 ///   `SUCCESS + remark` 表达“无动作”）；
-/// - `COMMIT` → `commitMessage` 定位半消息 → `checkPrepareMessage` 重校验 →
-///   `endMessageTransaction` 还原 → `sendFinalMessage(putMessage)`；
-///   仅发送 `SUCCESS` 才 `deletePrepareMessage`（op REMOVETAG）；
-/// - `ROLLBACK` → `rollbackMessage` 定位 → `checkPrepareMessage` 通过才
-///   `deletePrepareMessage`；永不写新消息；
-/// - 未知值 → `null`（同 NOT_TYPE 处理）。
+/// - `fromCheck=true × COMMIT` → warn `Check producer[group] transaction state,`
+///   `the producer commit the message.RequestHeader: hdr Remark: remark` 后继续
+///   走 COMMIT 管道（`commitMessage` → `checkPrepareMessage` →
+///   `endMessageTransaction` → `sendFinalMessage(putMessage)`；仅发送 `SUCCESS`
+///   才 `deletePrepareMessage`（op REMOVETAG））；
+/// - `fromCheck=true × ROLLBACK` → warn `Check producer[group] transaction state,`
+///   `the producer rollback the message.RequestHeader: hdr Remark: remark` 后继续
+///   走 ROLLBACK 管道（`rollbackMessage` → 通过校验才 `deletePrepareMessage`；
+///   永不写新消息）；
+/// - `fromCheck=false × NOT_TYPE`（未知值兜底同 NOT 处理）→ warn
+///   `The producer[group] end transaction in sending message,  and it's pending`
+///   `status.RequestHeader: hdr Remark: remark`（`sending message,` 后为两个空格，
+///   与 Java 原文一致）后返回 `null`（同上映射为 `SUCCESS + remark`）；
+/// - `fromCheck=false × COMMIT/ROLLBACK` → 静默走各自管道（无 warn）；
+/// - 未知值 → `null`（同 NOT_TYPE 处理，`checkFields` 后实际不可达）。
 ///
 /// `sendFinalMessage` 的 putMessage 状态映射（195-266 行）：
 /// `PUT_OK/FLUSH_DISK_TIMEOUT/FLUSH_SLAVE_TIMEOUT/SLAVE_NOT_AVAILABLE` →
@@ -274,12 +287,31 @@ pub fn end_transaction_processor(
     // 恒 oneway，见 `oneway_request_gets_no_response_frame`）下本就无回包；
     // 此处返回 SUCCESS + remark 以便调用方可观测，线上传输由 net.rs
     // `cmd.is_oneway()` 抑制（与 Java 线上行为一致）。
-    if tran_value != flag::TRANSACTION_COMMIT_TYPE
-        && tran_value != flag::TRANSACTION_ROLLBACK_TYPE
-    {
+    // Java 的 `log.warn` 一律映射为 `eprintln!`（字符串逐字一致；第一占位
+    // `parseChannelRemoteAddr` 在 std-only 无 channel，以 producerGroup 代入）。
+    let remark_str = request.remark.as_deref().unwrap_or("null");
+    if header.from_transaction_check {
+        if tran_value == flag::TRANSACTION_COMMIT_TYPE {
+            eprintln!("Check producer[{}] transaction state, the producer commit the message.RequestHeader: {:?} Remark: {}", header.producer_group, header, remark_str);
+        } else if tran_value == flag::TRANSACTION_ROLLBACK_TYPE {
+            eprintln!("Check producer[{}] transaction state, the producer rollback the message.RequestHeader: {:?} Remark: {}", header.producer_group, header, remark_str);
+        } else {
+            eprintln!("Check producer[{}] transaction state, but it's pending status.RequestHeader: {:?} Remark: {}", header.producer_group, header, remark_str);
+            let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+            resp.remark = Some("pending status, broker takes no action".to_string());
+            return resp;
+        }
+    } else if tran_value == flag::TRANSACTION_NOT_TYPE {
+        // Java 99-107 行：非 check + NOT → warn（双空格逐字）+ null。
+        eprintln!("The producer[{}] end transaction in sending message,  and it's pending status.RequestHeader: {:?} Remark: {}", header.producer_group, header, remark_str);
         let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
         resp.remark = Some("pending status, broker takes no action".to_string());
         return resp;
+    } else if tran_value == flag::TRANSACTION_ROLLBACK_TYPE {
+        // Java 113-120 行：非 check + ROLLBACK → warn（逗号后单空格，
+        // 无 pending 文案）后落穿走 ROLLBACK 管道；COMMIT（109-111 行）静默落穿。
+        // 未知值 checkFields 已拒收（SYSTEM_ERROR），此处只有三值。
+        eprintln!("The producer[{}] end transaction in sending message, rollback the message.RequestHeader: {:?} Remark: {}", header.producer_group, header, remark_str);
     }
 
     // Java: transactionalMessageService.commitMessage/rollbackMessage(header)

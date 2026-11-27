@@ -61,16 +61,23 @@ impl RemotingServer {
         *self.default_processor.lock().unwrap() = Some(f);
     }
 
-    /// Java: NettyRemotingServer 的 netty eventLoop —— 单线程 accept 循环。
+    /// Java: NettyRemotingServer 的 netty eventLoop —— accept 循环 + 每连接
+    /// 独立线程（`channelActive` 后 pipeline 在 eventLoop 上并发跑请求；
+    /// 此处每连接一线程同步跑读循环，同构并发语义）。
     ///
-    /// 阻塞运行；每连接串行处理请求（Java 版每连接一个 channel pipeline，
-    /// 请求由 processor 线程池处理 —— std-only 版简化为连接内同步）。
-    pub fn run(&self) -> ! {
+    /// 注意：旧实现曾在 accept 循环内同步 `serve_connection`，一个未关闭的
+    /// 长连接会饿死后续所有新连接（事务回查 37 短连即因此被主 client 长连
+    /// 挡住）。std-only 无 eventLoop，此处以线程代之。
+    ///
+    /// 阻塞运行（`-> !`）；调用方须以 `Arc<RemotingServer>` 持有
+    /// （accept 循环与各连接线程共享处理器表）。
+    pub fn run(self: &Arc<Self>) -> ! {
         loop {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
-                    // Java: channelActive → pipeline 就绪；此处直接进入读循环
-                    self.serve_connection(stream);
+                    // Java: channelActive → pipeline 就绪；每连接一线程跑读循环
+                    let this = Arc::clone(self);
+                    std::thread::spawn(move || this.serve_connection(stream));
                 }
                 Err(_) => continue,
             }

@@ -1,0 +1,475 @@
+//! producer 事务侧 —— 1:1 对齐 `org.apache.rocketmq.client.producer` 事务族
+//!
+//! | Rust 项 | Java 对应 |
+//! |---|---|
+//! | `LocalTransactionState` | `LocalTransactionState`（`COMMIT_MESSAGE`/`ROLLBACK_MESSAGE`/`UNKNOW`，拼写沿用原文） |
+//! | `TransactionListener` | `TransactionListener`（`executeLocalTransaction` + `checkLocalTransaction`） |
+//! | `TransactionCheckListener` | `TransactionCheckListener`（deprecated，`checkLocalTransactionState`） |
+//! | `TransactionMQProducer` | `TransactionMQProducer`（监听器槽位 + 1/1/60s/2000 回查池配置） + `DefaultMQProducerImpl` 的事务分支（`initTransactionEnv`/`checkTransactionState`/`processTransactionState`） |
+//!
+//! 调用链（`check()` 之后半段，承接 `broker/check_service.rs` 的 39 帧）：
+//! ```text
+//! Java:  ClientRemotingProcessor.checkTransactionState —selectProducer→
+//!        MQProducerInner.checkTransactionState —checkExecutor→
+//!        deprecated checkListener 优先 else 新 listener（缺省 UNKNOW，异常记 remark）
+//!        → processTransactionState（header 装配 + fromTransactionCheck=true）
+//!        → endTransactionOneway（37，timeout 3000）→ EndTransactionProcessor
+//! 本项目: 同构（`check_transaction_state` 即整体 submit 进 `checkExecutor`；
+//!        `end_sender: Arc<dyn EndTransactionSender>` 为 37 发射口）。
+//! ```
+//!
+//! 范围说明：`sendMessageInTransaction`（半消息发送 + `executeLocalTransaction`
+//! 的调用方）尚未移植——`execute_local_transaction` 只做 trait 形状对齐，
+//! 本文件无调用方；demo 的半消息经 TCP `SEND_MESSAGE` 直发（`TRAN_MSG=true`）。
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::broker::broker2client::msg_uniq_id;
+use crate::client::mq_client_api::EndTransactionSender;
+use crate::common::executor::CallerRunsThreadPool;
+use crate::common::message::{message_const, message_sys_flag, Message, MessageExt};
+use crate::store::transaction::{
+    CheckTransactionStateRequestHeader, EndTransactionRequestHeader,
+};
+
+// ---------------------------------------------------------------------------
+// LocalTransactionState —— 对齐同名枚举（UNKNOW 拼写沿用 Java 原文）
+// ---------------------------------------------------------------------------
+
+/// Java: `LocalTransactionState` —— 本地事务执行/回查结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalTransactionState {
+    /// Java: `COMMIT_MESSAGE`
+    CommitMessage,
+    /// Java: `ROLLBACK_MESSAGE`
+    RollbackMessage,
+    /// Java: `UNKNOW`（原文拼写，非 `UNKNOWN`）
+    Unknow,
+}
+
+// ---------------------------------------------------------------------------
+// TransactionListener / TransactionCheckListener —— 对齐同名接口
+// ---------------------------------------------------------------------------
+
+/// Java: `TransactionListener`（新版回查 API）。
+pub trait TransactionListener: Send + Sync {
+    /// Java: `executeLocalTransaction(Message msg, Object arg)` —— 半消息发送成功后
+    /// 执行本地事务（`sendMessageInTransaction` 未移植，此处仅形状对齐）。
+    fn execute_local_transaction(&self, msg: &Message, arg: Option<&str>)
+        -> LocalTransactionState;
+    /// Java: `checkLocalTransaction(MessageExt msg)` —— 回查本地事务状态。
+    fn check_local_transaction(&self, msg: &MessageExt) -> LocalTransactionState;
+}
+
+/// Java: `TransactionCheckListener`（`@Deprecated`，`checkLocalTransactionState`）。
+/// `check_transaction_state` 内优先于新版 `TransactionListener` 选用。
+pub trait TransactionCheckListener: Send + Sync {
+    /// Java: `checkLocalTransactionState(MessageExt)`。
+    fn check_local_transaction_state(&self, msg: &MessageExt) -> LocalTransactionState;
+}
+
+// ---------------------------------------------------------------------------
+// TransactionMQProducer —— 对齐同名类 + DefaultMQProducerImpl 事务分支
+// ---------------------------------------------------------------------------
+
+/// Java: `TransactionMQProducer` 默认值（`checkThreadPoolMinSize=1` /
+/// `checkThreadPoolMaxSize=1` / `checkRequestHoldMax=2000`；
+/// keepAlive 由 `initTransactionEnv` 的 `1000 * 60` 毫秒给定）。
+const CHECK_THREAD_POOL_MIN_SIZE: usize = 1;
+const CHECK_THREAD_POOL_MAX_SIZE: usize = 1;
+const CHECK_REQUEST_HOLD_MAX: usize = 2000;
+
+/// 共享内核（`check_transaction_state` 把 'static 任务丢进回查池——
+/// 内核以 `Arc` 共享；与 broker 侧 listener 的 `Shared` 同构）。
+struct Inner {
+    /// Java: `defaultMQProducer.getProducerGroup()`
+    producer_group: String,
+    /// Java: `TransactionMQProducer#transactionListener`
+    listener: Mutex<Option<Arc<dyn TransactionListener>>>,
+    /// Java: `TransactionMQProducer#transactionCheckListener`（deprecated）
+    deprecated_listener: Mutex<Option<Arc<dyn TransactionCheckListener>>>,
+    /// Java: `DefaultMQProducerImpl#checkExecutor`（`initTransactionEnv` 装配：
+    /// producer 自带 executor 优先，否则按 1/1/60s/2000 新建）。
+    check_executor: CallerRunsThreadPool,
+    /// Java: `mQClientFactory.getMQClientAPIImpl()` 的 37 发射口
+    /// （`endTransactionOneway` 经此发出；单测注入 Fake）。
+    end_sender: Arc<dyn EndTransactionSender>,
+}
+
+/// Java: `TransactionMQProducer` + `DefaultMQProducerImpl` 的事务分支。
+///
+/// `checkExecutor` 归属说明：Java 侧池子挂在 `DefaultMQProducerImpl` 上、
+/// 配置取自 `TransactionMQProducer`（`initTransactionEnv`）；本项目
+/// `DefaultMQProducer` 为进程内形态无事务分支，池子直接由本类型持有，
+/// 构造参数与 Java 两分支的并集等价（默认 1/1/60s/2000）。
+pub struct TransactionMQProducer {
+    inner: Arc<Inner>,
+}
+
+impl TransactionMQProducer {
+    /// 生产构造（`TcpEndTransactionSender` + 默认 1/1/60s/2000 回查池）。
+    pub fn new(producer_group: &str) -> Self {
+        Self::with_sender(
+            producer_group,
+            Arc::new(crate::client::mq_client_api::TcpEndTransactionSender),
+        )
+    }
+
+    /// 测试构造（注入 `FakeEndTransactionSender`）。
+    pub fn with_sender(
+        producer_group: &str,
+        end_sender: Arc<dyn EndTransactionSender>,
+    ) -> Self {
+        let pool_name = format!("Transaction-check-{}", producer_group);
+        Self {
+            inner: Arc::new(Inner {
+                producer_group: producer_group.to_string(),
+                listener: Mutex::new(None),
+                deprecated_listener: Mutex::new(None),
+                check_executor: CallerRunsThreadPool::new(
+                    CHECK_THREAD_POOL_MIN_SIZE,
+                    CHECK_THREAD_POOL_MAX_SIZE,
+                    Duration::from_secs(60),
+                    CHECK_REQUEST_HOLD_MAX,
+                    &pool_name,
+                ),
+            end_sender,
+            }),
+        }
+    }
+
+    /// Java: `getProducerGroup()`
+    pub fn producer_group(&self) -> String {
+        self.inner.producer_group.clone()
+    }
+
+    /// Java: `setTransactionListener(...)`
+    pub fn set_transaction_listener(&self, listener: Arc<dyn TransactionListener>) {
+        *self.inner.listener.lock().unwrap() = Some(listener);
+    }
+
+    /// Java: `setTransactionCheckListener(...)`（deprecated）
+    pub fn set_transaction_check_listener(
+        &self,
+        listener: Arc<dyn TransactionCheckListener>,
+    ) {
+        *self.inner.deprecated_listener.lock().unwrap() = Some(listener);
+    }
+
+    /// Java: `DefaultMQProducerImpl#checkTransactionState(addr, msg, header)`
+    /// （336-421 行）——把整段逻辑包成 `Runnable` 提交进 `checkExecutor`
+    /// （此处 `submit` 即 `checkExecutor.submit(request)`），随即返回。
+    pub fn check_transaction_state(
+        &self,
+        broker_addr: &str,
+        msg: &MessageExt,
+        header: &CheckTransactionStateRequestHeader,
+    ) {
+        let inner = Arc::clone(&self.inner);
+        let broker_addr = broker_addr.to_string();
+        let message = msg.clone();
+        let check_header = header.clone();
+        // submit 借 receiver，闭包移另一个 clone（避免 E0505 先借后移）。
+        let task_inner = Arc::clone(&inner);
+        let submitter = Arc::clone(&inner);
+        submitter.check_executor.submit(move || {
+            let inner = task_inner;
+            let group = inner.producer_group.clone();
+            // Java 344-345 行：deprecated checkListener() 优先，else 新 listener
+            let deprecated = inner.deprecated_listener.lock().unwrap().clone();
+            let current = inner.listener.lock().unwrap().clone();
+            if deprecated.is_some() || current.is_some() {
+                // Java 347 行：缺省 UNKNOW
+                let mut local_state = LocalTransactionState::Unknow;
+                let mut exception: Option<String> = None;
+                // Java 349-364 行：try { deprecated ? checkLocalTransactionState
+                // : checkLocalTransaction } catch (Throwable e) 记 error + exception。
+                // （`catch_unwind` 对应 `catch (Throwable)`；eprintln! 对应 log.error。）
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(l) = deprecated.as_ref() {
+                        l.check_local_transaction_state(&message)
+                    } else if let Some(l) = current.as_ref() {
+                        eprintln!("Used new check API in transaction message");
+                        l.check_local_transaction(&message)
+                    } else {
+                        eprintln!(
+                            "CheckTransactionState, pick transactionListener by group[{}] failed",
+                            group
+                        );
+                        LocalTransactionState::Unknow
+                    }
+                }));
+                match outcome {
+                    Ok(s) => local_state = s,
+                    Err(_) => {
+                        eprintln!(
+                            "Broker call checkTransactionState, but checkLocalTransactionState exception"
+                        );
+                        exception = Some("check listener panicked".to_string());
+                    }
+                }
+                Self::process_transaction_state(
+                    &inner,
+                    local_state,
+                    &message,
+                    &check_header,
+                    &broker_addr,
+                    exception,
+                );
+            } else {
+                // Java 368-370 行：两监听器皆空
+                eprintln!(
+                    "CheckTransactionState, pick transactionCheckListener by group[{}] failed",
+                    group
+                );
+            }
+        });
+    }
+
+    /// Java: `processTransactionState`（374-419 行）——装配
+    /// `EndTransactionRequestHeader`（commitLogOffset/producerGroup/
+    /// tranStateTableOffset 取自回查头，`fromTransactionCheck=true`；
+    /// msgId = `UNIQ_CLIENT_MESSAGE_ID_KEYIDX` 缺省回落 `getMsgId`，
+    /// 此处 `msg_uniq_id` 同义；transactionId 透传）→ 状态映射
+    /// COMMIT→8 / ROLLBACK→12（warn）/ UNKNOW→NOT（warn）→ remark 组装 →
+    /// `doExecuteEndTransactionHook`（无 hook 基础设施，略去）→
+    /// `endTransactionOneway(brokerAddr, header, remark, 3000)`，
+    /// 异常 `log.error("endTransactionOneway exception", e)`。
+    /// （Java 的 3000ms 超时在 std-only 无对应——`invoke_oneway` 阻塞写出，偏差已注。）
+    fn process_transaction_state(
+        inner: &Arc<Inner>,
+        local_state: LocalTransactionState,
+        message: &MessageExt,
+        check_header: &CheckTransactionStateRequestHeader,
+        broker_addr: &str,
+        exception: Option<String>,
+    ) {
+        // Java: String msgId = message.getUserProperty(UNIQ_CLIENT_MESSAGE_ID_KEYIDX);
+        // if (msgId == null) msgId = message.getMsgId() —— 此处 msg_uniq_id 同义
+        // （UNIQ_KEY 属性优先，缺失回落 create_message_id 合成串）。
+        let msg_id = message
+            .message
+            .properties
+            .get(message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| msg_uniq_id(message));
+        let mut this_header = EndTransactionRequestHeader {
+            commit_log_offset: check_header.commit_log_offset,
+            producer_group: inner.producer_group.clone(),
+            tran_state_table_offset: check_header.tran_state_table_offset,
+            commit_or_rollback: message_sys_flag::TRANSACTION_NOT_TYPE,
+            from_transaction_check: true,
+            msg_id,
+            transaction_id: check_header.transaction_id.clone(),
+        };
+        match local_state {
+            LocalTransactionState::CommitMessage => {
+                this_header.commit_or_rollback = message_sys_flag::TRANSACTION_COMMIT_TYPE;
+            }
+            LocalTransactionState::RollbackMessage => {
+                this_header.commit_or_rollback = message_sys_flag::TRANSACTION_ROLLBACK_TYPE;
+                eprintln!(
+                    "when broker check, client rollback this transaction, {:?}",
+                    this_header
+                );
+            }
+            LocalTransactionState::Unknow => {
+                this_header.commit_or_rollback = message_sys_flag::TRANSACTION_NOT_TYPE;
+                eprintln!(
+                    "when broker check, client does not know this transaction state, {:?}",
+                    this_header
+                );
+            }
+        }
+        let remark = exception.map(|e| format!("checkLocalTransactionState Exception: {}", e));
+        if let Err(e) =
+            inner
+                .end_sender
+                .end_transaction_oneway(broker_addr, &this_header, remark.as_deref())
+        {
+            eprintln!("endTransactionOneway exception {}", e);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::mq_client_api::EndTransactionSender;
+    use crate::common::message::message_const;
+    use crate::remoting::command::{RemotingCommand, RequestCode};
+    use std::collections::HashMap;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    /// 测试 37 发射口（记录 + 可注错）。
+    struct FakeEndSender {
+        sent: Mutex<Vec<(String, RemotingCommand)>>,
+        fail: Mutex<Option<String>>,
+    }
+
+    impl EndTransactionSender for FakeEndSender {
+        fn end_transaction_oneway(
+            &self,
+            broker_addr: &str,
+            header: &EndTransactionRequestHeader,
+            remark: Option<&str>,
+        ) -> Result<(), String> {
+            let mut request =
+                RemotingCommand::create_request(RequestCode::EndTransaction);
+            for (k, v) in header.to_ext_fields() {
+                request.set_ext_field(&k, &v);
+            }
+            request.remark = remark.map(|s| s.to_string());
+            self.sent
+                .lock()
+                .unwrap()
+                .push((broker_addr.to_string(), request));
+            if let Some(e) = self.fail.lock().unwrap().clone() {
+                return Err(e);
+            }
+            Ok(())
+        }
+    }
+
+    struct CommitListener;
+    impl TransactionListener for CommitListener {
+        fn execute_local_transaction(
+            &self,
+            _msg: &Message,
+            _arg: Option<&str>,
+        ) -> LocalTransactionState {
+            LocalTransactionState::CommitMessage
+        }
+        fn check_local_transaction(&self, _msg: &MessageExt) -> LocalTransactionState {
+            LocalTransactionState::CommitMessage
+        }
+    }
+
+    struct RollbackListener;
+    impl TransactionCheckListener for RollbackListener {
+        fn check_local_transaction_state(
+            &self,
+            _msg: &MessageExt,
+        ) -> LocalTransactionState {
+            LocalTransactionState::RollbackMessage
+        }
+    }
+
+    fn test_producer(
+        sender: Arc<FakeEndSender>,
+    ) -> (TransactionMQProducer, Arc<FakeEndSender>) {
+        let p = TransactionMQProducer::with_sender("PID_TXN", sender.clone());
+        (p, sender)
+    }
+
+    fn check_msg() -> (MessageExt, CheckTransactionStateRequestHeader) {
+        let host = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut msg = MessageExt::new("RMQ_SYS_TRANS_HALF_TOPIC", b"half".to_vec(), host);
+        msg.queue_offset = 3;
+        msg.commit_log_offset = 7788;
+        let mut props = HashMap::new();
+        props.insert(
+            message_const::PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX.to_string(),
+            "TX-U-9".to_string(),
+        );
+        props.insert(
+            message_const::PROPERTY_PRODUCER_GROUP.to_string(),
+            "PID_TXN".to_string(),
+        );
+        msg.message.properties = props;
+        let header =
+            CheckTransactionStateRequestHeader::new(3, 7788, "TX-U-9", "TX-U-9", "OFF-9");
+        (msg, header)
+    }
+
+    fn wait_for(cond: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !cond() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "等待回查任务执行超时"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 新版 listener：COMMIT → 37 头（fromTransactionCheck=true, commitOrRollback=8，
+    /// group/tranOffset/commitOffset/msgId/transactionId 逐一对齐）。
+    #[test]
+    fn new_listener_commit_assembles_end_header() {
+        let sender = Arc::new(FakeEndSender {
+            sent: Mutex::new(Vec::new()),
+            fail: Mutex::new(None),
+        });
+        let (p, sender) = test_producer(sender);
+        p.set_transaction_listener(Arc::new(CommitListener));
+        let (msg, header) = check_msg();
+        p.check_transaction_state("127.0.0.1:10911", &msg, &header);
+        wait_for(|| !sender.sent.lock().unwrap().is_empty());
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "127.0.0.1:10911");
+        let req = &sent[0].1;
+        assert_eq!(req.code, RequestCode::EndTransaction as i32);
+        assert_eq!(req.get_ext_field("producerGroup"), Some("PID_TXN"));
+        assert_eq!(req.get_ext_field("tranStateTableOffset"), Some("3"));
+        assert_eq!(req.get_ext_field("commitLogOffset"), Some("7788"));
+        assert_eq!(req.get_ext_field("commitOrRollback"), Some("8"));
+        assert_eq!(req.get_ext_field("fromTransactionCheck"), Some("true"));
+        assert_eq!(req.get_ext_field("msgId"), Some("TX-U-9"));
+        assert_eq!(req.get_ext_field("transactionId"), Some("TX-U-9"));
+        assert!(req.remark.is_none());
+    }
+
+    /// deprecated 优先于新版：同时设置时走 ROLLBACK（12）。
+    #[test]
+    fn deprecated_listener_wins_over_new() {
+        let sender = Arc::new(FakeEndSender {
+            sent: Mutex::new(Vec::new()),
+            fail: Mutex::new(None),
+        });
+        let (p, sender) = test_producer(sender);
+        p.set_transaction_listener(Arc::new(CommitListener));
+        p.set_transaction_check_listener(Arc::new(RollbackListener));
+        let (msg, header) = check_msg();
+        p.check_transaction_state("127.0.0.1:10911", &msg, &header);
+        wait_for(|| !sender.sent.lock().unwrap().is_empty());
+        let sent = sender.sent.lock().unwrap();
+        assert_eq!(
+            sent[0].1.get_ext_field("commitOrRollback"),
+            Some("12"),
+            "deprecated 监听器须优先"
+        );
+    }
+
+    /// 双空监听器：warn + 不发射（Java 368-370 行）。
+    #[test]
+    fn no_listener_sends_nothing() {
+        let sender = Arc::new(FakeEndSender {
+            sent: Mutex::new(Vec::new()),
+            fail: Mutex::new(None),
+        });
+        let (p, sender) = test_producer(sender);
+        let (msg, header) = check_msg();
+        p.check_transaction_state("127.0.0.1:10911", &msg, &header);
+        // 异步无发射：短睡后仍为空（有发射则必已落记录）
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sender.sent.lock().unwrap().is_empty());
+    }
+
+    /// 37 发射失败被吞（Java catch → log.error）：任务内消化，不炸。
+    #[test]
+    fn end_send_failure_is_swallowed() {
+        let sender = Arc::new(FakeEndSender {
+            sent: Mutex::new(Vec::new()),
+            fail: Mutex::new(Some("refused".to_string())),
+        });
+        let (p, sender) = test_producer(sender);
+        p.set_transaction_listener(Arc::new(CommitListener));
+        let (msg, header) = check_msg();
+        p.check_transaction_state("127.0.0.1:10911", &msg, &header);
+        wait_for(|| !sender.sent.lock().unwrap().is_empty());
+    }
+}

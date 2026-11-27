@@ -37,6 +37,27 @@ use arookieofcMQ::remoting::net::{RemotingClient, RemotingServer};
 use arookieofcMQ::store::commit_log::MessageStoreConfig;
 use arookieofcMQ::store::default_message_store::DefaultMessageStore;
 
+/// 演示用事务监听器：本地事务恒提交
+/// （Java: TransactionListener 回查恒返回 COMMIT_MESSAGE 的演示写法）。
+struct DemoCommitListener;
+
+impl arookieofcMQ::client::transaction::TransactionListener for DemoCommitListener {
+    fn execute_local_transaction(
+        &self,
+        _msg: &arookieofcMQ::common::message::Message,
+        _arg: Option<&str>,
+    ) -> arookieofcMQ::client::transaction::LocalTransactionState {
+        arookieofcMQ::client::transaction::LocalTransactionState::CommitMessage
+    }
+
+    fn check_local_transaction(
+        &self,
+        _msg: &arookieofcMQ::common::message::MessageExt,
+    ) -> arookieofcMQ::client::transaction::LocalTransactionState {
+        arookieofcMQ::client::transaction::LocalTransactionState::CommitMessage
+    }
+}
+
 fn main() {
     println!("🚀 arookieofcMQ —— 三角色全链路演示（namesrv + broker + client）\n");
 
@@ -385,6 +406,77 @@ fn main() {
     println!(
         "✅ 到期自动投递 → TopicTest/queueId=1 可拉取 msgCount=1（REAL_TOPIC/REAL_QID 还原）",
     );
+
+    // ---- 事务消息端到端（Java: sendMessageInTransaction → TransactionalMessageCheckService
+    //      → ClientRemotingProcessor.checkTransactionState → endTransactionOneway →
+    //      EndTransactionProcessor；demo 把 60s 定时 + 免疫期压缩为直调 check(0, …)）----
+    println!("\n=== 事务消息：半消息发送 → 回查 → 提交 → 拉取 ===");
+    // client 侧 39 监听（Java: NettyRemotingClient 注册 ClientRemotingProcessor）
+    let client_39 = RemotingServer::bind("127.0.0.1:0").expect("client 回查端口绑定失败");
+    let client_39_addr = client_39
+        .local_addr()
+        .expect("取 client 回查地址失败")
+        .to_string();
+    let client_39 = Arc::new(client_39);
+    let txn_producer = Arc::new(
+        arookieofcMQ::client::transaction::TransactionMQProducer::new("PID_TXN"),
+    );
+    txn_producer.set_transaction_listener(Arc::new(DemoCommitListener));
+    let check_proc = Arc::new(
+        arookieofcMQ::client::client_remoting::ClientRemotingProcessor::new("127.0.0.1:10911"),
+    );
+    check_proc.register_producer(txn_producer);
+    {
+        let p = check_proc.clone();
+        client_39.register_processor(RequestCode::CheckTransactionState, p.as_processor());
+    }
+    let srv_39 = client_39.clone();
+    std::thread::spawn(move || srv_39.run());
+    // broker 侧回查链（Java: BrokerController.getProducerManager /
+    // getTransactionalMessageService，通道以 client 回查地址注册）
+    let demo_pm = Arc::new(arookieofcMQ::broker::client_manager::ProducerManager::new());
+    demo_pm.register_producer("PID_TXN", &client_39_addr);
+    let demo_svc = Arc::new(
+        arookieofcMQ::store::transaction::TransactionalMessageService::new(
+            ctx.message_store.clone(),
+            "broker-a",
+        ),
+    );
+    let demo_listener =
+        arookieofcMQ::broker::check_service::TransactionalMessageCheckListener::new(
+            demo_pm,
+            demo_svc.clone(),
+        );
+    // 半消息发送（Java: DefaultMQProducer.sendMessageInTransaction 的 send 半段；
+    // TRAN_MSG=true 触发 prepare 落半队列，PGROUP 由 producerGroup 请求字段注入）
+    let mut half_req = RemotingCommand::create_request(RequestCode::SendMessage);
+    half_req.set_ext_field("topic", "TopicTxTest");
+    half_req.set_ext_field("queueId", "0");
+    half_req.set_ext_field("producerGroup", "PID_TXN");
+    half_req.set_ext_field("sysFlag", "0");
+    half_req.set_ext_field(
+        "properties",
+        "TRAN_MSG\u{0001}true\u{0002}UNIQ_CLIENT_MESSAGE_ID_KEYIDX\u{0001}TX-DEMO-1",
+    );
+    half_req.body = Some(b"txn-hello".to_vec());
+    let half_resp = client.invoke_sync(half_req).expect("半消息发送失败");
+    assert_eq!(half_resp.code, ResponseCode::Success as i32);
+    println!("📨 半消息 SUCCESS（已入 RMQ_SYS_TRANS_HALF_TOPIC）");
+    // 免疫期外 → 回查（Java: TransactionalMessageCheckService.onWaitEnd 取
+    // transactionTimeOut/transactionCheckMax；timeout=0 + born 已过 100ms ⇒ 触发回查）
+    std::thread::sleep(Duration::from_millis(100));
+    demo_svc.check(0, 15, &demo_listener);
+    // 异步链：broker 回查线程池 → client 回查池 → 37 oneway → broker 提交管道
+    std::thread::sleep(Duration::from_millis(2000));
+    // 提交后原 topic 可拉（Java: endMessageTransaction 还原 REAL_TOPIC/REAL_QID）
+    let mut tx_pull = RemotingCommand::create_request(RequestCode::PullMessage);
+    tx_pull.set_ext_field("topic", "TopicTxTest");
+    tx_pull.set_ext_field("queueId", "0");
+    tx_pull.set_ext_field("queueOffset", "0");
+    let tx_resp = client.invoke_sync(tx_pull).expect("事务消息拉取失败");
+    assert_eq!(tx_resp.code, ResponseCode::Success as i32);
+    assert_eq!(tx_resp.get_ext_field("msgCount"), Some("1"));
+    println!("✅ 回查提交 → TopicTxTest/queueId=0 可拉取 msgCount=1");
 
     // ---- 清理（Java: shutdown 钩子; 服务器线程因 accept 循环不返回, 进程直接退出）----
     let _ = std::fs::remove_dir_all(store_dir);

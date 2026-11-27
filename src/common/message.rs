@@ -202,6 +202,31 @@ impl MessageExt {
             transaction_id: None,
         }
     }
+
+    /// Java: `DefaultMQPushConsumerImpl#pullCallback` 的 PullResult 还原与
+    /// `EndTransactionProcessor#checkTransactionState` 的半消息还原的同构抽取 ——
+    /// 均是 `MessageDecoder#decode` 出 `DecodedMessage` 后逐字段回填 `MessageExt`；
+    /// `transactionId` 为 `Message#setTransactionId` 内存字段，从不进 CommitLog，
+    /// 此处恒为 `None`，由调用方回填。
+    pub fn from_decoded(dm: &DecodedMessage) -> Self {
+        let mut message = Message::new(&dm.topic, None, None, dm.body.clone());
+        message.properties = dm.properties.clone();
+        message.flag = dm.flag;
+        Self {
+            message,
+            queue_id: dm.queue_id,
+            queue_offset: dm.queue_offset,
+            commit_log_offset: dm.physical_offset,
+            sys_flag: dm.sys_flag,
+            born_timestamp: dm.born_timestamp,
+            born_host: dm.born_host,
+            store_timestamp: dm.store_timestamp,
+            store_host: dm.store_host,
+            reconsume_times: dm.reconsume_times,
+            prepared_transaction_offset: dm.prepared_transaction_offset,
+            transaction_id: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -651,5 +676,52 @@ mod tests {
         let decoded = MessageDecoder::decode(&bytes).expect("decode failed");
         assert!(decoded.body.is_empty());
         assert_eq!(decoded.topic, "T");
+    }
+
+    #[test]
+    fn from_decoded_roundtrip() {
+        let born = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 2), 8080);
+        let store = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 3), 10911);
+        let mut ext = MessageExt::new("TopicTest", b"hello from_decoded".to_vec(), born);
+        ext.message.flag = 7;
+        ext.message.set_property("TAGS", "TagA");
+        ext.message
+            .set_property(message_const::PROPERTY_UNIQ_KEY, "ID123");
+        ext.queue_id = 3;
+        ext.queue_offset = 42;
+        ext.commit_log_offset = 1024;
+        ext.sys_flag = 4;
+        ext.born_timestamp = 1_700_000_000_100;
+        ext.store_timestamp = 1_700_000_000_123;
+        ext.store_host = store;
+        ext.reconsume_times = 2;
+        ext.prepared_transaction_offset = 512;
+        ext.transaction_id = Some("tx-1".to_string());
+
+        let inner = MessageExtBrokerInner::from_ext(ext.clone());
+        let bytes = MessageDecoder::encode(&inner);
+        let dm = MessageDecoder::decode(&bytes).expect("decode failed");
+        let restored = MessageExt::from_decoded(&dm);
+
+        assert_eq!(restored.message.topic, ext.message.topic);
+        assert_eq!(restored.message.body, ext.message.body);
+        assert_eq!(restored.message.properties, dm.properties);
+        assert_eq!(restored.message.properties, ext.message.properties);
+        assert_eq!(restored.message.flag, ext.message.flag);
+        assert_eq!(restored.queue_id, ext.queue_id);
+        assert_eq!(restored.queue_offset, ext.queue_offset);
+        assert_eq!(restored.commit_log_offset, dm.physical_offset);
+        assert_eq!(restored.commit_log_offset, ext.commit_log_offset);
+        assert_eq!(restored.sys_flag, ext.sys_flag);
+        assert_eq!(restored.born_timestamp, ext.born_timestamp);
+        assert_eq!(restored.born_host, ext.born_host);
+        assert_eq!(restored.store_timestamp, ext.store_timestamp);
+        assert_eq!(restored.store_host, ext.store_host);
+        assert_eq!(restored.reconsume_times, ext.reconsume_times);
+        assert_eq!(
+            restored.prepared_transaction_offset,
+            ext.prepared_transaction_offset
+        );
+        assert_eq!(restored.transaction_id, None);
     }
 }
