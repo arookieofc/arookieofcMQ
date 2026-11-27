@@ -44,8 +44,7 @@
 //! 原文，待复核（见剩余缺口注）。
 
 use crate::broker::client_manager::{
-    ConsumerManager, ConsumerOffsetManager, NotifySender, SubscriptionGroupManager,
-    TopicConfigManager,
+    ConsumerManager, ConsumerOffsetManager, NotifySender, TopicConfigManager,
 };
 use crate::client::client_remoting::{
     decode_get_consumer_status_body, encode_reset_offset_body, ResetOffsetBody,
@@ -54,7 +53,6 @@ use crate::client::rebalance::MessageQueue;
 use crate::common::message::{MessageDecoder, MessageExt, MessageExtBrokerInner};
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 use crate::remoting::net::RemotingClient;
-use crate::store::commit_log::BrokerRole;
 use crate::store::default_message_store::DefaultMessageStore;
 use crate::store::transaction::CheckTransactionStateRequestHeader;
 
@@ -280,29 +278,6 @@ pub trait BrokerClientDeps {
     /// `getChannelInfoTable()`（179-181 行）——组快照；空表（含组未知）调用方按
     /// Java 201-210 行 `CONSUMER_NOT_ONLINE` / 242-248 行 `SYSTEM_ERROR` 处理。
     fn consumer_channels(&self, group: &str) -> Vec<BrokerConsumerChannel>;
-    // --- Wave B6：服务端重置分支（`AdminBrokerProcessor#resetOffsetInner`，上游
-    // master `AdminBrokerProcessor.java:2031-2114`；4.9.2 tag 无此分支）所需状态 ---
-    /// Java: `brokerController.getBrokerConfig().isUseServerSideResetOffset()`
-    ///（上游 master `BrokerConfig.java:331`，默认 true）——222 分支选择器。
-    fn use_server_side_reset_offset(&self) -> bool;
-    /// Java: `brokerController.getMessageStoreConfig().getBrokerRole() == SLAVE`
-    ///（`resetOffsetInner` 2034 行门）——slave 拒绝重置。
-    fn is_slave(&self) -> bool;
-    /// Java: `topicConfigManager.selectTopicConfig(topic)` 命中时取
-    /// `getReadQueueNums`（`resetOffsetInner` 2074 行全队列扇出用）；
-    /// `None` 表无此 topic。
-    fn read_queue_nums(&self, topic: &str) -> Option<i32>;
-    /// Java: `subscriptionGroupManager.containsSubscriptionGroup(group)`
-    ///（上游 master `SubscriptionGroupManager.java:375-381`，空串回 false）——
-    /// `resetOffsetInner` 2051 行组存在门。
-    fn subscription_group_exists(&self, group: &str) -> bool;
-    /// Java: `messageStore.getMinOffsetInQueue(topic, queueId)`
-    ///（`resetOffsetInner` 2061 行直接位点模式下限用）。
-    fn min_offset_in_queue(&self, topic: &str, queue_id: i32) -> i64;
-    /// Java: `consumerOffsetManager.assignResetOffset(topic, group, queueId, offset)`
-    ///（上游 master `ConsumerOffsetManager.java:428-444`；`resetOffsetInner`
-    /// 2092-2095 行逐条目落位）。
-    fn assign_reset_offset(&self, topic: &str, group: &str, queue_id: i32, offset: i64);
 }
 
 /// [`BrokerClientDeps`] 的生产实现：由既有管理器装配（只读复用，不改其逻辑）。
@@ -322,12 +297,6 @@ pub struct BrokerClientStore {
     pub consumers: std::sync::Arc<ConsumerManager>,
     /// Java: `BrokerController#getMessageStore`
     pub message_store: std::sync::Arc<DefaultMessageStore>,
-    /// Java: `BrokerController#getSubscriptionGroupManager`（Wave B6 新增，
-    /// 服务端重置 2051 行组存在门用；既有构造点无（本树内零构造），故直接加字段）
-    pub subscription_groups: std::sync::Arc<SubscriptionGroupManager>,
-    /// Java: `BrokerConfig#isUseServerSideResetOffset`（上游 master 默认 true；
-    /// 本树无 BrokerConfig 结构体，以字段承载，默认装配应填 true）
-    pub use_server_side_reset_offset: bool,
 }
 
 impl BrokerClientDeps for BrokerClientStore {
@@ -367,39 +336,6 @@ impl BrokerClientDeps for BrokerClientStore {
                 })
             })
             .collect()
-    }
-
-    fn use_server_side_reset_offset(&self) -> bool {
-        self.use_server_side_reset_offset
-    }
-
-    fn is_slave(&self) -> bool {
-        self.message_store.config.broker_role == BrokerRole::Slave
-    }
-
-    fn read_queue_nums(&self, topic: &str) -> Option<i32> {
-        self.topic_configs
-            .select_topic_config(topic)
-            .map(|c| c.read_queue_nums)
-    }
-
-    fn subscription_group_exists(&self, group: &str) -> bool {
-        // Java `containsSubscriptionGroup`（空串回 false）此处经既有查找拼出同语义，
-        // 不为单行 mirror 另开管理器方法（`client_manager.rs` 零改动，见偏差注）。
-        !group.is_empty()
-            && self
-                .subscription_groups
-                .find_subscription_group_config(group)
-                .is_some()
-    }
-
-    fn min_offset_in_queue(&self, topic: &str, queue_id: i32) -> i64 {
-        self.message_store.get_min_offset_in_queue(topic, queue_id)
-    }
-
-    fn assign_reset_offset(&self, topic: &str, group: &str, queue_id: i32, offset: i64) {
-        self.consumer_offsets
-            .assign_reset_offset(topic, group, queue_id, offset)
     }
 }
 
@@ -1104,26 +1040,6 @@ mod tests {
         }
         fn consumer_channels(&self, _group: &str) -> Vec<BrokerConsumerChannel> {
             self.channels.clone()
-        }
-        // Wave B6 新增口：本 fake 只走客户端扇出分支（`reset_offset_ex` /
-        // `get_consume_status`），服务端分支由 `admin_processor` 自带 fake 覆盖；
-        // 此处给不干扰旧断言的默认值。
-        fn use_server_side_reset_offset(&self) -> bool {
-            false
-        }
-        fn is_slave(&self) -> bool {
-            false
-        }
-        fn read_queue_nums(&self, _topic: &str) -> Option<i32> {
-            self.write_queues
-        }
-        fn subscription_group_exists(&self, _group: &str) -> bool {
-            true
-        }
-        fn min_offset_in_queue(&self, _topic: &str, _queue_id: i32) -> i64 {
-            0
-        }
-        fn assign_reset_offset(&self, _topic: &str, _group: &str, _queue_id: i32, _offset: i64) {
         }
     }
 

@@ -1904,25 +1904,6 @@ impl ConsumerOffsetManager {
             .unwrap_or(-1)
     }
 
-    /// Java: `assignResetOffset(topic, group, queueId, offset)`（上游 master
-    /// `ConsumerOffsetManager.java:428-444`；4.9.2 tag 无此方法，属服务端重置分支新增）——
-    /// 非法入参（空 topic/group、`queueId < 0`、`offset < 0`）记 warn 后直接返回；
-    /// 否则 `offsetTable` 缺表建表后覆写（`computeIfAbsent + put` 等价）。
-    /// 偏差：上游同时写 `resetOffsetTable`（本树 4.9.2 基线无该表，不建；
-    /// 仅写 `offsetTable`，后续 `queryOffset` 可见新值）。
-    pub fn assign_reset_offset(&self, topic: &str, group: &str, queue_id: i32, offset: i64) {
-        if topic.is_empty() || group.is_empty() || queue_id < 0 || offset < 0 {
-            eprintln!(
-                "Illegal arguments when assigning reset offset. Topic={}, group={}, queueId={}, offset={}",
-                topic, group, queue_id, offset
-            );
-            return;
-        }
-        let key = Self::offset_key(topic, group);
-        let mut table = self.offset_table.lock().unwrap();
-        table.entry(key).or_default().insert(queue_id, offset);
-    }
-
     /// Java: `queryOffset(group, topic)`（222-226 行）—— 整组 queue→offset 克隆；
     /// 无记录 `None`（Java 返回 null）。
     pub fn query_offset_map(&self, group: &str, topic: &str) -> Option<HashMap<i32, i64>> {
