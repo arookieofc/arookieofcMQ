@@ -15,7 +15,8 @@
 use crate::client::consumer::PullResult;
 use crate::client::producer::{SendResult, SendStatus};
 use crate::client::rebalance::MessageQueue;
-use crate::common::message::MessageExt;
+use crate::common::message::{MessageExt, decode_properties, message_const};
+use crate::common::mix_all;
 use crate::namesrv::route::{TopicList, TopicRouteData};
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 use crate::remoting::net::{InvokeCallback, InvokeError, RemotingClient};
@@ -25,6 +26,45 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Instant;
+
+/// Java: `MQClientAPIImpl#sendMessage` L440-475 行 isReply 判定
+///（GitHub release-4.9.2 原文）：`msg.getProperty(MSG_TYPE)` 等于
+/// `MixAll.REPLY_MESSAGE_FLAG`（"reply"，`MixAll.java:80`）。
+fn is_reply_message(properties: &str) -> bool {
+    if properties.is_empty() {
+        return false;
+    }
+    decode_properties(properties.as_bytes())
+        .get(message_const::PROPERTY_MESSAGE_TYPE)
+        .map(|v| v == mix_all::REPLY_MESSAGE_FLAG)
+        .unwrap_or(false)
+}
+
+/// Java: `SendMessageRequestHeaderV2` 的本仓最小可用形态
+///（`SendMessageRequestHeaderV2.java:57-72 createSendMessageRequestHeaderV2`，
+/// GitHub release-4.9.2 原文）：a→producerGroup b→topic e→queueId f→sysFlag
+/// g→bornTimestamp h→flag i→properties。本请求实际携带的 7 字段按
+/// `broker::processor::parse_send_header` 的长短名映射逐一对照
+///（`SendMessageRequestHeaderV2.java` 全量含 c/d/j/k/l/m，此处缺省——缺口已注，
+/// broker 侧 `header_field` 长短名回退读取，缺省走默认值）。
+fn build_send_reply_request_v2(
+    topic: &str,
+    queue_id: i32,
+    body: &[u8],
+    properties: &str,
+    flag: i32,
+) -> RemotingCommand {
+    let mut request = RemotingCommand::create_request(RequestCode::SendReplyMessageV2);
+    request.set_ext_field("a", "default-producer");
+    request.set_ext_field("b", topic);
+    request.set_ext_field("e", &queue_id.to_string());
+    request.set_ext_field("f", "0");
+    request.set_ext_field("g", "0");
+    request.set_ext_field("h", &flag.to_string());
+    request.set_ext_field("i", properties);
+    request.body = Some(body.to_vec());
+    request
+}
 
 /// Java: MQClientAPIImpl —— 顶层唯一的 remoting 封装器。
 ///
@@ -123,8 +163,18 @@ impl MQClientAPIImpl {
     /// SYNC/ASYNC/ONEWAY 共用的请求装配（Java 外层 `sendMessage` 436-469 行：
     /// 组 `SendMessageRequestHeader` + `request.setBody(msg.getBody())`）。
     ///
+    /// isReply 分支（Java `MQClientAPIImpl#sendMessage` L440-475 行，
+    /// GitHub release-4.9.2 原文，本地无该文件）：`MSG_TYPE == "reply"`
+    ///（`MixAll.REPLY_MESSAGE_FLAG`）时 code 切 324/325；`sendSmartMsg`
+    ///（broker 版本 ≥ V4_7_0）时用 V2 短字段头 325，否则 324 长字段头。
     /// 此处为 std-only 简化头：producerGroup 取固定值（Java 由 producer 传入），
     /// sysFlag/bornTimestamp 取 0（压缩/事务标记位尚未移植）。
+    ///
+    /// 偏差：`sendSmartMsg` 的版本协商无对应（std-only 无 broker 版本表），
+    /// 回执一律走 325 + V2 短字段（broker 侧 324/325 同路径解析，见
+    /// `broker::processor::send_message_processor`）；V2 头为本仓最小可用头
+    /// （仅覆写本请求实际携带的 7 个字段 a/b/e/f/g/h/i，其余短字段缺省，
+    /// `SendMessageRequestHeaderV2.java:57-72` 全量映射尚未移植——缺口已注）。
     fn build_send_request(
         topic: &str,
         queue_id: i32,
@@ -132,6 +182,9 @@ impl MQClientAPIImpl {
         properties: &str,
         flag: i32,
     ) -> RemotingCommand {
+        if is_reply_message(properties) {
+            return build_send_reply_request_v2(topic, queue_id, body, properties, flag);
+        }
         let mut request = RemotingCommand::create_request(RequestCode::SendMessage);
         request.set_ext_field("producerGroup", "default-producer");
         request.set_ext_field("topic", topic);
@@ -1876,6 +1929,44 @@ mod tests {    use super::*;
     /// （Java: TopicList.decode；namesrv 侧 TopicList.encode JSON）。
     fn parse_topic_list_body(body: &[u8]) -> Vec<String> {
         TopicList::decode(body).map(|l| l.topic_list).unwrap_or_default()
+    }
+
+    /// isReply 切码：`MSG_TYPE=reply` → 325 + V2 短字段头；
+    /// 普通消息 → 10 + 长字段头（`MQClientAPIImpl#sendMessage` L440-475）。
+    #[test]
+    fn send_request_code_switches_on_reply_flag() {
+        use crate::common::message::encode_properties;
+        use std::collections::HashMap;
+        // 普通消息：code 10，长字段头
+        let plain = MQClientAPIImpl::build_send_request("T", 0, b"b", "", 0);
+        assert_eq!(plain.code, RequestCode::SendMessage as i32);
+        assert_eq!(plain.get_ext_field("topic"), Some("T"));
+        // 回执消息：code 325，短字段头 a/b/e/f/g/h/i
+        let mut props = HashMap::new();
+        props.insert(
+            message_const::PROPERTY_MESSAGE_TYPE.to_string(),
+            mix_all::REPLY_MESSAGE_FLAG.to_string(),
+        );
+        let enc = String::from_utf8(encode_properties(&props)).unwrap();
+        let reply = MQClientAPIImpl::build_send_request("RT", 3, b"rb", &enc, 7);
+        assert_eq!(reply.code, RequestCode::SendReplyMessageV2 as i32);
+        assert_eq!(reply.get_ext_field("a"), Some("default-producer"));
+        assert_eq!(reply.get_ext_field("b"), Some("RT"));
+        assert_eq!(reply.get_ext_field("e"), Some("3"));
+        assert_eq!(reply.get_ext_field("f"), Some("0"));
+        assert_eq!(reply.get_ext_field("g"), Some("0"));
+        assert_eq!(reply.get_ext_field("h"), Some("7"));
+        assert_eq!(reply.get_ext_field("i"), Some(enc.as_str()));
+        assert_eq!(reply.body, Some(b"rb".to_vec()));
+        // 其他 MSG_TYPE 取值不切码
+        let mut other = HashMap::new();
+        other.insert(
+            message_const::PROPERTY_MESSAGE_TYPE.to_string(),
+            "normal".to_string(),
+        );
+        let enc2 = String::from_utf8(encode_properties(&other)).unwrap();
+        let normal = MQClientAPIImpl::build_send_request("T", 0, b"b", &enc2, 0);
+        assert_eq!(normal.code, RequestCode::SendMessage as i32);
     }
 
     /// 37 回环：TcpEndTransactionSender 发出的 oneway 帧 code/extFields/remark

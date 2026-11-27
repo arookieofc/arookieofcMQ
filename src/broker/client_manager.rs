@@ -41,8 +41,9 @@ const CID_ONSAPI_PERMISSION_GROUP: &str = "CID_ONSAPI_PERMISSION";
 const CID_ONSAPI_OWNER_GROUP: &str = "CID_ONSAPI_OWNER";
 /// Java: `MixAll.CID_ONSAPI_PULL_GROUP`（MixAll.java:70）
 const CID_ONSAPI_PULL_GROUP: &str = "CID_ONSAPI_PULL";
-/// Java: `MixAll.REPLY_TOPIC_POSTFIX`（MixAll.java:79）
-const REPLY_TOPIC_POSTFIX: &str = "REPLY_TOPIC";
+/// Java: `MixAll.REPLY_TOPIC_POSTFIX` 已收敛至 `crate::common::mix_all`
+///（`mix_all.rs`），此处不再重复定义，直接引用（request-reply 收敛）。
+pub(crate) use crate::common::mix_all::REPLY_TOPIC_POSTFIX;
 
 /// Java: `TopicSysFlag.FLAG_UNIT_SUB`（`org.apache.rocketmq.common.sysflag.TopicSysFlag`）。
 /// `TopicSysFlag.java` 不在参考快照内；取值 `0x1 << 1` 与

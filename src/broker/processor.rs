@@ -1,6 +1,10 @@
 //! processor 包 —— 1:1 对齐 `org.apache.rocketmq.broker.processor`
 //!
 //! - `SendMessageProcessor` ↔ `SendMessageProcessor#sendMessage`
+//! - 324 SEND_REPLY_MESSAGE / 325 SEND_REPLY_MESSAGE_V2 → 复用 send 路径落盘，
+//!   成功后经 326 PUSH_REPLY_MESSAGE_TO_CLIENT 推回（`ReplyMessageProcessor#
+//!   requestReplyMessage` 的 channel-less 等价，见 `push_reply_message` /
+//!   `set_reply_push_hook`）
 //! - `PullMessageProcessor` ↔ `PullMessageProcessor#processRequest`
 //! - `QueryMessageProcessor` ↔ `QueryMessageProcessor#processRequest`
 //!   （`QUERY_MESSAGE`=12→queryMessage，`VIEW_MESSAGE_BY_ID`=33→viewMessageById）
@@ -149,6 +153,23 @@ static START_ACCEPT_SEND_REQUEST_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
 /// `this.random.nextInt(writeQueueNums)`；std-only 用 xorshift64* 自举，
 /// 值域分布等价、字节序列不必与 JDK Random 一致，见 deviations）。
 static SEND_RANDOM_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+/// 回执推送钩子 —— Java `ReplyMessageProcessor#requestReplyMessage` 落盘成功后，
+/// 按 `PROPERTY_REPLY_TO_CLIENT` 找 producer channel、经 326
+///（`PUSH_REPLY_MESSAGE_TO_CLIENT` + `ReplyMessageRequestHeader`）推回请求方 client
+///（`ReplyMessageProcessor.java`，GitHub release-4.9.2 原文，本地无该文件）。
+/// 本项目 channel-less in-process：324/325 落盘成功后若已注册钩子，以 326
+/// `RemotingCommand` 交付钩子（宿主转交 `ClientRemotingProcessor#
+/// receive_reply_message` 即完成 future 唤醒）；未注册 → 仅落盘（偏差已注）。
+static REPLY_PUSH_HOOK: Mutex<Option<Arc<dyn Fn(RemotingCommand) + Send + Sync>>> =
+    Mutex::new(None);
+
+/// 注册/注销 326 回执推送钩子（`None` = 注销；`reset_send_state_for_test` 随
+/// 其它全局发送态一并清零）。测试串行（`--test-threads=1`），非测试宿主应在
+/// 进程启动时注册一次常驻钩子。
+pub fn set_reply_push_hook(hook: Option<Arc<dyn Fn(RemotingCommand) + Send + Sync>>) {
+    *REPLY_PUSH_HOOK.lock().unwrap() = hook;
+}
 
 /// broker 角色 —— 对齐 `MessageStoreConfig#brokerRole`
 /// （MessageStoreConfig.java:130 行，默认 `ASYNC_MASTER`）。
@@ -938,6 +959,8 @@ pub fn send_message_processor(
     // Java: asyncProcessRequest 91-106 行按 code 分发：
     // 36 → asyncConsumerSendMsgBack；320/批量标志 → asyncSendBatchMessage；
     // 其余（含 310，短字段先归一为 V1）→ asyncSendMessage。
+    // 324 SEND_REPLY_MESSAGE / 325 SEND_REPLY_MESSAGE_V2（Java 侧由
+    // ReplyMessageProcessor#requestReplyMessage 接管）同样复用 send 路径落盘。
     if request.code == RequestCode::ConsumerSendMsgBack as i32 {
         return consumer_send_msg_back(ctx, request);
     }
@@ -949,7 +972,55 @@ pub fn send_message_processor(
     if header.is_batch || request.code == RequestCode::SendBatchMessage as i32 {
         return send_batch_message(ctx, request, &header, response, topic_config);
     }
-    send_single_message(ctx, request, &header, response, topic_config)
+    let response = send_single_message(ctx, request, &header, response, topic_config);
+    // 324/325 落盘成功后经 326 推回请求方（Java: ReplyMessageProcessor#
+    // requestReplyMessage 的后半段；此处 channel-less，经钩子交付）。
+    if (request.code == RequestCode::SendReplyMessage as i32
+        || request.code == RequestCode::SendReplyMessageV2 as i32)
+        && response.code == ResponseCode::Success as i32
+    {
+        push_reply_message(request, &header, &response);
+    }
+    response
+}
+
+/// Java: `ReplyMessageProcessor#requestReplyMessage` 的推回半段 —— 324/325 落盘
+/// 成功后，用落盘结果组装 326（body 原样 + `ReplyMessageRequestHeader` 十字段：
+/// topic/queueId 取落盘位点，storeTimestamp 取当前毫秒，storeHost 取本机 store
+/// 地址，bornHost 缺省（in-process 无请求方地址——偏差已注），其余取请求头，
+/// properties 透传原文、含 `CORRELATION_ID` / `REPLY_TO_CLIENT`），
+/// 经 `REPLY_PUSH_HOOK` 交付（Java 为 channel 推回；未注册钩子则仅落盘）。
+fn push_reply_message(
+    request: &RemotingCommand,
+    header: &SendMessageHeader,
+    response: &RemotingCommand,
+) {
+    let hook = REPLY_PUSH_HOOK.lock().unwrap().clone();
+    let Some(hook) = hook else { return };
+    let queue_id = response
+        .get_ext_field("queueId")
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(header.queue_id);
+    let reply_header = mix_all::ReplyMessageRequestHeader {
+        topic: header.topic.clone(),
+        queue_id,
+        store_timestamp: crate::common::message::now_millis(),
+        born_host: None,
+        store_host: Some(SocketAddr::V4(store_host_v4())),
+        sys_flag: header.sys_flag,
+        flag: header.flag,
+        properties: parse_property_string(&header.properties)
+            .into_iter()
+            .collect(),
+        born_timestamp: header.born_timestamp,
+        reconsume_times: header.reconsume_times,
+    };
+    let mut push = RemotingCommand::create_request(RequestCode::PushReplyMessageToClient);
+    for (k, v) in reply_header.to_ext_fields() {
+        push.set_ext_field(&k, &v);
+    }
+    push.body = request.body.clone();
+    hook(push);
 }
 
 /// 对齐 asyncSendMessage（SendMessageProcessor.java:265-328 行）：
@@ -1491,6 +1562,7 @@ fn reset_send_state_for_test() {
     AUTO_CREATE_SUBSCRIPTION_GROUP.store(true, Ordering::Relaxed);
     START_ACCEPT_SEND_REQUEST_TIMESTAMP.store(0, Ordering::Relaxed);
     SEND_RANDOM_STATE.store(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    *REPLY_PUSH_HOOK.lock().unwrap() = None;
     // 拉取守卫任务新增态（BrokerRole / slave 读开关 / slave 纠偏检查开关）。
     BROKER_ROLE.store(BrokerRole::AsyncMaster as i32, Ordering::Relaxed);
     SLAVE_READ_ENABLE.store(false, Ordering::Relaxed);
@@ -3184,6 +3256,149 @@ mod tests {
         assert_eq!(resp.code, ResponseCode::Success as i32);
         let qid: i32 = resp.get_ext_field("queueId").unwrap().parse().unwrap();
         assert!((0..8).contains(&qid), "qid={}", qid);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 324 未注册推送钩子 → 仅落盘、仍 SUCCESS（channel-less 偏差口径；
+    /// `ctx` 经 `reset_send_state_for_test` 已清钩子）。
+    #[test]
+    fn reply_message_without_hook_persists_only() {
+        let (ctx, dir) = ctx("reply_nohook");
+        let req = send_request_with_code(RequestCode::SendReplyMessage, "ReplyNH", 0, b"nh");
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        let got = ctx.message_store.get_message("ReplyNH", 0, 0, 10);
+        assert_eq!(got.msg_found_list.len(), 1);
+        assert_eq!(got.msg_found_list[0].message.body, b"nh".to_vec());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 324：复用 send 路径落盘成功 + 经钩子推出 326（`ReplyMessageRequestHeader`
+    /// 十字段 + body 原样）；326 直转 `ClientRemotingProcessor` 唤醒等待 future，
+    /// 端到端 in-process 回环。Java: `ReplyMessageProcessor#requestReplyMessage`
+    ///（落盘 + 326 推回）。
+    #[test]
+    fn reply_message_persist_and_push_roundtrip() {
+        use crate::client::client_remoting::ClientRemotingProcessor;
+        use crate::client::producer::{RequestFutureTable, RequestResponseFuture};
+        use crate::common::message::message_const;
+        let (ctx, dir) = ctx("reply_push");
+        RequestFutureTable::remove("corr-reply-1");
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        let pushed: Arc<Mutex<Vec<RemotingCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let p = Arc::clone(&pushed);
+        // 钩子：断言 326 形态后直转 client 326 入口（宿主接线 stand-in）。
+        set_reply_push_hook(Some(Arc::new(move |push: RemotingCommand| {
+            assert_eq!(push.code, RequestCode::PushReplyMessageToClient as i32);
+            p.lock().unwrap().push(push.clone());
+            let resp = proc.receive_reply_message(&push);
+            assert_eq!(resp.code, ResponseCode::Success as i32);
+        })));
+        let future = Arc::new(RequestResponseFuture::new("corr-reply-1", 3000, None));
+        RequestFutureTable::put("corr-reply-1", Arc::clone(&future));
+        let mut req =
+            send_request_with_code(RequestCode::SendReplyMessage, "ReplyT", 0, b"reply-payload");
+        req.set_ext_field(
+            "properties",
+            &format!(
+                "{}\u{1}corr-reply-1\u{2}{}\u{1}client-1",
+                message_const::PROPERTY_CORRELATION_ID,
+                message_const::PROPERTY_MESSAGE_REPLY_TO_CLIENT
+            ),
+        );
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        // 落盘
+        let got = ctx.message_store.get_message("ReplyT", 0, 0, 10);
+        assert_eq!(got.msg_found_list.len(), 1);
+        assert_eq!(
+            got.msg_found_list[0].message.body,
+            b"reply-payload".to_vec()
+        );
+        // 326 已推出：十字段齐 + body 原样 + 回执属性透传
+        let pushes = pushed.lock().unwrap();
+        assert_eq!(pushes.len(), 1);
+        let ext = &pushes[0].ext_fields;
+        assert_eq!(ext.get("topic").map(String::as_str), Some("ReplyT"));
+        assert_eq!(ext.get("queueId").map(String::as_str), Some("0"));
+        for k in [
+            "storeTimestamp",
+            "storeHost",
+            "sysFlag",
+            "flag",
+            "properties",
+            "bornTimestamp",
+            "reconsumeTimes",
+        ] {
+            assert!(ext.contains_key(k), "326 缺键 {}", k);
+        }
+        assert_eq!(
+            pushes[0].body.as_deref(),
+            Some(b"reply-payload".as_slice())
+        );
+        drop(pushes);
+        // 等待线程已被钩子内的 326 唤醒，future 已摘除
+        let reply = future.wait_response_message(0);
+        assert!(reply.is_some());
+        assert_eq!(reply.unwrap().body, b"reply-payload".to_vec());
+        assert!(RequestFutureTable::get("corr-reply-1").is_none());
+        RequestFutureTable::remove("corr-reply-1");
+        set_reply_push_hook(None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 325：V2 短字段回执同样落盘 + 推出 326（短头归一复用）。
+    #[test]
+    fn reply_message_v2_short_fields_persist_and_push() {
+        use crate::common::message::message_const;
+        let (ctx, dir) = ctx("reply_v2");
+        let pushed: Arc<Mutex<Vec<RemotingCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let p = Arc::clone(&pushed);
+        set_reply_push_hook(Some(Arc::new(move |push: RemotingCommand| {
+            p.lock().unwrap().push(push);
+        })));
+        let mut req = RemotingCommand::create_request(RequestCode::SendReplyMessageV2);
+        req.set_ext_field("a", "PG_TEST");
+        req.set_ext_field("b", "V2ReplyT");
+        req.set_ext_field("c", "TBW102");
+        req.set_ext_field("d", "8");
+        req.set_ext_field("e", "1");
+        req.set_ext_field("f", "0");
+        req.set_ext_field("g", &crate::common::message::now_millis().to_string());
+        req.set_ext_field("h", "0");
+        req.set_ext_field(
+            "i",
+            &format!(
+                "{}\u{1}corr-reply-2",
+                message_const::PROPERTY_CORRELATION_ID
+            ),
+        );
+        req.body = Some(b"v2-reply".to_vec());
+        let resp = send_message_processor(&ctx, &req);
+        assert_eq!(resp.code, ResponseCode::Success as i32, "{:?}", resp.remark);
+        assert_eq!(resp.get_ext_field("queueId"), Some("1"));
+        let got = ctx.message_store.get_message("V2ReplyT", 1, 0, 10);
+        assert_eq!(got.msg_found_list.len(), 1);
+        let pushes = pushed.lock().unwrap();
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(
+            pushes[0].code,
+            RequestCode::PushReplyMessageToClient as i32
+        );
+        assert_eq!(
+            pushes[0].ext_fields.get("topic").map(String::as_str),
+            Some("V2ReplyT")
+        );
+        assert_eq!(
+            pushes[0].ext_fields.get("queueId").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            pushes[0].body.as_deref(),
+            Some(b"v2-reply".as_slice())
+        );
+        drop(pushes);
+        set_reply_push_hook(None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -10,7 +10,7 @@
 //! - 221 GET_CONSUMER_STATUS_FROM_CLIENT → getConsumeStatus（已废弃，回 GetConsumerStatusBody）
 //! - 307 GET_CONSUMER_RUNNING_INFO → getConsumerRunningInfo（含 jstack 开关）
 //! - 309 CONSUME_MESSAGE_DIRECTLY → consumeMessageDirectly（回 ConsumeMessageDirectlyResult）
-//! - 326 PUSH_REPLY_MESSAGE_TO_CLIENT → receiveReplyMessage（回执落位 + 未来唤醒占位）
+//! - 326 PUSH_REPLY_MESSAGE_TO_CLIENT → receiveReplyMessage（回执落位 + future 表唤醒）
 //!
 //! 调用链（承接 broker 39 → 回到 broker 37）：
 //! Java:  NettyRemotingClient 注册 ClientRemotingProcessor
@@ -40,11 +40,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::rebalance::MessageQueue;
 use crate::client::transaction::TransactionMQProducer;
 use crate::common::message::{
-    decode_properties, message_const, message_sys_flag, MessageDecoder, MessageExt,
+    message_const, message_sys_flag, MessageDecoder, MessageExt,
 };
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 use crate::remoting::net::ProcessorFn;
 use crate::store::transaction::CheckTransactionStateRequestHeader;
+
+/// Java: `org.apache.rocketmq.common.protocol.header.ReplyMessageRequestHeader`
+///（`ReplyMessageRequestHeader.java`）——类型本体见 [`crate::common::mix_all`]，
+///此处重导出供 326 收/发两端共用（client 解析 + broker 推送装配）。
+pub use crate::common::mix_all::ReplyMessageRequestHeader;
 
 /// Java: ClientRemotingProcessor（checkTransactionState / notifyConsumerIdsChanged /
 /// resetOffset / getConsumeStatus / getConsumerRunningInfo / consumeMessageDirectly /
@@ -101,11 +106,11 @@ pub struct ClientRemotingProcessor {
         Option<Arc<dyn Fn(&MessageExt, &str, Option<&str>) -> Option<ConsumeMessageDirectlyResult> + Send + Sync>>,
     >,
     /// Java: processReplyMessage（ClientRemotingProcessor.java 275-291 行，
-    /// RequestFutureTable 唤醒链）的 executor-free 占位。
+    /// RequestFutureTable 唤醒链）的宿主回调。
     ///
-    /// 偏差：Java 按 CORRELATION_ID 查 RequestFutureTable 唤醒等待线程并触发
-    /// RequestCallback.onSuccess；本项目无该表，改为回调（&MessageExt），由宿主
-    /// 接入自己的 future 表。未注册 → 记 warn（对齐 Java 未命中分支的 warn），仍回 SUCCESS。
+    /// 唤醒顺序：CORRELATION_ID 先查 producer::RequestFutureTable（命中即唤醒
+    /// request() 的 waitResponse 并触发 RequestCallback.onSuccess）；未命中再走
+    /// 本回调。未注册 → 记 warn（对齐 Java 未命中分支的 warn），仍回 SUCCESS。
     on_reply_message: Mutex<Option<Arc<dyn Fn(&MessageExt) + Send + Sync>>>,
 }
 
@@ -158,7 +163,8 @@ impl ClientRemotingProcessor {
         *self.on_consume_message_directly.lock().unwrap() = Some(cb);
     }
 
-    /// 注册 326 分支的回执到达回调（RequestFutureTable 唤醒链的占位，由宿主接入 future 表）。
+    /// 注册 326 分支的回执到达回调（CORRELATION_ID 未命中 RequestFutureTable 时的
+    /// 宿主兜底；命中 future 表时不调用本回调）。
     pub fn set_on_reply_message(&self, cb: Arc<dyn Fn(&MessageExt) + Send + Sync>) {
         *self.on_reply_message.lock().unwrap() = Some(cb);
     }
@@ -430,8 +436,10 @@ impl ClientRemotingProcessor {
     /// 此处：
     /// - COMPRESSED_FLAG 置位 → SYSTEM_ERROR + "std-only 无 zip..." remark（Java 为 warn 后
     ///   沿用原 body；std-only 无解压能力，静默透传压缩体会污染下游，故显式报错——偏差已注并上报）。
-    /// - RequestFutureTable 唤醒链经 on_reply_message 回调占位（executor-free 等价）；
-    ///   未注册 → 记 warn（对齐 Java 未命中分支的 warn），仍回 SUCCESS。
+    /// - 先按 CORRELATION_ID 唤醒 `producer::RequestFutureTable`（命中即唤醒
+    ///   request() 的 waitResponse 并触发其 RequestCallback.onSuccess），未命中
+    ///   再走 on_reply_message 宿主回调；未注册 → 记 warn（对齐 Java 未命中分支的
+    ///   warn），仍回 SUCCESS。
     /// - bornHost/storeHost 仅支持字面 IP:port 解析（Java RemotingUtil 可解主机名；
     ///   std-only 无 DNS——偏差已注）；缺失地址取 0.0.0.0:0 占位（Java 为 null——偏差已注）。
     /// - 数值字段缺失取 0 默认（Java 侧为 null 对象，基本路径等价，偏差已注）；
@@ -449,30 +457,22 @@ impl ClientRemotingProcessor {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let parse_i32 = |key: &str| -> Result<i32, ()> {
-            match request.get_ext_field(key) {
-                None => Ok(0),
-                Some(v) => v.parse::<i32>().map_err(|_| ()),
-            }
+        // Java 232-244 行：decodeCommandCustomHeader(ReplyMessageRequestHeader.class)
+        // + checkFields（反射填充同名字段 + 校验）；字段级缺失/非法宽容口径见
+        // ReplyMessageRequestHeader::from_ext_fields。
+        let header = match ReplyMessageRequestHeader::from_ext_fields(&request.ext_fields) {
+            Ok(h) => h,
+            Err(_) => return fail(),
         };
-        let parse_i64 = |key: &str| -> Result<i64, ()> {
-            match request.get_ext_field(key) {
-                None => Ok(0),
-                Some(v) => v.parse::<i64>().map_err(|_| ()),
-            }
-        };
-        let topic = request.get_ext_field("topic").unwrap_or("").to_string();
-        let (queue_id, store_timestamp, sys_flag, flag, born_timestamp, reconsume_times) = match (
-            parse_i32("queueId"),
-            parse_i64("storeTimestamp"),
-            parse_i32("sysFlag"),
-            parse_i32("flag"),
-            parse_i64("bornTimestamp"),
-            parse_i32("reconsumeTimes"),
-        ) {
-            (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f)) => (a, b, c, d, e, f),
-            _ => return fail(),
-        };
+        let topic = header.topic.clone();
+        let (queue_id, store_timestamp, sys_flag, flag, born_timestamp, reconsume_times) = (
+            header.queue_id,
+            header.store_timestamp,
+            header.sys_flag,
+            header.flag,
+            header.born_timestamp,
+            header.reconsume_times,
+        );
         // Java 248-254 行：COMPRESSED_FLAG 置位则解压，失败 warn 后沿用原 body；
         // 此处 std-only 无 zip，显式 SYSTEM_ERROR（见方法注释）。
         if (sys_flag & message_sys_flag::COMPRESSED_FLAG) == message_sys_flag::COMPRESSED_FLAG {
@@ -485,22 +485,17 @@ impl ClientRemotingProcessor {
             return resp;
         }
         let body = request.body.clone().unwrap_or_default();
+        // 地址缺失（header.born_host/store_host 为 None）取 0.0.0.0:0 占位
+        //（Java 为 null——偏差已注）；非法地址已在 from_ext_fields 判错。
         let placeholder = SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), 0);
-        let parse_addr = |key: &str| -> Result<SocketAddr, ()> {
-            match request.get_ext_field(key) {
-                None => Ok(SocketAddr::V4(placeholder)),
-                Some(s) => s.parse::<SocketAddr>().map_err(|_| ()),
-            }
-        };
-        let (born_host, store_host) = match (parse_addr("bornHost"), parse_addr("storeHost")) {
-            (Ok(a), Ok(b)) => (a, b),
-            _ => return fail(),
-        };
+        let born_host = header
+            .born_host
+            .unwrap_or(SocketAddr::V4(placeholder));
+        let store_host = header
+            .store_host
+            .unwrap_or(SocketAddr::V4(placeholder));
         // Java: MessageDecoder.string2messageProperties(header.getProperties())（257 行）。
-        let mut properties = match request.get_ext_field("properties") {
-            None => HashMap::new(),
-            Some(s) => decode_properties(s.as_bytes()),
-        };
+        let mut properties = header.properties.clone();
         let mut msg = MessageExt::new(&topic, body, placeholder);
         msg.queue_id = queue_id;
         msg.store_timestamp = store_timestamp;
@@ -515,13 +510,22 @@ impl ClientRemotingProcessor {
         );
         msg.born_timestamp = born_timestamp;
         msg.reconsume_times = reconsume_times;
-        // Java: processReplyMessage（275-291 行）——按 CORRELATION_ID 唤醒 future 表，此处回调占位。
+        // Java: processReplyMessage（275-291 行）——先按 CORRELATION_ID 查
+        // RequestFutureTable：命中则 putResponse/remove/onSuccess（唤醒 request()
+        // 的 waitResponse）；未命中（或 correlation 为空）再走 on_reply_message
+        // 宿主回调，其缺省 warn 对齐 Java 未命中分支的 warn。
         let correlation = msg
             .message
             .properties
             .get(message_const::PROPERTY_CORRELATION_ID)
             .cloned()
             .unwrap_or_default();
+        if crate::client::producer::RequestFutureTable::wake_with_reply(
+            &correlation,
+            msg.message.clone(),
+        ) {
+            return RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+        }
         match self.on_reply_message.lock().unwrap().clone() {
             Some(cb) => cb(&msg),
             None => eprintln!(
@@ -2148,6 +2152,100 @@ mod tests {
         let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
         let resp = proc.receive_reply_message(&reply_request("0", false));
         assert_eq!(resp.code, ResponseCode::Success as i32);
+    }
+
+    /// 326：ReplyMessageRequestHeader 十字段 ext 往返（to/from_ext_fields）。
+    /// Java: ReplyMessageRequestHeader（release-4.9.2 原文）字段集 + string2SocketAddress /
+    /// string2messageProperties 口径。
+    #[test]
+    fn reply_header_ext_fields_roundtrip() {
+        let header = ReplyMessageRequestHeader {
+            topic: "ReplyTopic".to_string(),
+            queue_id: 7,
+            store_timestamp: 1720000000001,
+            born_host: Some("127.0.0.1:10911".parse().unwrap()),
+            store_host: Some("127.0.0.1:10912".parse().unwrap()),
+            sys_flag: 0,
+            flag: 5,
+            properties: HashMap::from([("K".to_string(), "V".to_string())]),
+            born_timestamp: 1720000000000,
+            reconsume_times: 2,
+        };
+        let back =
+            ReplyMessageRequestHeader::from_ext_fields(&header.to_ext_fields()).unwrap();
+        assert_eq!(back.topic, "ReplyTopic");
+        assert_eq!(back.queue_id, 7);
+        assert_eq!(back.store_timestamp, 1720000000001);
+        assert_eq!(
+            back.born_host,
+            Some("127.0.0.1:10911".parse().unwrap())
+        );
+        assert_eq!(
+            back.store_host,
+            Some("127.0.0.1:10912".parse().unwrap())
+        );
+        assert_eq!(back.sys_flag, 0);
+        assert_eq!(back.flag, 5);
+        assert_eq!(back.properties.get("K").map(String::as_str), Some("V"));
+        assert_eq!(back.born_timestamp, 1720000000000);
+        assert_eq!(back.reconsume_times, 2);
+        // 缺失键宽容默认（数值 0 / 空串 / 空表 / 地址 None）
+        let back2 = ReplyMessageRequestHeader::from_ext_fields(&HashMap::new()).unwrap();
+        assert!(back2.born_host.is_none());
+        assert!(back2.store_host.is_none());
+        assert_eq!(back2.queue_id, 0);
+        assert!(back2.properties.is_empty());
+        // present-but-garbage → Err（对齐 Java catch 全异常分支）
+        for (k, v) in [
+            ("queueId", "xx"),
+            ("bornHost", "not-an-addr"),
+            ("storeTimestamp", "1.5"),
+        ] {
+            let mut bad = HashMap::new();
+            bad.insert(k.to_string(), v.to_string());
+            assert!(
+                ReplyMessageRequestHeader::from_ext_fields(&bad).is_err(),
+                "{} 非法须判错",
+                k
+            );
+        }
+    }
+
+    /// 326：命中 RequestFutureTable 时唤醒等待线程并触发 onSuccess，宿主回调不调用。
+    /// Java: processReplyMessage 命中分支（275-291 行：putResponse/remove/onSuccess）。
+    #[test]
+    fn reply_wakes_pending_future_first() {
+        use crate::client::producer::{RequestCallback, RequestFutureTable, RequestResponseFuture};
+        crate::client::producer::RequestFutureTable::remove("corr-1");
+        struct Cb(Arc<AtomicUsize>);
+        impl RequestCallback for Cb {
+            fn on_success(&self, _: crate::common::message::Message) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn on_exception(&self, _: String) {}
+        }
+        let proc = ClientRemotingProcessor::new("127.0.0.1:10911");
+        let fallback = Arc::new(AtomicUsize::new(0));
+        let f = Arc::clone(&fallback);
+        proc.set_on_reply_message(Arc::new(move |_: &MessageExt| {
+            f.fetch_add(1, Ordering::SeqCst);
+        }));
+        let fired = Arc::new(AtomicUsize::new(0));
+        let future = Arc::new(RequestResponseFuture::new(
+            "corr-1",
+            3000,
+            Some(Arc::new(Cb(Arc::clone(&fired))) as Arc<dyn RequestCallback>),
+        ));
+        RequestFutureTable::put("corr-1", Arc::clone(&future));
+        let resp = proc.receive_reply_message(&reply_request("0", true));
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        // future 已被唤醒并从表中摘除，onSuccess 恰一次，宿主兜底回调零次。
+        let got = future.wait_response_message(0);
+        assert!(got.is_some());
+        assert_eq!(got.unwrap().body, b"reply-body".to_vec());
+        assert!(RequestFutureTable::get("corr-1").is_none());
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback.load(Ordering::SeqCst), 0);
     }
 
     /// 分发器：221/307/309/326 经 process_request 与直调一致；未知码仍 SUCCESS 空响应。
