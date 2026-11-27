@@ -1736,6 +1736,8 @@ fn decode_send_response(
         send_status,
         msg_id: response.get_ext_field("msgId").unwrap_or("").to_string(),
         message_queue_topic: topic,
+        // Java 681 行 `brokerName` 即请求上下文的 broker（调用方传入）。
+        message_queue_broker_name: broker_name.to_string(),
         message_queue_id: queue_id,
         queue_offset,
         // remoting 头无 commitLog 位点（`msgLogOffset` 为历史键，缺省 0；
