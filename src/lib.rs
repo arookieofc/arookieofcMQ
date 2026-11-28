@@ -1,9 +1,14 @@
+pub mod acl;
 pub mod broker;
 pub mod client;
 pub mod common;
+pub mod filter;
+pub mod logging;
+pub mod srvutil;
 pub mod messages;
 pub mod messages_queue;
 pub mod namesrv;
+pub mod openmessaging;
 pub mod remoting;
 pub mod store;
 pub mod tools;
