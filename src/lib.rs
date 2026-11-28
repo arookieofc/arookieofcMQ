@@ -4,6 +4,7 @@ pub mod client;
 pub mod common;
 pub mod example;
 pub mod filter;
+pub mod logappender;
 pub mod logging;
 pub mod srvutil;
 pub mod messages;
