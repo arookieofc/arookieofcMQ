@@ -23,7 +23,7 @@ pub enum AppendMessageStatus {
     EndOfFile,
     /// 参数非法（如 body 超限）
     MessageSizeExceeded,
-    /// Java: PROPERTIES_SIZE_EXCEEDED（AppendMessageStatus.java:25）——
+    /// Java: PROPERTIES_SIZE_EXCEEDED（AppendMessageStatus.java:26）——
     /// 属性串超限（`CommitLog#doAppend` 与批量 `doAppend` 共用；
     /// `CommitLog#asyncPutMessage/asyncPutMessages` 666-691/818-823 行
     /// 统一映射为 `PutMessageStatus#MESSAGE_ILLEGAL`）。

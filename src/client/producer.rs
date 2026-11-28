@@ -209,6 +209,11 @@ pub enum SendError {
     ///（`DefaultMQProducerImpl-tx.java:1251-1254`：executer 与新版 listener
     /// 双空时）。事务发送面专用；Java 该抛错无回码，此处 `responseCode` 为空。
     Transaction { reason: String },
+    /// Java: `RemotingConnectException`（连接层异常，在 OMS 面
+    /// `AbstractOMSProducer.java:108-114` 以 cause 身份映射为
+    /// `"Network connection experiences failures. Topic=..., msgId=..., ..."`）。
+    /// 进程内发送无真实连接建连，此变体为 OMS 异常映射的完整落点。
+    Connect { reason: String },
 }
 
 impl SendError {
@@ -225,6 +230,9 @@ impl SendError {
             // Java: tranExecutor 双空抛错同样无 responseCode
             // （`DefaultMQProducerImpl-tx.java:1251-1254`）。
             SendError::Transaction { .. } => None,
+            // Java: `RemotingConnectException` 作 cause 时走 OMS 专用文本分支
+            // （`AbstractOMSProducer.java:108-114`），不参与回码判定。
+            SendError::Connect { .. } => None,
         }
     }
 }
@@ -245,6 +253,7 @@ impl std::fmt::Display for SendError {
             // Java 原文即英文句点结尾（"...return null." / "...threw exception."），此处原样透出。
             SendError::Selector { reason } => write!(f, "选择队列失败: {}", reason),
             SendError::Transaction { reason } => write!(f, "事务执行器为空: {}", reason),
+            SendError::Connect { reason } => write!(f, "连接异常: {}", reason),
             SendError::Exhausted {
                 attempts,
                 brokers_sent,
@@ -263,16 +272,19 @@ impl std::fmt::Display for SendError {
 impl std::error::Error for SendError {}
 
 // MqFaultStrategy —— 对齐 org.apache.rocketmq.client.latency.MQFaultStrategy
+// （rocketmq-all-4.9.2 tag，client/.../latency/MQFaultStrategy.java:25-32）
 //
 // 延迟容错路由：按单次发送耗时（或隔离标记）把故障 broker 摘除一段时间，
-// 选队列时优先可用且非上次的 broker（`selectOneMessageQueue`），实在没有可用时
-// 退化为“最不坏”的 broker（`pickOneAtLeast`）。
+// 选队列时优先可用且非上次的 broker（`selectOneMessageQueue`，Java:58-91），
+// 实在没有可用时退化为“最不坏”的 broker（`pickOneAtLeast`，
+// LatencyFaultToleranceImpl.java:66-89，排序口径为 `FaultItem.compareTo`
+// LatencyFaultToleranceImpl.java:109-131）。
 //
 // 偏差：
 // - `LatencyFaultToleranceImpl` 未单列类型，直接并入本策略的 `fault_table`
-//  （`HashMap` + `Mutex`，Java 为 `ConcurrentHashMap`）；
-// - `pickOneAtLeast` 省略 `Collections.shuffle`（`HashMap` 遍历顺序本就非确定），
-//   直接按 `(恢复时间, 耗时)` 排序后取前半段轮询。
+//  （`HashMap` + `Mutex`，Java 为 `ConcurrentHashMap`，LatencyFaultToleranceImpl.java:28）；
+// - `pickOneAtLeast` 省略 `Collections.shuffle`（LatencyFaultToleranceImpl.java:75，
+//   `HashMap` 遍历顺序本就非确定），直接按 `compareTo` 口径排序后取前半段轮询。
 
 /// 故障项（Java: `LatencyFaultToleranceImpl.FaultItem`）。
 #[derive(Debug, Clone)]
@@ -287,9 +299,9 @@ struct FaultItem {
 pub struct MqFaultStrategy {
     /// Java: `sendLatencyFaultEnable`（默认 false）
     enabled: Mutex<bool>,
-    /// Java: `latencyMax = {50,100,550,1800,3000,5000,15000}`
+    /// Java: `latencyMax`（MQFaultStrategy.java:31 = `{50,100,550,1000,2000,3000,15000}`）
     latency_max: Mutex<[u64; 7]>,
-    /// Java: `notAvailableDuration = {0,0,2000,5000,6000,30000,60000}`
+    /// Java: `notAvailableDuration`（MQFaultStrategy.java:32 = `{0,0,30000,60000,120000,180000,600000}`）
     not_available_duration: Mutex<[u64; 7]>,
     /// Java: `LatencyFaultToleranceImpl.faultItemTable`
     fault_table: Mutex<HashMap<String, FaultItem>>,
@@ -298,12 +310,12 @@ pub struct MqFaultStrategy {
 }
 
 impl MqFaultStrategy {
-    /// Java: `new MQFaultStrategy()` 默认值。
+    /// Java: `new MQFaultStrategy()` 默认值（MQFaultStrategy.java:31-32）。
     pub fn new() -> Self {
         Self {
             enabled: Mutex::new(false),
-            latency_max: Mutex::new([50, 100, 550, 1800, 3000, 5000, 15000]),
-            not_available_duration: Mutex::new([0, 0, 2000, 5000, 6000, 30000, 60000]),
+            latency_max: Mutex::new([50, 100, 550, 1000, 2000, 3000, 15000]),
+            not_available_duration: Mutex::new([0, 0, 30_000, 60_000, 120_000, 180_000, 600_000]),
             fault_table: Mutex::new(HashMap::new()),
             which_item_worst: AtomicUsize::new(0),
         }
@@ -389,7 +401,8 @@ impl MqFaultStrategy {
         0
     }
 
-    /// Java: `LatencyFaultToleranceImpl#pickOneAtLeast()` —— 故障表非空时挑“最不坏”的 broker。
+    /// Java: `LatencyFaultToleranceImpl#pickOneAtLeast` —— 故障表非空时挑“最不坏”的 broker
+    /// （LatencyFaultToleranceImpl.java:66-89；排序口径见 `FaultItem.compareTo` Java:109-131）。
     /// 偏差：省略 shuffle（见本节文档）。
     pub fn pick_one_at_least(&self) -> Option<String> {
         let table = self.fault_table.lock().unwrap();
@@ -397,11 +410,17 @@ impl MqFaultStrategy {
             return None;
         }
         let mut items: Vec<&FaultItem> = table.values().collect();
-        // Java: FaultItem 按 (startTimestamp, currentLatency) 升序
+        // Java FaultItem.compareTo（LatencyFaultToleranceImpl.java:109-131）：
+        // 可用（now >= startTimestamp，见 isAvailable Java:133-135）优先，
+        // 其次 currentLatency 升序，再次 startTimestamp 升序。
+        let now = now_ms();
         items.sort_by(|a, b| {
-            a.start_timestamp_ms
-                .cmp(&b.start_timestamp_ms)
+            let available_a = now >= a.start_timestamp_ms;
+            let available_b = now >= b.start_timestamp_ms;
+            available_b
+                .cmp(&available_a)
                 .then(a.current_latency_ms.cmp(&b.current_latency_ms))
+                .then(a.start_timestamp_ms.cmp(&b.start_timestamp_ms))
         });
         let half = items.len() / 2;
         if half == 0 {
@@ -4065,15 +4084,22 @@ mod tests {
     }
 
     /// 延迟档位表：小 RT 不摘除、大 RT 摘除、隔离标记摘除；空表 pick 返回 None。
+    /// 默认档位对齐 Java（MQFaultStrategy.java:31-32）。
     #[test]
     fn fault_latency_table_unit() {
         let s = MqFaultStrategy::new();
+        // Java MQFaultStrategy.java:31-32 默认档位。
+        assert_eq!(s.latency_max(), [50, 100, 550, 1000, 2000, 3000, 15000]);
+        assert_eq!(
+            s.not_available_duration(),
+            [0, 0, 30_000, 60_000, 120_000, 180_000, 600_000]
+        );
         assert_eq!(s.pick_one_at_least(), None);
         s.set_send_latency_fault_enable(true);
         // 10ms < latencyMax[0]=50 → duration 0 → 仍可用
         s.update_fault_item("b", 10, false);
         assert!(s.is_available("b"));
-        // 6000ms ≥ latencyMax[5]=5000 → duration 30000 → 不可用
+        // 6000ms ≥ latencyMax[5]=3000 → duration 180000 → 不可用
         s.update_fault_item("b", 6000, false);
         assert!(!s.is_available("b"));
         // 未知 broker 恒可用
@@ -4084,6 +4110,28 @@ mod tests {
         let s2 = MqFaultStrategy::new();
         s2.update_fault_item("x", 6000, false);
         assert!(s2.is_available("x"));
+    }
+
+    /// pickOneAtLeast 按可用性分层排序（Java `FaultItem.compareTo`，
+    /// LatencyFaultToleranceImpl.java:109-131）：同为不可用时耗时小者优先，
+    /// 而非恢复时间早者优先。
+    #[test]
+    fn pick_one_at_least_sorts_available_then_latency_then_start() {
+        let s = MqFaultStrategy::new();
+        s.set_send_latency_fault_enable(true);
+        // 两个不可用故障：先插高耗时（恢复时间早），后插低耗时（恢复时间晚）。
+        // 新档位下 14000/4000 均命中 duration 180000（均 ≥ latencyMax[5]=3000）。
+        s.update_fault_item("high", 14_000, false);
+        s.update_fault_item("low", 4_000, false);
+        assert!(!s.is_available("high"));
+        assert!(!s.is_available("low"));
+        // 双故障 → half=1 → 取排序首位：按耗时 `low` 在前（旧“恢复时间优先”口径则为 `high`）。
+        assert_eq!(s.pick_one_at_least(), Some("low".to_string()));
+        // 可用故障恒排不可用之前：`ok` 的 duration 为 0（10ms < latencyMax[0]）。
+        s.update_fault_item("ok", 10, false);
+        assert!(s.is_available("ok"));
+        // 三故障 → half=1 → 首位为唯一的可用者。
+        assert_eq!(s.pick_one_at_least(), Some("ok".to_string()));
     }
 
     /// retryAnotherBrokerWhenNotStoreOK：非 SEND_OK 是否换 broker 重试。

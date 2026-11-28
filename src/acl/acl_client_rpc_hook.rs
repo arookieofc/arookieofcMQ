@@ -1,5 +1,5 @@
 //! Java: `acl/common/AclClientRPCHook.java` 全文
-//!（tag `rocketmq-all-4.9.2`，17-99 行）与 `remoting/RPCHook.java`
+//!（tag `rocketmq-all-4.9.2`，17-98 行）与 `remoting/RPCHook.java`
 //!（`doBeforeRequest/doAfterResponse` 双方法，26-32 行）。
 //!
 //! OUR DEVIATIONS：
@@ -28,7 +28,7 @@ pub trait RpcHook: Send + Sync {
     );
 }
 
-/// Java: `AclClientRPCHook implements RPCHook`（`AclClientRPCHook.java:34-99`）。
+/// Java: `AclClientRPCHook implements RPCHook`（`AclClientRPCHook.java:31-98`）。
 pub struct AclClientRpcHook {
     /// Java: `sessionCredentials`（35 行）。
     session_credentials: SessionCredentials,
@@ -46,7 +46,7 @@ impl AclClientRpcHook {
     }
 
     /// Java: `parseRequestContent(RemotingCommand, String ak, String securityToken)`
-    ///（47-94 行）：`ACCESS_KEY`（+ 可选 `SECURITY_TOKEN`）打底，
+    ///（59-93 行）：`ACCESS_KEY`（+ 可选 `SECURITY_TOKEN`）打底，
     /// 叠加 header/`ext_fields` 快照；`TreeMap` 排序。
     pub fn parse_request_content(
         &self,
@@ -89,7 +89,7 @@ impl RpcHook for AclClientRpcHook {
         }
     }
 
-    /// Java: `doAfterResponse`（59-61 行）：空体。
+    /// Java: `doAfterResponse`（54-57 行）：空体。
     fn do_after_response(
         &self,
         _remote_addr: &str,

@@ -137,7 +137,7 @@ impl LanguageCode {
 // RequestCode / ResponseCode —— 对齐 RemotingCommand 的 code 字段语义
 // ---------------------------------------------------------------------------
 
-/// Java: org.apache.rocketmq.remoting.protocol.RequestCode（4.9.2 全表，
+/// Java: org.apache.rocketmq.common.protocol.RequestCode（4.9.2 全表，
 /// RequestCode.java 22-192 行数值逐一核对；Java 原文缺号 16/18-20/24 等
 /// 即无定义，`from_i32` 对这些缺号同样返回 `None`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,9 +452,10 @@ impl RequestCode {
     }
 }
 
-/// Java: org.apache.rocketmq.remoting.protocol.ResponseCode（4.9.2 全表，
-/// ResponseCode.java 28-82 行数值逐一核对）
-/// Java `ResponseCode extends RemotingSysResponseCode`：0-3 码继承自父类
+/// Java: org.apache.rocketmq.common.protocol.ResponseCode（4.9.2 全表，
+/// ResponseCode.java 24-81 行数值逐一核对）
+/// Java `ResponseCode extends RemotingSysResponseCode`（同包 `common.protocol`）：
+/// 0-3 码继承自父类
 /// （SUCCESS=0 / SYSTEM_ERROR=1 / SYSTEM_BUSY=2 / REQUEST_CODE_NOT_SUPPORTED=3，
 /// 父类与子类同包，此处合并为同一枚举）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +470,9 @@ pub enum ResponseCode {
     /// Java: RemotingSysResponseCode.java REQUEST_CODE_NOT_SUPPORTED = 3
     /// （父类继承码；无 processor 时的兜底响应码）
     RequestCodeNotSupported = 3,
+    /// Java: RemotingSysResponseCode.java TRANSACTION_FAILED = 4
+    /// （父类继承码；事务最终消息写盘失败，`EndTransactionProcessor` 出口）
+    TransactionFailed = 4,
     /// Java: ResponseCode.java:24 FLUSH_DISK_TIMEOUT = 10（刷盘超时）
     FlushDiskTimeout = 10,
     /// Java: ResponseCode.java:26 SLAVE_NOT_AVAILABLE = 11（无可用 slave）
@@ -540,7 +544,7 @@ pub enum ResponseCode {
 }
 
 impl ResponseCode {
-    /// Java: 各码数值见 ResponseCode.java 28-82 行（0-3 见父类
+    /// Java: 各码数值见 ResponseCode.java 24-81 行（0-3 见父类
     /// RemotingSysResponseCode）；未定义码返回 `None`
     pub fn from_i32(v: i32) -> Option<Self> {
         match v {
@@ -548,6 +552,7 @@ impl ResponseCode {
             1 => Some(ResponseCode::SystemError),
             2 => Some(ResponseCode::SystemBusy),
             3 => Some(ResponseCode::RequestCodeNotSupported),
+            4 => Some(ResponseCode::TransactionFailed),
             10 => Some(ResponseCode::FlushDiskTimeout),
             11 => Some(ResponseCode::SlaveNotAvailable),
             12 => Some(ResponseCode::FlushSlaveTimeout),
@@ -971,7 +976,8 @@ mod tests {
     }
 
     /// Java: org.apache.rocketmq.remoting.protocol.ResponseCode 4.9.2 全表
-    /// （ResponseCode.java 28-82 行；0-3 码继承自父类 RemotingSysResponseCode）
+    /// （ResponseCode.java 24-81 行；0-4 码继承自父类 RemotingSysResponseCode，
+    /// 父类含 TRANSACTION_FAILED=4）
     #[test]
     fn response_codes_match_java_values() {
         let cases: &[(ResponseCode, i32)] = &[
@@ -979,6 +985,7 @@ mod tests {
             (ResponseCode::SystemError, 1),
             (ResponseCode::SystemBusy, 2),
             (ResponseCode::RequestCodeNotSupported, 3),
+            (ResponseCode::TransactionFailed, 4),
             (ResponseCode::FlushDiskTimeout, 10),
             (ResponseCode::SlaveNotAvailable, 11),
             (ResponseCode::FlushSlaveTimeout, 12),
@@ -1011,7 +1018,7 @@ mod tests {
             (ResponseCode::DeleteAclConfigFailed, 210),
             (ResponseCode::UpdateGlobalWhiteAddrsConfigFailed, 211),
         ];
-        assert_eq!(cases.len(), 35, "全表 35 个码，一个不少");
+        assert_eq!(cases.len(), 36, "全表 36 个码，一个不少");
         for (code, v) in cases {
             assert_eq!(*code as i32, *v, "ResponseCode 数值对齐 Java 原文");
             assert_eq!(
@@ -1030,7 +1037,7 @@ mod tests {
         assert_eq!(ResponseCode::FlushSlaveTimeout as i32, 12);
         assert_eq!(ResponseCode::VersionNotSupported as i32, 15);
         // 未定义码返回 None
-        for missing in [4, 9, 29, 100, 199, 212, 999] {
+        for missing in [5, 9, 29, 100, 199, 212, 999] {
             assert_eq!(ResponseCode::from_i32(missing), None, "缺号 {} 须为 None", missing);
         }
     }

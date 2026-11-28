@@ -1,12 +1,12 @@
-//! Java: `logging/inner/Logger.java` 全文（tag `rocketmq-all-4.9.2`，17-467 行）。
+//! Java: `logging/inner/Logger.java` 全文（tag `rocketmq-all-4.9.2`，18-467 行）。
 //!
-//! OUR DEVIATIONS：`Hashtable<CategoryKey, Object>`（`DefaultLoggerRepository.java`
-//! 内 330 行）→ `Mutex<BTreeMap<String, RepoEntry>>`（D2/D4 Map 选型冻结；
+//! OUR DEVIATIONS：`Hashtable<CategoryKey, Object>`（`Logger.java`
+//! 内 279 行）→ `Mutex<BTreeMap<String, RepoEntry>>`（D2/D4 Map 选型冻结；
 //! `CategoryKey` 的 `hashCache` 恒 `String` 哈希——`BTreeMap` 无需哈希，已注）；
-//! `ProvisionNode extends Vector<Logger>`（290-296 行）→ `RepoEntry::Provision(Vec<Arc<Logger>>)`；
+//! `ProvisionNode extends Vector<Logger>`（269-275 行）→ `RepoEntry::Provision(Vec<Arc<Logger>>)`；
 //! `synchronized` 方法 → `Mutex`（`callAppenders` 逐 logger 加锁，
-//! Java 74-89 行同为逐 logger `synchronized`）；`Enumeration` → `Vec` 快照；
-//! 全局仓 `static final REPOSITORY`（37 行）→ `OnceLock`。
+//! Java 68-85 行同为逐 logger `synchronized`）；`Enumeration` → `Vec` 快照；
+//! 全局仓 `static final REPOSITORY`（29 行）→ `OnceLock`。
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,28 +16,28 @@ use super::level::Level;
 use super::logging_event::LoggingEvent;
 use super::sys_logger::SysLogger;
 
-/// 仓条目（`Hashtable` 值域：`Logger | ProvisionNode`，见 `getLogger` 340-363 行）。
+/// 仓条目（`Hashtable` 值域：`Logger | ProvisionNode`，见 `getLogger` 321-344 行）。
 enum RepoEntry {
     Logger(Arc<Logger>),
     Provision(Vec<Arc<Logger>>),
 }
 
-/// Java: `Logger`（41-260 行）。
+/// Java: `Logger`（25-467 行；嵌套接口/内部类见下）。
 pub struct Logger {
-    /// Java: `name`（43 行）。
+    /// Java: `name`（35 行）。
     name: String,
-    /// Java: `level`（45 行；`volatile` → `Mutex<Option<Level>>`）。
+    /// Java: `level`（37 行；`volatile` → `Mutex<Option<Level>>`）。
     level: Mutex<Option<Level>>,
-    /// Java: `parent`（47 行）。
+    /// Java: `parent`（39 行）。
     parent: Mutex<Option<Arc<Logger>>>,
-    /// Java: `appenderPipeline`（49 行）。
+    /// Java: `appenderPipeline`（41 行）。
     pipeline: Mutex<AppenderPipeline>,
-    /// Java: `additive`（51 行；初值 `true`）。
+    /// Java: `additive`（43 行；初值 `true`）。
     additive: Mutex<bool>,
 }
 
 impl Logger {
-    /// Java: 私有构造（53-55 行）。
+    /// Java: 私有构造（45-47 行）。
     fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),
@@ -48,47 +48,47 @@ impl Logger {
         }
     }
 
-    /// Java: `getLogger(String)`（57-59 行）。
+    /// Java: `getLogger(String)`（49-51 行）。
     pub fn get_logger(name: &str) -> Arc<Logger> {
         repository().get_logger(name)
     }
 
-    /// Java: `getLogger(Class)`（61-63 行；类名 → 其名）。
+    /// Java: `getLogger(Class)`（53-55 行；类名 → 其名）。
     pub fn get_logger_for(class_name: &str) -> Arc<Logger> {
         repository().get_logger(class_name)
     }
 
-    /// Java: `getRootLogger`（65-67 行）。
+    /// Java: `getRootLogger`（57-59 行）。
     pub fn get_root_logger() -> Arc<Logger> {
         repository().root()
     }
 
-    /// Java: `getRepository`（39 行）。
+    /// Java: `getRepository`（31-33 行）。
     pub fn repository_snapshot() -> Vec<String> {
         repository().current_logger_names()
     }
 
-    /// Java: `getName`（198-200 行）。
+    /// Java: `getName`（169-171 行）。
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Java: `getLevel`（202-204 行）。
+    /// Java: `getLevel`（173-175 行）。
     pub fn level(&self) -> Option<Level> {
         *self.level.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Java: `setLevel`（242-244 行）。
+    /// Java: `setLevel`（225-227 行）。
     pub fn set_level(&self, level: Level) {
         *self.level.lock().unwrap_or_else(|e| e.into_inner()) = Some(level);
     }
 
-    /// Java: `setAdditivity`（238-240 行）。
+    /// Java: `setAdditivity`（221-223 行）。
     pub fn set_additivity(&self, additive: bool) {
         *self.additive.lock().unwrap_or_else(|e| e.into_inner()) = additive;
     }
 
-    /// Java: `getEffectiveLevel`（186-193 行；祖先链首个非空）。
+    /// Java: `getEffectiveLevel`（160-167 行；祖先链首个非空）。
     pub fn effective_level(&self) -> Option<Level> {
         if let Some(l) = *self.level.lock().unwrap_or_else(|e| e.into_inner()) {
             return Some(l);
@@ -103,7 +103,7 @@ impl Logger {
         None
     }
 
-    /// Java: `addAppender`（69-74 行；`synchronized`）。
+    /// Java: `addAppender`（61-66 行；`synchronized`）。
     pub fn add_appender(&self, appender: Box<dyn Appender>) {
         self.pipeline
             .lock()
@@ -111,7 +111,15 @@ impl Logger {
             .add_appender(appender);
     }
 
-    /// Java: `removeAppender(Appender)`（222-227 行；按名）。
+    /// Java: `removeAppender(Appender)`（207-212 行；引用恒等移除）。
+    pub fn remove_appender_obj(&self, appender: &dyn Appender) {
+        self.pipeline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_appender_obj(appender);
+    }
+
+    /// Java: `removeAppender(String)`（214-219 行；首个同名者）。
     pub fn remove_appender(&self, name: &str) {
         self.pipeline
             .lock()
@@ -119,7 +127,7 @@ impl Logger {
             .remove_appender(name);
     }
 
-    /// Java: `removeAllAppenders`（214-220 行）。
+    /// Java: `removeAllAppenders`（200-205 行）。
     pub fn remove_all_appenders(&self) {
         self.pipeline
             .lock()
@@ -127,7 +135,16 @@ impl Logger {
             .remove_all_appenders();
     }
 
-    /// Java: `getAppender(String)`（178-184 行）。
+    /// Java: `getAppender(String)`（152-158 行）的对象返回投影：管道持 `Mutex`
+    /// 守卫，借出引用无法跨锁返回，故以闭包在锁内接对象（`None` = 缺失）。
+    /// 闭包内不得回調本 `Logger` 的管道方法（锁已持有，会死锁）；`&dyn Appender`
+    /// 的 `&self` 观测（`name/layout_kind/as_any`）可直接用。
+    pub fn with_appender<R>(&self, name: &str, f: impl FnOnce(Option<&dyn Appender>) -> R) -> R {
+        let pipeline = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        f(pipeline.get_appender(name))
+    }
+
+    /// 按名存在性（`getAppender(String) != null` 的 bool 投影，152-158 行）。
     pub fn has_appender(&self, name: &str) -> bool {
         self.pipeline
             .lock()
@@ -135,12 +152,21 @@ impl Logger {
             .is_attached(name)
     }
 
-    /// Java: `isAttached`（246-248 行）。
+    /// Java: `isAttached(Appender)`（196-198 行；`appender/pipeline` 任一缺席 → `false`）。
+    pub fn is_attached_appender(&self, appender: &dyn Appender) -> bool {
+        self.pipeline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_attached_appender(appender)
+    }
+
+    /// 按名 `is_attached` 别名（Java `isAttached` 本体只收对象，
+    /// 196-198 行——见 `is_attached_appender`）。
     pub fn is_attached(&self, name: &str) -> bool {
         self.has_appender(name)
     }
 
-    /// Java: `callAppenders`（76-89 行）：自身起沿父链上行，
+    /// Java: `callAppenders`（68-85 行）：自身起沿父链上行，
     /// `additive=false` 处截断；零写入 → 仓警告。
     pub fn call_appenders(&self, event: &LoggingEvent) {
         let mut writes = 0;
@@ -175,7 +201,7 @@ impl Logger {
         }
     }
 
-    /// Java: `closeNestedAppenders`（91-101 行；管道成员才 `close`）。
+    /// Java: `closeNestedAppenders`（87-97 行；管道成员才 `close`）。
     pub fn close_nested_appenders(&self) {
         let mut p = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
         for a in p.iter_mut() {
@@ -185,7 +211,7 @@ impl Logger {
         }
     }
 
-    /// Java: `forcedLog`（148-150 行）。
+    /// Java: `forcedLog`（139-141 行）。
     pub fn forced_log(&self, level: Level, message: &str, throwable: Option<String>) {
         let event = LoggingEvent::now(
             "org.apache.rocketmq.logging.inner.Logger",
@@ -197,7 +223,7 @@ impl Logger {
         self.call_appenders(&event);
     }
 
-    /// Java: `debug(Object)`（104-109 行）。
+    /// Java: `debug(Object)`（99-106 行）。
     pub fn debug(&self, message: &str) {
         if repository().is_disabled(Level::DEBUG.to_int()) {
             return;
@@ -209,7 +235,7 @@ impl Logger {
         }
     }
 
-    /// Java: `debug(Object, Throwable)`（112-119 行）。
+    /// Java: `debug(Object, Throwable)`（109-116 行）。
     pub fn debug_err(&self, message: &str, throwable: &str) {
         if repository().is_disabled(Level::DEBUG.to_int()) {
             return;
@@ -221,7 +247,7 @@ impl Logger {
         }
     }
 
-    /// Java: `info(Object)`（163-170 行）。
+    /// Java: `info(Object)`（178-185 行）。
     pub fn info(&self, message: &str) {
         if repository().is_disabled(Level::INFO.to_int()) {
             return;
@@ -233,7 +259,7 @@ impl Logger {
         }
     }
 
-    /// Java: `info(Object, Throwable)`（173-180 行）。
+    /// Java: `info(Object, Throwable)`（187-194 行）。
     pub fn info_err(&self, message: &str, throwable: &str) {
         if repository().is_disabled(Level::INFO.to_int()) {
             return;
@@ -245,7 +271,7 @@ impl Logger {
         }
     }
 
-    /// Java: `warn(Object)`（247-253 行）。
+    /// Java: `warn(Object)`（229-237 行）。
     pub fn warn(&self, message: &str) {
         if repository().is_disabled(Level::WARN.to_int()) {
             return;
@@ -257,7 +283,7 @@ impl Logger {
         }
     }
 
-    /// Java: `warn(Object, Throwable)`（255-260 行）。
+    /// Java: `warn(Object, Throwable)`（239-246 行）。
     pub fn warn_err(&self, message: &str, throwable: &str) {
         if repository().is_disabled(Level::WARN.to_int()) {
             return;
@@ -269,7 +295,7 @@ impl Logger {
         }
     }
 
-    /// Java: `error(Object)`（122-127 行）。
+    /// Java: `error(Object)`（119-126 行）。
     pub fn error(&self, message: &str) {
         if repository().is_disabled(Level::ERROR.to_int()) {
             return;
@@ -281,7 +307,7 @@ impl Logger {
         }
     }
 
-    /// Java: `error(Object, Throwable)`（130-137 行）。
+    /// Java: `error(Object, Throwable)`（128-136 行）。
     pub fn error_err(&self, message: &str, throwable: &str) {
         if repository().is_disabled(Level::ERROR.to_int()) {
             return;
@@ -306,7 +332,7 @@ impl RootLogger {
     }
 }
 
-/// Java: `DefaultLoggerRepository`（322-458 行）。
+/// Java: `DefaultLoggerRepository`（277-458 行）。
 pub struct DefaultLoggerRepository {
     table: Mutex<BTreeMap<String, RepoEntry>>,
     root: Arc<Logger>,
@@ -327,28 +353,28 @@ impl DefaultLoggerRepository {
         }
     }
 
-    /// Java: `getRootLogger`（370-372 行）。
+    /// Java: `getRootLogger`（365-367 行）。
     pub fn root(&self) -> Arc<Logger> {
         Arc::clone(&self.root)
     }
 
-    /// Java: `isDisabled`（374-376 行）。
+    /// Java: `isDisabled`（369-371 行）。
     pub fn is_disabled(&self, level: i32) -> bool {
         *self.log_level_int.lock().unwrap_or_else(|e| e.into_inner()) > level
     }
 
-    /// Java: `setLogLevel`（346-350 行）。
+    /// Java: `setLogLevel`（309-314 行）。
     pub fn set_log_level(&self, level: Level) {
         *self.log_level_int.lock().unwrap_or_else(|e| e.into_inner()) = level.to_int();
         *self.log_level.lock().unwrap_or_else(|e| e.into_inner()) = level;
     }
 
-    /// Java: `getLogLevel`（352-354 行）。
+    /// Java: `getLogLevel`（316-318 行）。
     pub fn log_level(&self) -> Level {
         *self.log_level.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Java: `emitNoAppenderWarning`（330-335 行；仅首告）。
+    /// Java: `emitNoAppenderWarning`（292-298 行；仅首告）。
     pub fn emit_no_appender_warning(&self, name: &str) {
         let mut flag = self
             .emitted_no_appender_warning
@@ -361,7 +387,7 @@ impl DefaultLoggerRepository {
         }
     }
 
-    /// Java: `exists`（337-343 行）。
+    /// Java: `exists`（300-307 行）。
     pub fn exists(&self, name: &str) -> Option<Arc<Logger>> {
         match self.table.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
             Some(RepoEntry::Logger(l)) => Some(Arc::clone(l)),
@@ -369,7 +395,7 @@ impl DefaultLoggerRepository {
         }
     }
 
-    /// Java: `getCurrentLoggers`（365-377 行；`Logger` 条目快照）。
+    /// Java: `getCurrentLoggers`（350-362 行；`Logger` 条目快照）。
     pub fn current_logger_names(&self) -> Vec<String> {
         self.table
             .lock()
@@ -382,7 +408,7 @@ impl DefaultLoggerRepository {
             .collect()
     }
 
-    /// Java: `getLogger`（379-403 行）。
+    /// Java: `getLogger`（321-344 行）。
     pub fn get_logger(&self, name: &str) -> Arc<Logger> {
         let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
         match t.remove(name) {
@@ -406,9 +432,9 @@ impl DefaultLoggerRepository {
         }
     }
 
-    /// Java: `makeNewLoggerInstance`（405-407 行）→ `Logger::new` 内联。
+    /// Java: `makeNewLoggerInstance`（346-348 行）→ `Logger::new` 内联。
 
-    /// Java: `updateParents`（420-445 行）。
+    /// Java: `updateParents`（389-416 行）。
     fn update_parents_locked(
         t: &mut BTreeMap<String, RepoEntry>,
         root: &Arc<Logger>,
@@ -444,7 +470,7 @@ impl DefaultLoggerRepository {
         }
     }
 
-    /// Java: `updateChildren`（447-456 行）。
+    /// Java: `updateChildren`（418-428 行）。
     fn update_children(logger: &Arc<Logger>, pn: &[Arc<Logger>]) {
         for l in pn {
             let parent_name = l
@@ -467,7 +493,7 @@ impl DefaultLoggerRepository {
         }
     }
 
-    /// Java: `shutdown`（379-391 行）。
+    /// Java: `shutdown`（374-386 行）。
     pub fn shutdown(&self) {
         self.root.close_nested_appenders();
         let names = self.current_logger_names();
@@ -492,4 +518,106 @@ fn repository() -> &'static DefaultLoggerRepository {
 /// 仓级 `shutdown` 快捷（`InnerLoggerFactory.shutdown` 通道）。
 pub fn shutdown_repository() {
     repository().shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::appender::{Appender, AppenderBase};
+    use super::super::layout::Layout;
+    use super::*;
+
+    /// 同名探针（以 `id` 区分实例）。
+    struct Probe {
+        base: AppenderBase,
+        id: u32,
+    }
+
+    impl Probe {
+        fn named(name: &str, id: u32) -> Self {
+            let mut base = AppenderBase::new();
+            base.name = Some(name.to_string());
+            Self { base, id }
+        }
+    }
+
+    impl Appender for Probe {
+        fn append_event(&mut self, _event: &LoggingEvent) {}
+
+        fn layout_kind(&self) -> Option<&'static str> {
+            None
+        }
+
+        fn name(&self) -> Option<&str> {
+            self.base.name.as_deref()
+        }
+
+        fn set_name(&mut self, name: String) {
+            self.base.name = Some(name);
+        }
+
+        fn set_layout(&mut self, layout: Box<dyn Layout>) {
+            self.base.layout = Some(layout);
+        }
+
+        fn close(&mut self) {
+            self.base.closed = true;
+        }
+
+        fn is_closed(&self) -> bool {
+            self.base.closed
+        }
+
+        fn handle_error(&mut self, _message: &str, _code: i32) {}
+
+        fn handle_error_simple(&mut self, _message: &str) {}
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn warehouse_logger_identity_and_object_getter() {
+        // Java: `Logger.getAppender(String)`（152-158 行）返回对象；
+        // `isAttached(Appender)`（196-198 行）按恒等；
+        // `removeAppender(Appender)`（207-212 行）按恒等移除；
+        // `removeAppender(String)`（214-219 行）删首个同名者。
+        let logger = Logger::get_logger("warehouse-logger-identity");
+        logger.add_appender(Box::new(Probe::named("dup", 1)));
+        // 未加入的同名实例恒等判定为 false（旧按名实现误判 true）。
+        let other = Probe::named("dup", 2);
+        assert!(!logger.is_attached_appender(&other));
+        logger.add_appender(Box::new(Probe::named("dup", 2)));
+        // 对象返回：首个同名者；缺失 → None。
+        let first_id = logger.with_appender("dup", |o| {
+            o.expect("object return")
+                .as_any()
+                .downcast_ref::<Probe>()
+                .unwrap()
+                .id
+        });
+        assert_eq!(first_id, 1);
+        assert!(logger.with_appender("missing", |o| o.is_none()));
+        // 恒等移除：不同实例无操作（旧按名实现会误删首个）。
+        logger.remove_appender_obj(&other);
+        let still_first = logger.with_appender("dup", |o| {
+            o.expect("still present")
+                .as_any()
+                .downcast_ref::<Probe>()
+                .unwrap()
+                .id
+        });
+        assert_eq!(still_first, 1);
+        // 按名移除删首个，次者顶上。
+        logger.remove_appender("dup");
+        let second_id = logger.with_appender("dup", |o| {
+            o.expect("second remains")
+                .as_any()
+                .downcast_ref::<Probe>()
+                .unwrap()
+                .id
+        });
+        assert_eq!(second_id, 2);
+        logger.remove_all_appenders();
+    }
 }

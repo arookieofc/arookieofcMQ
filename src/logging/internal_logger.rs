@@ -1,14 +1,14 @@
-//! Java: `logging/InternalLogger.java` 全文（tag `rocketmq-all-4.9.2`，17-61 行）
-//! + `logging/InternalLoggerFactory.java` 全文（17-104 行）。
+//! Java: `logging/InternalLogger.java` 全文（tag `rocketmq-all-4.9.2`，18-63 行）
+//! + `logging/InternalLoggerFactory.java` 全文（22-89 行）。
 //!
-//! OUR DEVIATIONS：`InternalLogger` 的 21 重载（`Object.../Throwable`）→
+//! OUR DEVIATIONS：`InternalLogger` 的 21 抽象方法（22-62 行，`Object.../Throwable`）→
 //! Rust 风格五件套（`debug/info/warn/error` × `plain/with1/with2/with_args/throwable`），
 //! `Object` 参数 → [`LogArg`]（`inner_logger_factory::LogArg`；`Throwable` 末参 →
 //! `LogArg::Error`，见 `MessageFormatter` 注记）；`InternalLoggerFactory` 的
 //! `ConcurrentHashMap` → `Mutex<BTreeMap>`（D2/D4 冻结），`static` 注册块
-//! （88-98 行，先 slf4j 后 inner）→ `OnceLock` 惰性初始化（顺序保留）；
-//! `getLogger(Class)`（44-46 行）→ `get_logger_for(class_name)`；
-//! `RuntimeException("[RocketMQ] Logger init failed...")`（79 行）→ `panic!`
+//! （63-74 行，先 slf4j 后 inner）→ `OnceLock` 惰性初始化（顺序保留）；
+//! `getLogger(Class)`（34-36 行）→ `get_logger_for(class_name)`；
+//! `RuntimeException("[RocketMQ] Logger init failed...")`（54 行）→ `panic!`
 //!（同为不可恢复，消息逐字）；`setCurrentLoggerType(null)`（`LoggerTest.close`）→
 //! `Option<String>` 参数。
 
@@ -21,12 +21,12 @@ pub use super::inner_logger_factory::{InnerLogger, InnerLoggerFactory};
 pub use super::slf4j_logger_factory::{Slf4jLogger, Slf4jLoggerFactory};
 
 /// Java: `InternalLoggerFactory.LOGGER_SLF4J/LOGGER_INNER/DEFAULT_LOGGER`
-///（32-36 行）。
+///（24-28 行）。
 pub const LOGGER_SLF4J: &str = "slf4j";
 pub const LOGGER_INNER: &str = "inner";
 pub const DEFAULT_LOGGER: &str = LOGGER_SLF4J;
 
-/// Java: `InternalLogger`（21-61 行）。
+/// Java: `InternalLogger`（20-63 行）。
 pub trait InternalLogger: Send + Sync {
     /// Java: `getName`。
     fn name(&self) -> &str;
@@ -77,7 +77,7 @@ pub trait InternalLogger: Send + Sync {
     fn error_throwable(&self, msg: &str, throwable: &str);
 }
 
-/// 后端种类（`loggerFactoryCache: type → factory`，40 行）。
+/// 后端种类（`loggerFactoryCache: type → factory`，32 行）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backend {
     Slf4j,
@@ -90,12 +90,12 @@ struct Registry {
 }
 
 impl Registry {
-    /// Java `static` 注册块（88-98 行）：先 slf4j 后 inner，失败忽略。
+    /// Java `static` 注册块（63-74 行）：先 slf4j 后 inner，失败忽略。
     fn new() -> Self {
         let mut cache = BTreeMap::new();
-        // `new Slf4jLoggerFactory()`（88-92）：slf4j 缺席亦注册 shim（包注记）。
+        // `new Slf4jLoggerFactory()`（64-68）：slf4j 缺席亦注册 shim（包注记）。
         cache.insert(LOGGER_SLF4J.to_string(), Backend::Slf4j);
-        // `new InnerLoggerFactory()`（93-97）。
+        // `new InnerLoggerFactory()`（69-73 行）。
         cache.insert(LOGGER_INNER.to_string(), Backend::Inner);
         Self {
             logger_type: None,
@@ -103,8 +103,8 @@ impl Registry {
         }
     }
 
-    /// Java: `getLoggerFactory`（51-65 行）：显式类型 → 默认 → inner，
-    /// 全缺 → 抛错（79 行消息逐字，此处 `panic!`）。
+    /// Java: `getLoggerFactory`（42-57 行）：显式类型 → 默认 → inner，
+    /// 全缺 → 抛错（54 行消息逐字，此处 `panic!`）。
     fn backend(&self) -> Backend {
         if let Some(t) = &self.logger_type {
             if let Some(b) = self.cache.get(t) {
@@ -130,12 +130,12 @@ fn lock() -> std::sync::MutexGuard<'static, Registry> {
     registry().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Java: `InternalLoggerFactory`（26-104 行；单例状态全在静态注册表）。
+/// Java: `InternalLoggerFactory`（22-89 行；单例状态全在静态注册表）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InternalLoggerFactory;
 
 impl InternalLoggerFactory {
-    /// Java: `getLogger(String)`（48-50 行）。
+    /// Java: `getLogger(String)`（38-40 行）。
     pub fn get_logger(name: &str) -> Box<dyn InternalLogger> {
         match lock().backend() {
             Backend::Slf4j => Box::new(Slf4jLogger::new(name)),
@@ -143,12 +143,12 @@ impl InternalLoggerFactory {
         }
     }
 
-    /// Java: `getLogger(Class)`（44-46 行；`clazz.getName()` → 类名字串）。
+    /// Java: `getLogger(Class)`（34-36 行；`clazz.getName()` → 类名字串）。
     pub fn get_logger_for(class_name: &str) -> Box<dyn InternalLogger> {
         Self::get_logger(class_name)
     }
 
-    /// Java: `setCurrentLoggerType`（83-85 行；`None` = 清除，`LoggerTest.close` 形）。
+    /// Java: `setCurrentLoggerType`（59-61 行；`None` = 清除，`LoggerTest.close` 形）。
     pub fn set_current_logger_type(t: Option<String>) {
         lock().logger_type = t;
     }
@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn d6_factory_selection_chain() {
-        // Java 51-65：显式 → 默认(slf4j) → inner。
+        // Java 42-57：显式 → 默认(slf4j) → inner。
         let prev = InternalLoggerFactory::current_logger_type();
         InternalLoggerFactory::set_current_logger_type(Some(LOGGER_INNER.to_string()));
         assert_eq!(InternalLoggerFactory::get_logger("a").name(), "a");

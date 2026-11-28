@@ -329,8 +329,10 @@ impl NettyServerConfig {
 /// 此处按 key 排序输出（确定性；线格式为整体字符串，键序不影响解析）。
 /// Java `persist` 失败记日志；此处忽略落盘错误（`let _ =`），语义同为尽力写透。
 /// Java 用读写锁；此处 Mutex（读多写少，临界区极短，等价）。
-/// `order_message_enable` 门控读 live 值；`NamesrvRequestContext.order_message_enable`
-/// 快照位保留作直接构造兼容，两者任一为 true 即回填（生产 UPDATE 路径只翻 live 位）。
+/// `order_message_enable` 门控读 live 值（`NamesrvConfiguration` 内
+/// `live_namesrv`，`UPDATE` 翻转即时生效）；`NamesrvRequestContext.order_message_enable`
+/// 快照位仅直接构造兼容保留，不再参与门控（Java 356 行只读
+/// `namesrvController.getNamesrvConfig()` live 值）。
 pub struct NamesrvConfiguration {
     all_configs: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Java `configObjectList` 中的 namesrvConfig —— live 对象，
@@ -768,7 +770,8 @@ pub struct NamesrvRequestContext {
     /// Java: namesrvController.getConfiguration()（UPDATE/GET_NAMESRV_CONFIG 后端）
     pub configuration: Arc<NamesrvConfiguration>,
     /// Java: namesrvController.getNamesrvConfig().isOrderMessageEnable()
-    ///（`getRouteInfoByTopic` 355-361 行 orderTopicConf 回填门控，默认 false）
+    ///（`getRouteInfoByTopic` 355-361 行 orderTopicConf 回填门控，默认 false；
+    /// 只读 live 值，`NamesrvRequestContext.order_message_enable` 快照位不参与）
     pub order_message_enable: bool,
 }
 
@@ -827,15 +830,17 @@ pub fn namesrv_request_processor_with_channel(
 }
 
 /// Java: `ClusterTestRequestProcessor extends DefaultRequestProcessor`
-///（`namesrv/.../processor/ClusterTestRequestProcessor.java` 全文约 70 行）——
-/// 仅 `getRouteInfoByTopic` 被覆盖：本地命中同样回填 orderTopicConf
-///（注意：覆盖版**不受** `orderMessageEnable` 门控，恒回填）；
-/// 本地未命中 → 经 `adminExt.examineTopicRouteInfo`
-///（`DefaultMQAdminExt`，`instanceName="CLUSTER_TEST_NS_INS_"+productEnvName`）
-/// 向 product 环境拉路由，异常吞掉记日志后仍返回 TOPIC_NOT_EXIST。
+///（`namesrv/.../processor/ClusterTestRequestProcessor.java` 34-86 行）——
+/// 仅 `getRouteInfoByTopic` 被覆盖（52-85 行）：本地命中同样回填 orderTopicConf
+///（注意：覆盖版**不受** `orderMessageEnable` 门控，恒回填，61-64 行）；
+/// 本地未命中 → 经 `adminExt.examineTopicRouteInfo`（65-71 行；
+/// `DefaultMQAdminExt`，`instanceName="CLUSTER_TEST_NS_INS_"+productEnvName`
+/// 39-44 行，`unitName=productEnvName`）向 product 环境拉路由，
+/// 异常吞掉记日志后仍返回 TOPIC_NOT_EXIST（68-70 行）。
 ///
 /// 偏差：std-only 无 client/admin 栈，`adminExt` product-env 拉取不建模
-///（恒视为拉取失败 → TOPIC_NOT_EXIST + FAQ 后缀，与 Java 拉取异常路径一致）；
+///（恒视为拉取失败 → TOPIC_NOT_EXIST + FAQ 后缀，与 Java 68-70 行拉取异常
+/// 路径一致；拉取成功分支因无建模对象不可达）；
 /// `productEnvName` 保留在 `NamesrvControllerConfig` 内作配置键，
 /// 未装配实际拉取语义。
 pub fn cluster_test_request_processor(
@@ -1083,8 +1088,9 @@ fn register_broker_legacy(
 
 /// 注册公共流程（两分支仅 `with_filter` 不同）：
 /// 1. @CFNotNull 缺字段 → SYSTEM_ERROR；2. checksum（bodyCrc32 != 0 才校验，
-/// Java 250-261 行）；3. compressed 拒绝（std-only 无 inflate，见偏差）；
-/// 4. body 解析（wrapper / 裸 DataVersion / 空）；5. 注册；
+/// Java 250-261 行）；3. compressed（新分支 inflate 二进制，
+/// 旧分支忽略标志恒走 JSON，与 Java 一致）；4. body 解析（wrapper /
+/// 裸 DataVersion / 空）；5. 注册；
 /// 6. `RegisterBrokerResponseHeader`（haServerAddr / masterAddr）+
 /// body=`getKVListByNamespace(ORDER_TOPIC_CONFIG)`（Java 242/323 行，
 /// 无表则无 body）+ SUCCESS + remark null。
@@ -1158,21 +1164,44 @@ fn do_register_broker(
         }
     }
 
-    // Java: RegisterBrokerRequestHeader.compressed —— true 时 body 为
-    // RegisterBrokerBody 压缩二进制（deflater 自定义格式）；
-    // std-only 无 inflate 实现，拒绝并报错（偏差见 deviations）。
+    // Java: RegisterBrokerRequestHeader.compressed —— 新分支（203-248 行）经
+    // RegisterBrokerBody.decode(body, isCompressed) 分流（218-220 行）：
+    // true → zlib inflate + 自定义二进制解析（见 decode_compressed_register_body）；
+    // body 为空时 Java 同样走空 wrapper（224-227 行），与标志无关。
+    // 旧分支（287-328 行）忽略该标志恒走 JSON（此处同样忽略：压缩字节落入
+    // JSON 路径即报错，对齐旧分支 fastjson 解码失败上浮）。
     let compressed = request.get_ext_field("compressed").unwrap_or("") == "true";
-    if compressed {
-        let mut resp =
-            RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
-        resp.remark = Some("compressed register body not supported".into());
-        return resp;
-    }
+    let pre_decoded: Option<(
+        Vec<TopicConfigEntry>,
+        crate::common::data_version::DataVersion,
+        Option<Vec<String>>,
+    )> = if compressed && with_filter {
+        match &request.body {
+            Some(body) => match decode_compressed_register_body(body) {
+                Ok((topics, data_version, filter_server_list)) => {
+                    Some((topics, data_version, Some(filter_server_list)))
+                }
+                Err(e) => {
+                    let mut resp = RemotingCommand::create_response(
+                        ResponseCode::SystemError,
+                        request.opaque,
+                    );
+                    resp.remark = Some(e);
+                    return resp;
+                }
+            },
+            // Java 224-227 行：body 空 → 空 wrapper（与下述正常路径一致）
+            None => None,
+        }
+    } else {
+        None
+    };
 
     // topic 配置 + 版本 + filter 列表：std-only 内联 ext 优先（兼容旧调用链），
     // 否则按版本分支解析 body（Java 218-227/300-307 行：body 缺失 → 空 wrapper）
-    let (topics, data_version, filter_server_list) =
-        match parse_register_broker_body(request, with_filter) {
+    let (topics, data_version, filter_server_list) = match pre_decoded {
+        Some(v) => v,
+        None => match parse_register_broker_body(request, with_filter) {
             Ok(v) => v,
             Err(e) => {
                 let mut resp =
@@ -1180,7 +1209,8 @@ fn do_register_broker(
                 resp.remark = Some(e);
                 return resp;
             }
-        };
+        },
+    };
 
     let (_, result): (i64, RegisterBrokerResult) = ctx
         .route_info_manager
@@ -1213,6 +1243,120 @@ fn do_register_broker(
         resp.body = Some(json_value);
     }
     resp
+}
+
+/// Java: `RegisterBrokerBody.decode(byte[], boolean)` 压缩分支
+/// （`common/.../protocol/body/RegisterBrokerBody.java` 98-142 行）——
+/// 新分支 `registerBrokerWithFilterServer`（203-248 行）`compressed=true` 时 body
+/// 为 zlib 包裹的自定义二进制（`encode(compress=true)` 47-96 行，
+/// `Deflater(BEST_COMPRESSION)` 写出）：BE-int 长度 + `DataVersion` JSON、
+/// topic 个数 + 每项（BE-int 长度 + `TopicConfig.encode()` 空格串）、
+/// BE-int 长度 + filterServer `List` JSON。
+///
+/// 解码逐段对齐 98-142 行：`InflaterInputStream` 读数（`readInt/readBytes`
+/// 144-168 行大端；此处 `zip::uncompress` 先 inflate 整流，再按段切分，
+/// 语义等价）→ `DataVersion.decode`（JSON）→ 每项 `new TopicConfig()` +
+/// `decode`（见 `parse_compressed_topic_config`）→ filter `parseArray`
+/// （130-134 行失败只记日志留空表，此处失败 → 空表，不报错）。
+/// 整体失败 → `Err("Failed to decode RegisterBrokerBody: ...")`
+///（对齐 Java 218-227 行 `catch (Exception e) throw new
+/// RemotingCommandException("Failed to decode RegisterBrokerBody", e)`；
+/// 线侧 SYSTEM_ERROR）。
+fn decode_compressed_register_body(
+    body: &[u8],
+) -> Result<
+    (
+        Vec<TopicConfigEntry>,
+        crate::common::data_version::DataVersion,
+        Vec<String>,
+    ),
+    String,
+> {
+    let fail = |e: String| format!("Failed to decode RegisterBrokerBody: {}", e);
+    // Java 103 行：InflaterInputStream 包裹解压（zlib 包裹流校验见 zip::uncompress，
+    // 对齐 `Inflater` 的 header/data-check 语义）
+    let raw = crate::common::zip::uncompress(body).map_err(|e| fail(e))?;
+    let mut pos = 0usize;
+    // Java 150-168 行 readBytes/readInt：定长切分，不足即 EOF 失败
+    let take = |raw: &[u8], pos: &mut usize, n: usize, what: &str| -> Result<Vec<u8>, String> {
+        if *pos + n > raw.len() {
+            return Err(fail(format!("{}截断（需 {} 字节，余 {}）", what, n, raw.len() - *pos)));
+        }
+        let out = raw[*pos..*pos + n].to_vec();
+        *pos += n;
+        Ok(out)
+    };
+    let mut take_int = |raw: &[u8], pos: &mut usize, what: &str| -> Result<i32, String> {
+        let b = take(raw, pos, 4, what)?;
+        // Java 144-148/164-168 行：ByteBuffer 大端
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    // Java 104-106 行：dataVersion 段
+    let dv_len = take_int(&raw, &mut pos, "dataVersion 长度")?;
+    if dv_len < 0 {
+        return Err(fail(format!("dataVersion 长度非法：{}", dv_len)));
+    }
+    let dv_bytes = take(&raw, &mut pos, dv_len as usize, "dataVersion")?;
+    let data_version =
+        crate::common::data_version::DataVersion::decode(&dv_bytes).map_err(|e| fail(e))?;
+    // Java 112-123 行：topicConfig 个数 + 逐项
+    let topic_n = take_int(&raw, &mut pos, "topic 个数")?;
+    if topic_n < 0 {
+        return Err(fail(format!("topic 个数非法：{}", topic_n)));
+    }
+    let mut topics = Vec::new();
+    for _ in 0..topic_n {
+        let len = take_int(&raw, &mut pos, "topic 配置长度")?;
+        if len < 0 {
+            return Err(fail(format!("topic 配置长度非法：{}", len)));
+        }
+        let buf = take(&raw, &mut pos, len as usize, "topic 配置")?;
+        topics.push(parse_compressed_topic_config(&buf).map_err(|e| fail(e))?);
+    }
+    // Java 125-136 行：filterServerList JSON 段
+    let f_len = take_int(&raw, &mut pos, "filterServerList 长度")?;
+    if f_len < 0 {
+        return Err(fail(format!("filterServerList 长度非法：{}", f_len)));
+    }
+    let f_bytes = take(&raw, &mut pos, f_len as usize, "filterServerList")?;
+    let f_json =
+        String::from_utf8(f_bytes).map_err(|_| fail("filterServerList 非 UTF-8".to_string()))?;
+    // Java 130-134 行：parseArray 失败只记日志，留空表（不整体失败）
+    let filter_server_list = json_decode_string_array(f_json.trim()).unwrap_or_default();
+    Ok((topics, data_version, filter_server_list))
+}
+
+/// Java: `TopicConfig#decode`（`common/.../TopicConfig.java` 62-79 行）——
+/// `encode()`（47-60 行）空格串 `"topicName readQueueNums writeQueueNums perm
+/// topicFilterType"`（`SEPARATOR=" "` 22 行）；`split` 段数非 5 → false
+///（此处 `Err`，上浮整包失败）；`topicSysFlag`/`order` 不在串内，
+/// 恒默认 0/false（此处 `topic_sys_flag=0`，见 `TopicConfigEntry` 注）。
+///
+/// `String.split(" ")` 语义：尾部空串丢弃（此处同样处理：
+/// `"a "` → 5 段可解，与 Java 一致）；`valueOf` 非法即抛
+///（`TopicFilterType.java` 19-22 行仅 `SINGLE_TAG`/`MULTI_TAG`，
+/// 此处非法 → `Err` 上浮整包失败）。
+fn parse_compressed_topic_config(buf: &[u8]) -> Result<TopicConfigEntry, String> {
+    let text = std::str::from_utf8(buf).map_err(|_| "topic 配置非 UTF-8".to_string())?;
+    // Java split(SEPARATOR) 尾部空串丢弃语义
+    let mut parts: Vec<&str> = text.split(' ').collect();
+    while parts.last() == Some(&"") {
+        parts.pop();
+    }
+    if parts.len() != 5 {
+        return Err(format!("topic 配置段数非法：{:?}", text));
+    }
+    let parse = |s: &str, what: &str| {
+        s.parse::<i32>()
+            .map_err(|_| format!("topic {} 非整数：{}", what, s))
+    };
+    let read = parse(parts[1], "readQueueNums")?;
+    let write = parse(parts[2], "writeQueueNums")?;
+    let perm = parse(parts[3], "perm")?;
+    if parts[4] != "SINGLE_TAG" && parts[4] != "MULTI_TAG" {
+        return Err(format!("topic topicFilterType 非法：{}", parts[4]));
+    }
+    Ok(TopicConfigEntry::new(parts[0], read, write, perm, 0))
 }
 
 /// 注册 body 解析（三形态，按出现顺序判定）：
@@ -1543,15 +1687,12 @@ fn get_route_info_by_topic(
     match ctx.route_info_manager.get_route_info(topic) {
         Some(mut route) => {
             // Java 355-361 行：orderTopicConf 回填（KV 缺失则不填）；
-            // 默认分支受 orderMessageEnable 门控（Java 读
-            // namesrvController.getNamesrvConfig() live 值，此处读
-            // configuration live；ctx 快照位任一 true 即回填，生产 UPDATE
-            // 路径只翻 live 位，直接构造的单测可置 ctx 位），
-            // cluster-test 覆盖版恒填。
-            if cluster_test
-                || ctx.order_message_enable
-                || ctx.configuration.is_order_message_enable()
-            {
+            // 默认分支门控只读 live `namesrvConfig.isOrderMessageEnable()`
+            //（Java 356 行；`ctx.configuration` 为其 std-only 对等物，
+            // UPDATE 翻转即时生效）；`NamesrvRequestContext.order_message_enable`
+            // 快照位不参与（生产 UPDATE 路径只翻 live 位），
+            // cluster-test 覆盖版恒填（覆盖版无此判断）。
+            if cluster_test || ctx.configuration.is_order_message_enable() {
                 if let Some(conf) = ctx
                     .kv_config_manager
                     .get_kv_config(Some(ORDER_TOPIC_CONFIG_NAMESPACE), Some(topic))
@@ -1577,7 +1718,7 @@ fn get_route_info_by_topic(
     }
 }
 
-/// Java: `DefaultRequestProcessor#getBrokerClusterInfo`（376-380 行）——
+/// Java: `DefaultRequestProcessor#getBrokerClusterInfo`（376-385 行）——
 /// 无请求头；body=`routeInfoManager.getAllClusterInfo()`
 /// （`RouteInfoManager` 67-72 行：`ClusterInfo.encode()` JSON：
 /// brokerAddrTable / clusterAddrTable）；SUCCESS + remark null。
@@ -1590,7 +1731,7 @@ fn get_broker_cluster_info(
     resp
 }
 
-/// Java: `DefaultRequestProcessor#wipeWritePermOfBroker`（382-395 行）——
+/// Java: `DefaultRequestProcessor#wipeWritePermOfBroker`（387-407 行）——
 /// WipeWritePermOfBrokerRequestHeader{brokerName}（@CFNotNull，
 /// 缺 → SYSTEM_ERROR）；`wipeWritePermOfBrokerByLock` 返回摘写权限的
 /// QueueData 条数（`operateWritePermOfBroker` 279-302 行逐条累加），
@@ -1615,7 +1756,7 @@ fn wipe_write_perm_of_broker(
     resp
 }
 
-/// Java: `DefaultRequestProcessor#addWritePermOfBroker`（397-410 行）——
+/// Java: `DefaultRequestProcessor#addWritePermOfBroker`（409-425 行）——
 /// AddWritePermOfBrokerRequestHeader{brokerName}（@CFNotNull，
 /// 缺 → SYSTEM_ERROR）；`addWritePermOfBrokerByLock` 返回加写权限的
 /// QueueData 条数（wipe 的逆操作：`perm = PERM_READ | PERM_WRITE`），
@@ -2448,11 +2589,33 @@ mod tests {
         assert_eq!(ok.code, ResponseCode::Success as i32);
     }
 
-    /// 偏差：compressed=true 的注册体为 deflater 自定义二进制，
-    /// std-only 无 inflate 实现 → SYSTEM_ERROR 明确拒绝（见 deviations）
-    #[test]
-    fn register_compressed_rejected() {
-        let c = ctx();
+    /// Java `RegisterBrokerBody.encode(true)`（47-96 行）压缩体构造：
+    /// 各段 BE-int 长度前缀（`convertIntToByteArray` 144-148 行大端），
+    /// 整体再经 zlib 包裹（Java `Deflater(BEST_COMPRESSION)`；
+    /// 此处 `zip::compress_level(_, 9)` 同为合法 RFC1950 流，线格式互通）。
+    fn compressed_register_body(
+        counter: i64,
+        timestamp: i64,
+        topics: &[(&str, i32, i32, i32, &str)],
+        filter_json: &str,
+    ) -> Vec<u8> {
+        let mut raw = Vec::new();
+        let dv = format!("{{\"counter\":{},\"timestamp\":{}}}", counter, timestamp);
+        raw.extend_from_slice(&(dv.len() as i32).to_be_bytes());
+        raw.extend_from_slice(dv.as_bytes());
+        raw.extend_from_slice(&(topics.len() as i32).to_be_bytes());
+        for (name, r, w, perm, ftype) in topics {
+            // Java `TopicConfig.encode()` 47-60 行空格串
+            let s = format!("{} {} {} {} {}", name, r, w, perm, ftype);
+            raw.extend_from_slice(&(s.len() as i32).to_be_bytes());
+            raw.extend_from_slice(s.as_bytes());
+        }
+        raw.extend_from_slice(&(filter_json.len() as i32).to_be_bytes());
+        raw.extend_from_slice(filter_json.as_bytes());
+        crate::common::zip::compress_level(&raw, 9).expect("测试压缩体须合法")
+    }
+
+    fn compressed_register_request(body: Vec<u8>, version: i16) -> RemotingCommand {
         let mut req = RemotingCommand::create_request(RequestCode::RegisterBroker);
         req.set_ext_field("clusterName", "DefaultCluster");
         req.set_ext_field("brokerName", "broker-a");
@@ -2460,10 +2623,160 @@ mod tests {
         req.set_ext_field("haServerAddr", "127.0.0.1:10912");
         req.set_ext_field("brokerId", "0");
         req.set_ext_field("compressed", "true");
-        req.body = Some(vec![0x78, 0x9c, 0x03, 0x00]);
-        let resp = namesrv_request_processor(&c, &req);
+        req.version = version;
+        req.body = Some(body);
+        req
+    }
+
+    /// Java `registerBrokerWithFilterServer` 203-248 行 +
+    /// `RegisterBrokerBody.decode(body, true)` 98-142 行：
+    /// compressed=true 的 body 经 inflate 后注册，topic/版本/filter 落表。
+    #[test]
+    fn register_compressed_body_inflates_and_registers() {
+        let c = ctx();
+        let req = compressed_register_request(
+            compressed_register_body(
+                7,
+                123456,
+                &[
+                    ("TopicTest", 4, 4, 6, "SINGLE_TAG"),
+                    ("OrderTopic", 2, 2, 4, "MULTI_TAG"),
+                ],
+                "[\"10.0.0.2:8080\"]",
+            ),
+            40, // >= 37（V3_0_11）→ 新分支
+        );
+        assert_eq!(
+            namesrv_request_processor(&c, &req).code,
+            ResponseCode::Success as i32
+        );
+        let route = c
+            .route_info_manager
+            .get_route_info("TopicTest")
+            .expect("压缩注册须建路由");
+        assert_eq!(route.queue_datas[0].read_queue_nums, 4);
+        assert_eq!(route.queue_datas[0].write_queue_nums, 4);
+        assert_eq!(route.queue_datas[0].perm, 6);
+        assert_eq!(
+            route.filter_server_table.get("127.0.0.1:10911"),
+            Some(&vec!["10.0.0.2:8080".to_string()]),
+            "压缩体 filter 落表"
+        );
+        // 版本落 live 表（QUERY_DATA_VERSION 探询可见；DataVersion 104-109 行回填）
+        let stored = c
+            .route_info_manager
+            .query_broker_topic_config("127.0.0.1:10911")
+            .expect("版本须入库");
+        assert_eq!(stored.counter(), 7);
+        assert_eq!(stored.timestamp(), 123456);
+        assert!(
+            c.route_info_manager.get_route_info("OrderTopic").is_some(),
+            "压缩体多 topic 均建路由"
+        );
+    }
+
+    /// 压缩分支失败面：zlib 损坏 / 内容截断 / 非法 topic 串 → SYSTEM_ERROR +
+    /// "Failed to decode RegisterBrokerBody"（对齐 Java 218-220 行
+    /// `RemotingCommandException("Failed to decode RegisterBrokerBody", e)`）；
+    /// filter 段非法 JSON 只留空表不整体失败（Java 130-134 行记日志语义）；
+    /// compressed=true 但 body 为空 → 空 wrapper 注册成功（Java 224-227 行）。
+    #[test]
+    fn register_compressed_body_failures_and_tolerances() {
+        // zlib 头损坏 → inflate 失败
+        let c = ctx();
+        let bad = compressed_register_request(vec![0x00, 0x01, 0x02, 0x03], 40);
+        let resp = namesrv_request_processor(&c, &bad);
         assert_eq!(resp.code, ResponseCode::SystemError as i32);
-        assert!(resp.remark.unwrap().contains("compressed"));
+        assert!(
+            resp.remark.unwrap().contains("Failed to decode RegisterBrokerBody"),
+            "须为整包解码失败文案"
+        );
+        // 合法 zlib 但内容截断（非二进制格式）→ 段切分失败
+        let cut = compressed_register_request(
+            crate::common::zip::compress_level(b"abc", 9).unwrap(),
+            40,
+        );
+        let resp2 = namesrv_request_processor(&c, &cut);
+        assert_eq!(resp2.code, ResponseCode::SystemError as i32);
+        assert!(resp2.remark.unwrap().contains("Failed to decode RegisterBrokerBody"));
+        // 非法 topic 串（段数非 5）→ 整包失败（Java decode 返回 false 上浮）
+        let bad_topic = compressed_register_request(
+            compressed_register_body(1, 2, &[("broken entry", 0, 0, 0, "x")], "[]"),
+            40,
+        );
+        // "broken entry" 含空格 → 切分为 ["broken","entry"] 非 5 段 → 失败
+        let resp3 = namesrv_request_processor(&c, &bad_topic);
+        assert_eq!(resp3.code, ResponseCode::SystemError as i32);
+        assert!(resp3.remark.unwrap().contains("Failed to decode RegisterBrokerBody"));
+
+        // filter 段非法 JSON → 空表容忍，注册成功（Java 130-134 行）
+        let c2 = ctx();
+        let toler = compressed_register_request(
+            compressed_register_body(1, 2, &[("TopicTest", 4, 4, 6, "SINGLE_TAG")], "not json"),
+            40,
+        );
+        assert_eq!(
+            namesrv_request_processor(&c2, &toler).code,
+            ResponseCode::Success as i32
+        );
+        let route = c2.route_info_manager.get_route_info("TopicTest").unwrap();
+        assert!(
+            route.filter_server_table.get("127.0.0.1:10911").unwrap().is_empty(),
+            "filter 非法则留空表"
+        );
+
+        // compressed=true 但 body 为空 → 空 wrapper，注册成功无路由
+        let c3 = ctx();
+        let mut empty = compressed_register_request(vec![], 40);
+        empty.body = None;
+        assert_eq!(
+            namesrv_request_processor(&c3, &empty).code,
+            ResponseCode::Success as i32
+        );
+        assert!(c3.route_info_manager.get_route_info("TopicTest").is_none());
+    }
+
+    /// 旧分支（287-328 行）忽略 compressed 标志恒走 JSON：
+    /// JSON 体 + compressed=true 同样成功（Java 不读标志）；
+    /// 压缩字节落入 JSON 路径即报错（对齐旧分支 fastjson 解码失败上浮）。
+    #[test]
+    fn register_legacy_branch_ignores_compressed_flag() {
+        // JSON 体 + compressed=true → 成功
+        let c = ctx();
+        let wrapper = "{\"dataVersion\":{\"counter\":1,\"timestamp\":2},\"topicConfigTable\":{\"TopicTest\":{\"topicName\":\"TopicTest\",\"readQueueNums\":4,\"writeQueueNums\":4,\"perm\":6,\"topicSysFlag\":0}}}";
+        let mut req = RemotingCommand::create_request(RequestCode::RegisterBroker);
+        req.set_ext_field("clusterName", "DefaultCluster");
+        req.set_ext_field("brokerName", "broker-a");
+        req.set_ext_field("brokerAddr", "127.0.0.1:10911");
+        req.set_ext_field("haServerAddr", "127.0.0.1:10912");
+        req.set_ext_field("brokerId", "0");
+        req.set_ext_field("compressed", "true");
+        req.body = Some(wrapper.as_bytes().to_vec());
+        // version 默认 0 → 旧分支
+        assert_eq!(
+            namesrv_request_processor(&c, &req).code,
+            ResponseCode::Success as i32
+        );
+        assert!(c.route_info_manager.get_route_info("TopicTest").is_some());
+        // 压缩字节 + 旧分支 → SYSTEM_ERROR（JSON 路径解码失败）
+        let c2 = ctx();
+        let mut req2 = RemotingCommand::create_request(RequestCode::RegisterBroker);
+        req2.set_ext_field("clusterName", "DefaultCluster");
+        req2.set_ext_field("brokerName", "broker-a");
+        req2.set_ext_field("brokerAddr", "127.0.0.1:10911");
+        req2.set_ext_field("haServerAddr", "127.0.0.1:10912");
+        req2.set_ext_field("brokerId", "0");
+        req2.set_ext_field("compressed", "true");
+        req2.body = Some(compressed_register_body(
+            1,
+            2,
+            &[("TopicTest", 4, 4, 6, "SINGLE_TAG")],
+            "[]",
+        ));
+        assert_eq!(
+            namesrv_request_processor(&c2, &req2).code,
+            ResponseCode::SystemError as i32
+        );
     }
 
     /// Java decodeCommandCustomHeader（remoting RemotingCommand.java 234-292 行）
@@ -2593,13 +2906,19 @@ mod tests {
     }
 
     /// Java: getRouteInfoByTopic 355-361 行 —— ORDER_TOPIC_CONFIG 有该 topic
-    /// 才回填 orderTopicConf，否则 body 无该键；**门控**：默认
-    /// orderMessageEnable=false 不填（显式置 true 才填）；cluster-test 覆盖版恒填。
+    /// 才回填 orderTopicConf，否则 body 无该键；**门控**：只读 live
+    /// `orderMessageEnable`（`UPDATE` 翻转后回填；快照位不参与）；
+    /// cluster-test 覆盖版恒填。
     #[test]
     fn route_order_topic_conf_fill() {
-        // 门控开：回填发生
-        let mut c = ctx();
-        c.order_message_enable = true;
+        // 门控开（经 UPDATE 翻 live 位）：回填发生
+        let c = ctx();
+        let mut upd = RemotingCommand::create_request(RequestCode::UpdateNamesrvConfig);
+        upd.body = Some("orderMessageEnable=true\n".into());
+        assert_eq!(
+            namesrv_request_processor(&c, &upd).code,
+            ResponseCode::Success as i32
+        );
         let mut put = RemotingCommand::create_request(RequestCode::PutKvConfig);
         put.set_ext_field("namespace", "ORDER_TOPIC_CONFIG");
         put.set_ext_field("key", "TopicTest");
@@ -2622,6 +2941,31 @@ mod tests {
         )
         .unwrap();
         assert!(route2.order_topic_conf.is_none(), "无 KV 则不填");
+    }
+
+    /// Java 356 行门控只读 live 值：快照位为 true 但 live 为 false 时
+    /// 不得回填（OR 门收窄回归钉；生产 UPDATE 路径只翻 live 位）。
+    #[test]
+    fn route_order_fill_ignores_snapshot_bit() {
+        let mut c = ctx();
+        c.order_message_enable = true; // 快照位（UPDATE 不翻此位，不参与门控）
+        let mut put = RemotingCommand::create_request(RequestCode::PutKvConfig);
+        put.set_ext_field("namespace", "ORDER_TOPIC_CONFIG");
+        put.set_ext_field("key", "TopicTest");
+        put.set_ext_field("value", "broker-a:8");
+        namesrv_request_processor(&c, &put);
+        namesrv_request_processor(&c, &register_request("127.0.0.1:10911", 0, "TopicTest:4:4"));
+
+        let mut q = RemotingCommand::create_request(RequestCode::GetTopicRouteInfo);
+        q.set_ext_field("topic", "TopicTest");
+        let route = TopicRouteData::decode_body(
+            &namesrv_request_processor(&c, &q).body.expect("路由必须带 body"),
+        )
+        .unwrap();
+        assert!(
+            route.order_topic_conf.is_none(),
+            "快照位 true 但 live 关：不得回填"
+        );
     }
 
     /// Java `NamesrvController#initialize` 87-101 行 —— 调度常量即 Java 值：
@@ -2932,7 +3276,7 @@ mod tests {
 
     /// Java `NamesrvController` 构造 + `Configuration#update`（174-198 行）——
     /// UPDATE 已知名 namesrv 键经 `properties2Object` 落 live 对象，
-    /// `getRouteInfoByTopic` 355-361 行门控即时翻转（快照位保持 false 兼容旧单测）。
+    /// `getRouteInfoByTopic` 355-361 行门控即时翻转（只读 live，快照位不参与）。
     #[test]
     fn update_order_message_enable_flips_route_gating() {
         let c = ctx(); // 快照位与 live 位默认皆 false
@@ -2956,7 +3300,7 @@ mod tests {
             namesrv_request_processor(&c, &upd).code,
             ResponseCode::Success as i32
         );
-        assert!(!c.order_message_enable, "快照位不受 UPDATE 影响");
+        assert!(!c.order_message_enable, "快照位不受 UPDATE 影响（且不参与门控）");
         assert!(c.configuration.is_order_message_enable(), "live 位须翻转");
         let after = TopicRouteData::decode_body(
             &namesrv_request_processor(&c, &q).body.expect("路由必须带 body"),

@@ -105,6 +105,10 @@ impl CliOptions {
 pub struct ParsedLine {
     /// 长名 → 值（无参选项值为 `None`）。
     values: BTreeMap<String, Option<String>>,
+    /// 裸位置参数（Java `CommandLine.getArgs()`：commons-cli `Parser` 对非
+    /// 选项 token **容忍收集**，不报错——只有未识别的 `-x`/`--x` 抛
+    /// `UnrecognizedOptionException`）。
+    bare: Vec<String>,
 }
 
 impl ParsedLine {
@@ -126,6 +130,11 @@ impl ParsedLine {
     /// Java: `commandLine.getOptionValue(name)`（74 行；缺失/无参 → `None`）。
     pub fn get_option_value(&self, long: &str) -> Option<&str> {
         self.values.get(long).and_then(|v| v.as_deref())
+    }
+
+    /// Java: `commandLine.getArgs()`（裸位置参数，解析容忍收集）。
+    pub fn bare_args(&self) -> &[String] {
+        &self.bare
     }
 
     /// Java: `commandLine.getOptions()`（70 行；此处返回长名→值的定义序快照）。
@@ -183,17 +192,43 @@ impl ServerUtil {
         }
     }
 
-    /// Java: `printCommandLineHelp`（62-66 行；`width=110`，此处返回文本——
-    /// 调用方打印；`autoUsage=true` 形为 `usage: <app> [options]`）。
+    /// Java: `printCommandLineHelp`（62-66 行）→ `HelpFormatter`（commons-cli
+    /// **1.2**，`pom.xml` 定版）：`hf.setWidth(110)` + `printHelp(appName,
+    /// options, true)`（`usage` 为 null 走 **autoUsage** 分支）：
+    /// - 首行 `usage: <app> [-h] [-n <arg>]`——autoUsage 经 `appendOption`
+    ///  （短优名在即**只**打短名；非必填包 `[]`；带参选项补
+    ///   ` <DEFAULT_ARG_NAME>`，常量即 `"arg"`）逐项空格分隔；
+    /// - 选项清单（`renderOptions`，DEFAULT_WIDTH=110 / LEFT_PAD=1 /
+    ///   DESC_PAD=3）→ 此处打印 `-<short>,--<long> <arg>`（commons-cli
+    ///   长行版渲染的收敛形，`<arg>` 字面占位与 Java 同源）。
+    /// 返回文本由调用方打印。
     pub fn print_command_line_help(app_name: &str, options: &CliOptions) -> String {
-        let mut s = format!("usage: {app_name} [options]\n");
-        for o in &options.options {
-            let arg = if o.has_arg {
-                format!(" <{}>", o.long)
+        // autoUsage 行（commons-cli 1.2 `printUsage(pw,width,syntax,options)`；
+        // `defaultSyntaxPrefix = "usage: "`，与 app 名间一个空格）。
+        let mut usage = format!("usage: {app_name}");
+        for (i, o) in options.options.iter().enumerate() {
+            if i > 0 {
+                usage.push(' ');
             } else {
-                String::new()
+                usage.push(' '); // `defaultSyntaxPrefix` 尾空格 + 首项间同一空格。
+            }
+            let opt = if !o.short.is_empty() {
+                format!("-{}", o.short)
+            } else {
+                format!("--{}", o.long)
             };
-            s += &format!(" -{},--{}{}  {}\n", o.short, o.long, arg, o.description);
+            let arg: String = if o.has_arg { " <arg>".to_string() } else { String::new() };
+            usage.push_str(&format!("[{opt}{arg}]"));
+        }
+        usage.push('\n');
+        // 选项清单（`renderOptions` 收敛形；110 宽内不换行）。
+        let mut s = usage;
+        for o in &options.options {
+            let arg: String = if o.has_arg { " <arg>".to_string() } else { String::new() };
+            s += &format!(
+                " -{},--{}{}   {}\n",
+                o.short, o.long, arg, o.description
+            );
         }
         s
     }
@@ -260,7 +295,7 @@ fn parse_args(args: &[String], options: &CliOptions) -> Result<ParsedLine, Strin
             continue;
         }
         if a.starts_with('-') && a.len() > 1 {
-            // `-x value` / `-x`。
+            // `-x value` / `-xv`（合并短选项）`-x`。
             let mut chars = a[1..].chars();
             let short = chars.next().unwrap();
             let rest: String = chars.collect();
@@ -279,14 +314,45 @@ fn parse_args(args: &[String], options: &CliOptions) -> Result<ParsedLine, Strin
                 line.values.insert(def.long.clone(), Some(v));
             } else {
                 if !rest.is_empty() {
-                    return Err(format!("Option does not take an argument: -{short}"));
+                    // Java commons-cli：无参选项后余字符按合并短选项续解析
+                    //（`-ab` = `-a -b`）；未识别 → `UnrecognizedOptionException`。
+                    let mut j = 0usize;
+                    let rest_chars: Vec<char> = rest.chars().collect();
+                    while j < rest_chars.len() {
+                        let c = rest_chars[j];
+                        let sdef = options
+                            .by_short(c)
+                            .ok_or_else(|| format!("Unrecognized option: -{c}"))?;
+                        if sdef.has_arg {
+                            // 带参选项吃余下字符（含跨 token）。
+                            let tail: String = rest_chars[j + 1..].iter().collect();
+                            let v = if !tail.is_empty() {
+                                tail
+                            } else {
+                                i += 1;
+                                args.get(i)
+                                    .ok_or_else(|| {
+                                        format!("Missing argument for option: -{c}")
+                                    })?
+                                    .clone()
+                            };
+                            line.values.insert(sdef.long.clone(), Some(v));
+                            break;
+                        }
+                        line.values.insert(sdef.long.clone(), None);
+                        j += 1;
+                    }
+                } else {
+                    line.values.insert(def.long.clone(), None);
                 }
-                line.values.insert(def.long.clone(), None);
             }
             i += 1;
             continue;
         }
-        return Err(format!("Unrecognized argument: {a}"));
+        // Java commons-cli `Parser`：非选项 token 容忍收集（`CommandLine.getArgs()`），
+        // 不报错——与此前"Unrecognized argument"分叉，修回同形。
+        line.bare.push(a.clone());
+        i += 1;
     }
     Ok(line)
 }
@@ -370,5 +436,61 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn d6_bare_positional_tokens_tolerated_and_collected() {
+        // Java commons-cli `Parser.parse`：非选项 token 容忍收集（`getArgs()`），
+        // 不抛 `ParseException`——此前误报 `Unrecognized argument`，修回同形。
+        let o = opts();
+        let args = vec![
+            "-n".to_string(),
+            "10.0.0.1:9876".to_string(),
+            "positional-a".to_string(),
+            "positional-b".to_string(),
+        ];
+        match ServerUtil::parse_cmd_line("app", &args, &o) {
+            ParseOutcome::Ok(line) => {
+                assert_eq!(line.get_option_value("namesrvAddr"), Some("10.0.0.1:9876"));
+                assert_eq!(line.bare_args(), ["positional-a", "positional-b"]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // 纯位置参数也成功（Java 同样只解析出空 CommandLine）。
+        let only_bare = vec!["x".to_string()];
+        assert!(matches!(
+            ServerUtil::parse_cmd_line("app", &only_bare, &o),
+            ParseOutcome::Ok(_)
+        ));
+    }
+
+    #[test]
+    fn d6_merged_short_flags_like_posix_parser() {
+        // Java commons-cli：无参选项后余字符按合并短选项续解析（`-hh` = `-h -h`）；
+        // 未识别 → 错（`UnrecognizedOptionException` 同形）。
+        let o = opts();
+        match ServerUtil::parse_cmd_line("app", &["-hh".to_string()], &o) {
+            ParseOutcome::HelpRequested { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+        match ServerUtil::parse_cmd_line("app", &["-hz".to_string()], &o) {
+            ParseOutcome::Err { message, .. } => assert!(message.contains("-z")),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn d6_help_text_matches_commons_cli_12_shape() {
+        // commons-cli 1.2 autoUsage（短名 only + [] 包裹 + `<arg>` 字面占位）。
+        let o = opts();
+        let help = ServerUtil::print_command_line_help("app", &o);
+        // usage 行：`-h` 无参、`-n <arg>` 带参，均非必填 → `[]`。
+        assert!(
+            help.starts_with("usage: app [-h] [-n <arg>]\n"),
+            "usage line mismatch: {help:?}"
+        );
+        // 清单行含短长双名与 `<arg>` 占位、描述原文。
+        assert!(help.contains("-h,--help   Print help"));
+        assert!(help.contains("-n,--namesrvAddr <arg>   Name server address list"));
     }
 }

@@ -21,13 +21,15 @@
 //!   同形。
 //! - `incPullTPS`（:138-141，经 `ConsumerStatsManager`）无进程内对端，省略。
 //! - `Thread.sleep(1)`（NO_NEW_MSG `:87`）不隐式休眠：空队列直接推进位点返回。
-//! - 有界单轮纠偏：`consume_from_offset` 无记录时按 Java `:132` 从队尾（`maxOffset`）
-//!   起拉；预置消息全部位于起点之前时首拉即 `OFFSET_ILLEGAL`
-//!   （`offset == max` → `OffsetOverflowOne`，`store/default_message_store.rs`
-//!   判定序；`broker/in_process.rs:map_get_message_status` 映 `OffsetIllegal`，
-//!   且 `next_begin_offset` 不前移），此时回绕到 `min_offset` 重拉一轮
-//!   （每队列至多一次，空队列 `min` 起拉即 `NoNewMsg` 不触发），使单轮可排空；
-//!   Java 无限循环（:64-116）靠后继新消息推进，无此分支。
+//! - 单轮收敛与 Java `while(true)` 的关系：`consume_from_offset` 无记录时按
+//!   Java `:129` 从队尾（`maxOffset`）起拉，全新消费者对预置消息首拉即
+//!   `NO_NEW_MSG`（`offset == max` → `OFFSET_OVERFLOW_ONE → PULL_NOT_FOUND`，
+//!   `PullMessageProcessor.java:315-316`；位点四级回落属 Java 语义，非偏差）。
+//!   Java 靠单实例常驻 `while(true)` + 生产者续发推进（:64-116），位点存于
+//!   实例 `offsetStore`；本树 `OffsetStore` 亦随实例存活（`consumer.rs:331`，
+//!   `shutdown` 不落盘），故 `scan_once`（单圈投影）+ 复用同一实例多轮扫描
+//!   即 Java 形态的有界投影——不回绕位点（Java `OFFSET_ILLEGAL` 分支
+//!   `:89-91` 只推位点不回绕）。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -36,7 +38,10 @@ use crate::broker::in_process::InProcessBroker;
 use crate::client::consumer::{DefaultMQPullConsumer, PullStatus};
 use crate::client::rebalance::MessageQueue;
 
-/// 拉取 `topic` 全队列一遍，返回消息体（Java `:58 doSomething` 收敛为收集返回）。
+/// Java `main`（`PullConsumer.java:38-149`）的单轮投影：建消费者（Java `:40-47`）
+/// → 路由喂入 → 扫一圈（`scan_once`）→ `shutdown`。Java 原文 `shutdown` 被注释
+/// （:146-147）、常驻循环；此处单轮收敛由调用方决定是否再扫（多轮请走
+/// `scan_once` + 同一 `DefaultMQPullConsumer`，位点在实例内存存活，同 Java）。
 pub fn run(
     broker: &Arc<InProcessBroker>,
     group: &str,
@@ -44,17 +49,32 @@ pub fn run(
     max_nums: i32,
 ) -> Result<Vec<String>, String> {
     let consumer = DefaultMQPullConsumer::new(group, Arc::clone(broker));
-    // Java :44-46（`registerTopics` + rebalance 用）。
     consumer.set_register_topics(HashSet::from([topic.to_string()]));
     consumer.start();
-    // 路由调用方喂入（`update_topic_subscribe_info` 要求订阅表已有该 topic，
-    // `start` 的 `copy_subscription` 已复制，`consumer.rs:4231`）。
+    let bodies = scan_once(&consumer, broker, topic, max_nums)?;
+    consumer.shutdown();
+    Ok(bodies)
+}
+
+/// 单圈扫描（Java `:58 doSomething` 收敛为收集返回）：路由喂入（Java 经
+/// rebalance，本树由调用方喂入，`update_topic_subscribe_info` 要求订阅表已有
+/// 该 topic，`start` 的 `copy_subscription` 已复制，`consumer.rs:4240`）→
+/// 逐队列 `consumeFromOffset`（:120-137）→ `pull`（:76）→ 四分支
+/// （:77-95）。
+///
+/// 与 `run` 的差异仅在消费者生命周期：`run` 每调用新建实例（位点随实例
+/// 存活，`consumer.rs:331`），`scan_once` 接收现成实例——多轮扫描间位点
+/// 延续，即 Java 单实例 `while(true)` 的有界投影。
+pub fn scan_once(
+    consumer: &DefaultMQPullConsumer,
+    broker: &Arc<InProcessBroker>,
+    topic: &str,
+    max_nums: i32,
+) -> Result<Vec<String>, String> {
     consumer.update_topic_subscribe_info(topic, crate::example::example_queues(broker, topic));
     let mut bodies = Vec::new();
     for mq in consumer.fetch_subscribe_message_queues(topic)? {
-        let min = consumer.min_offset(&mq).unwrap_or(0).max(0);
-        let mut offset = consume_from_offset(&consumer, &mq)?;
-        let mut corrected = false;
+        let mut offset = consume_from_offset(consumer, &mq)?;
         loop {
             let result = consumer.pull(&mq, "*", offset, max_nums)?;
             match result.pull_status {
@@ -68,13 +88,8 @@ pub fn run(
                     offset = result.next_begin_offset;
                     consumer.update_consume_offset(&mq, offset)?;
                 }
-                // Java :83-93：三分支均推进位点后继续/返回，此处单轮收敛。
-                // 首拉 OFFSET_ILLEGAL 且位点高于 min 时回绕重拉一次（模块注记）。
-                PullStatus::OffsetIllegal if !corrected && offset != min => {
-                    corrected = true;
-                    offset = min;
-                    consumer.update_consume_offset(&mq, offset)?;
-                }
+                // Java :89-98：三分支均推进位点后继续/返回，此处单圈收敛。
+                // OFFSET_ILLEGAL 只接受校正位点（nextBeginOffset），不回绕。
                 _ => {
                     offset = result.next_begin_offset;
                     consumer.update_consume_offset(&mq, offset)?;
@@ -83,7 +98,6 @@ pub fn run(
             }
         }
     }
-    consumer.shutdown();
     Ok(bodies)
 }
 
@@ -107,17 +121,27 @@ mod tests {
     use super::*;
     use crate::example::simple::producer::{self as simple_producer};
 
+    /// Java `while(true)`（:64-116）的有界投影：单实例常驻（位点在实例
+    /// `offsetStore` 存活，同 Java 单 JVM），两圈之间生产者续发——
+    /// 第一圈全新消费者四级回落落 `maxOffset`（:129），拉空建水位；
+    /// 第二圈 `consumeFromOffset` 命中 memory 位点自然排空。
     #[test]
     fn pull_consumer_drains_all_queues() {
         let (broker, dir) = crate::example::test_broker("simple-pull-consumer", 4);
-        simple_producer::run(&broker, "TopicTest", "TagA", "OrderID188", 5).expect("发送应成功");
-        let mut bodies = run(
-            &broker,
+        let consumer = DefaultMQPullConsumer::new(
             "please_rename_unique_group_name_5",
-            "TopicTest",
-            32,
-        )
-        .expect("拉取应成功");
+            Arc::clone(&broker),
+        );
+        consumer.set_register_topics(HashSet::from(["TopicTest".to_string()]));
+        consumer.start();
+        // 第一圈：建水位（offsetStore 未记录 → consumeFromOffset 落
+        // maxOffset=0，消息未发，NO_NEW_MSG）。
+        let first = scan_once(&consumer, &broker, "TopicTest", 32).expect("首轮拉取应成功");
+        assert!(first.is_empty());
+        // 生产者续发（Java 主线程 `while(true)` 期间生产端持续写入）。
+        simple_producer::run(&broker, "TopicTest", "TagA", "OrderID188", 5).expect("发送应成功");
+        // 第二圈：memory 位点 0 起，拉回全部 5 条。
+        let mut bodies = scan_once(&consumer, &broker, "TopicTest", 32).expect("拉取应成功");
         bodies.sort();
         assert_eq!(
             bodies,
@@ -129,6 +153,7 @@ mod tests {
                 "Hello world"
             ]
         );
+        consumer.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -84,6 +84,9 @@ pub trait AsyncNettyRequestProcessor: NettyRequestProcessor {
 pub struct RequestTask {
     /// Java: `runnable`（`run()` 守卫执行体）。
     runnable: Arc<dyn Fn() + Send + Sync>,
+    /// 进程级创建序号（Java `:38` 首项 `runnable.hashCode()` 的 channel-less
+    /// 等价物：Java 闭包匿名类按实例身份哈希，此处以创建序号同形区分）。
+    runnable_id: u64,
     /// Java: `createTimestamp = System.currentTimeMillis()`（构造时冻结）。
     create_timestamp: i64,
     /// Java: `channel`（channel-less：记名 id）。
@@ -92,6 +95,13 @@ pub struct RequestTask {
     pub request_opaque: i32,
     /// Java: `stopRun`（超时/快失败后置 true，`run()` 不再执行）。
     stop_run: AtomicBool,
+}
+
+/// `runnable` 实例身份序号（构造时自增；Java 匿名 Runnable 类默认
+/// `hashCode` 即实例身份的同形投影）。
+fn next_runnable_id() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 impl RequestTask {
@@ -104,6 +114,7 @@ impl RequestTask {
     ) -> Self {
         Self {
             runnable,
+            runnable_id: next_runnable_id(),
             create_timestamp,
             channel_id,
             request_opaque,
@@ -157,9 +168,12 @@ impl PartialEq for RequestTask {
 impl Eq for RequestTask {}
 
 /// Java: `RequestTask#hashCode` —— runnable/createTimestamp/channel/request/stopRun
-/// 组合（`31 * result + ...`）。channel-less 以 `channel_id` 代 channel 哈希。
+/// 组合（`RequestTask.java:37-44`，`31 * result + ...`）。channel-less 以
+/// `channel_id` 代 channel 哈希；`runnable` 经内嵌闭包标识哈希（Java `:38`
+/// 首项 `runnable.hashCode()`；Rust 闭包无默认哈希，以创建序号同形区分实例）。
 impl std::hash::Hash for RequestTask {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.runnable_id.hash(state);
         self.create_timestamp.hash(state);
         self.channel_id.hash(state);
         self.request_opaque.hash(state);

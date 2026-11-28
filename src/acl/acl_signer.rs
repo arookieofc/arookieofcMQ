@@ -11,12 +11,12 @@
 use super::acl_exception::AclException;
 use super::signing_algorithm::SigningAlgorithm;
 
-/// Java: `DEFAULT_CHARSET = UTF-8`（`AclSigner.java:33`）；Rust `&str` 即 UTF-8。
-/// Java: `DEFAULT_ALGORITHM = SigningAlgorithm.HmacSHA1`（34 行）。
-/// Java: `CAL_SIGNATURE_FAILED = 10015`（36 行）。
+/// Java: `DEFAULT_CHARSET = UTF-8`（`AclSigner.java:28`）；Rust `&str` 即 UTF-8。
+/// Java: `DEFAULT_ALGORITHM = SigningAlgorithm.HmacSHA1`（29 行）。
+/// Java: `CAL_SIGNATURE_FAILED = 10015`（31 行）。
 pub const CAL_SIGNATURE_FAILED: i32 = 10015;
 /// Java: `CAL_SIGNATURE_FAILED_MSG = "[%s:signature-failed] unable to calculate a request signature. error=%s"`
-///（37 行）。
+///（32 行）。
 pub const CAL_SIGNATURE_FAILED_MSG: &str =
     "[%s:signature-failed] unable to calculate a request signature. error=%s";
 

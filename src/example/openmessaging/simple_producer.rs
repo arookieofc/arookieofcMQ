@@ -16,11 +16,13 @@
 //!   改为 `url` 形参经 `get_messaging_access_point(url, broker)` 注入
 //!   （broker 显式入参，namesrv 寻址省略）；
 //! - `CountDownLatch(1)`（:49）+ `await/sleep(500)`（:71-72）收敛为
-//!   `FutureListener` 内 `AtomicUsize` 回调计数 + `get_with_timeout` 等待
-//!   （调用方驱动，无隐式休眠；不断言耗时）。
+//!   `FutureListener` 内 `AtomicBool` 释放标志 + `get_with_timeout` 等待
+//!   （调用方驱动，无隐式休眠；不断言耗时；`countDown` 过零 no-op 同形——
+//!   成功 `get` 的重通知（`promise.rs`，`DefaultPromise.java:188-197`）
+//!   多次回调只置一次）。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::broker::in_process::InProcessBroker;
 use crate::openmessaging::access_point::get_messaging_access_point;
@@ -31,17 +33,18 @@ use crate::openmessaging::api::{
 use crate::openmessaging::domain::SendResultImpl;
 use crate::openmessaging::promise::DefaultPromise;
 
-/// 异步回调计数器（Java `:52-60` `FutureListener` 的调用方驱动收敛：
-/// 成功/失败均计一次，对应 `countDownLatch.countDown()` `:60`）。
+/// latch 释放标志（Java `:52-60` `FutureListener` 的调用方驱动收敛：
+/// 成功/失败均释放，对应 `countDownLatch.countDown()` `:60`；`store(true)`
+/// 过零 no-op 同形，多次回调（成功 `get` 重通知）只释放一次）。
 struct AsyncCounter {
-    hits: Arc<AtomicUsize>,
+    released: Arc<AtomicBool>,
 }
 
 impl FutureListener<SendResultImpl> for AsyncCounter {
     fn operation_complete(&self, future: &DefaultPromise<SendResultImpl>) {
-        // Java `:54-59` 成功/失败双分支收敛为统一计数（结果经 promise 透出）。
+        // Java `:54-59` 成功/失败双分支收敛为统一释放（结果经 promise 透出）。
         let _ = future.get_throwable();
-        self.hits.fetch_add(1, Ordering::SeqCst);
+        self.released.store(true, Ordering::SeqCst);
     }
 }
 
@@ -57,26 +60,26 @@ pub fn run(broker: &Arc<InProcessBroker>, url: &str, topic: &str) -> Result<(), 
     let mut sync_msg = producer.create_bytes_message(topic, b"OMS_HELLO_BODY".to_vec());
     let sync_result = producer.send(&mut sync_msg)?;
     assert!(!sync_result.message_id().is_empty());
-    // Java `:51-60` 异步发送 + 监听器回调计数。
-    let hits = Arc::new(AtomicUsize::new(0));
+    // Java `:51-60` 异步发送 + 监听器释放。
+    let released = Arc::new(AtomicBool::new(false));
     let mut async_msg = producer.create_bytes_message(topic, b"OMS_HELLO_BODY".to_vec());
     let promise = producer.send_async(&mut async_msg);
     promise.add_listener(Some(Box::new(AsyncCounter {
-        hits: Arc::clone(&hits),
+        released: Arc::clone(&released),
     }) as Box<dyn FutureListener<SendResultImpl>>));
     let async_result = promise.get_with_timeout(10_000)?;
     assert!(!async_result.message_id().is_empty());
-    // Java `:60 countDown` + `:71 await` 收敛：等的是回调本身（`hits`），
+    // Java `:60 countDown` + `:71 await` 收敛：等的是释放本身（`released`），
     // 而非 promise（`set` 先唤醒等待者、后调监听器，`promise.rs:129-142`）。
     // 慷慨上限轮询，不断言耗时。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while hits.load(Ordering::SeqCst) != 1 {
+    while !released.load(Ordering::SeqCst) {
         if std::time::Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(released.load(Ordering::SeqCst));
     // Java `:66` oneway 发送（无返回值、不抛错）。
     let oneway_msg = producer.create_bytes_message(topic, b"OMS_HELLO_BODY".to_vec());
     producer.send_oneway(&oneway_msg);

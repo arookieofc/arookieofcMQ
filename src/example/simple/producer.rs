@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
 
 //! 同步发送 —— 对齐 `org.apache.rocketmq.example.simple.Producer`
-//! （`rocketmq-all-4.9.2`，`Producer.java:26-51`）。
+//! （`rocketmq-all-4.9.2`，`Producer.java:25-47`）。
 //!
-//! Java 要点：`new DefaultMQProducer("ProducerGroupName")`（:33）→ `start()`
-//! （:35）→ 128 次循环（:37）构造 `Message("TopicTest", "TagA", "OrderID188",
-//! "Hello world")`（:39-42）→ `producer.send(msg)`（:43）→ 打印结果（:45）→
-//! 异常栈（:47-49）→ `shutdown()`（:51）。
+//! Java 要点：`new DefaultMQProducer("ProducerGroupName")`（:28）→ `start()`
+//! （:29）→ 128 次循环（:31）构造 `Message("TopicTest", "TagA", "OrderID188",
+//! "Hello world")`（:34-37）→ `producer.send(msg)`（:38）→ 打印结果（:39）→
+//! 异常栈（:42-44）→ `shutdown()`（:46）。
 //!
 //! 偏差见 `super::super`（`example/mod.rs` OUR DEVIATIONS）；另 body 编码：
-//! Java `getBytes(RemotingHelper.DEFAULT_CHARSET)` 即 UTF-8（:42），
+//! Java `getBytes(RemotingHelper.DEFAULT_CHARSET)` 即 UTF-8（:37），
 //! Rust `str::as_bytes().to_vec()` 同字节。
 
 use std::sync::Arc;
@@ -18,8 +18,8 @@ use crate::broker::in_process::InProcessBroker;
 use crate::client::producer::{DefaultMQProducer, SendError, SendResult};
 use crate::common::message::Message;
 
-/// 发送 `count` 条（Java 默认 128 条 `:37`；吞吐循环保留形状，
-/// 测试只传最小轮数），返回逐条 `SendResult`（Java `:45` 打印同形）。
+/// 发送 `count` 条（Java 默认 128 条 `:31`；吞吐循环保留形状，
+/// 测试只传最小轮数），返回逐条 `SendResult`（Java `:39` 打印同形）。
 pub fn run(
     broker: &Arc<InProcessBroker>,
     topic: &str,

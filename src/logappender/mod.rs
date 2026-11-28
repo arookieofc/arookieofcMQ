@@ -23,16 +23,20 @@
 //!    阈值/filter/closed-started 前置门（`AppenderSkeleton` 阈值、log4j2 `Filter`、
 //!    logback 过滤链 + `isStarted`）收敛为各结构体的 `threshold: Option<Level>`
 //!   （`None` = 未设，全过）+ `filter: Option<EventFilter>`（`None` = 全收）+
-//!    `closed/started` 门，`append` 内统一先行（框架无，调用方直调）。
+//!    `closed/started` 门（log4j2 除外：Java `append :96-99` 仅 `producer` 门，
+//!    `stop :120-135` 不置空字段，停后仍投递——见 `log4j2_appender.rs` 注记），
+//!    `append` 内统一先行（框架无，调用方直调）。
 //!    `LogLog` / log4j2 `ErrorHandler` / logback `addError(ErrorStatus)` 统一收敛为
 //!    `SysLogger` + `last_error` 可观测记录；`errorHandler` 发射点上移至调用方
 //!    （借用形状，逐门恰一次，行为等价）。log4j2 `SerializedLayout`
-//!    缺省（`Builder.java:177`）→ `None`（未设布局 `append` 期记错返回，不 panic；
-//!    Java 为 NPE）；logback `pst`
+//!    缺省（`Builder.java:177`）→ 私有 `SerializedLayout` 等价值（稳定结构化
+//!    文本字节；Java 为 Java 序列化字节，字节不等）；logback `pst`
 //!   （`LoggingEventPreSerializationTransformer`，`:61`）略（只走 `layout` 文本）；
 //!    log4j2 `ignoreExceptions` 存而无抛（Rust 无异常通道，只记错）；
 //!    `locationInfo`（log4j `:80-82`）为 no-op（`LoggingEvent` 构造期已快照
-//!    `thread_name`，语义等价）；`getBytes()` 缺省字符集即 UTF-8 → `into_bytes` 同字节。
+//!    `thread_name`，语义等价）；`getBytes()`/`new String` 取平台缺省字符集
+//!    （log4j `:84/:92`；logback `doLayout` 后 `getBytes()` 同理）→ 本树恒 UTF-8
+//!    （`into_bytes`/`from_utf8_lossy`），非 UTF-8 平台字节不等（故意不仿平台字符集）。
 //! 2. **namesrv 地址 → `&Arc<InProcessBroker>` 显式入参**：Java
 //!    `getInstance(nameServerAddress, group)`（`ProducerInstance.java:55`）经
 //!    `setNamesrvAddr` 做远端寻址；本树 remoting 未落地，`activate_options` /

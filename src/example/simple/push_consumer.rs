@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 
 //! push 消费 —— 对齐 `org.apache.rocketmq.example.simple.PushConsumer`
-//! （`rocketmq-all-4.9.2`，`PushConsumer.java:30-52`）。
+//! （`rocketmq-all-4.9.2`，`PushConsumer.java:30-46`）。
 //!
-//! Java 要点：`new DefaultMQPushConsumer("CID_JODIE_1")`（:33）→
-//! `subscribe("TopicTest", "*")`（:34）→ `setConsumeFromWhere(FIRST)`（:35）→
-//! `setConsumeTimestamp("20181109221800")`（:37，注释写明 wrong time format
-//! 仅 TIMESTAMP 模式消费时生效）→ 注册 `MessageListenerConcurrently`
-//! （:39-44，打印 + `CONSUME_SUCCESS`）→ `start()`（:50）。
+//! Java 要点：`new DefaultMQPushConsumer("CID_JODIE_1")`（:31）→
+//! `subscribe("TopicTest", "*")`（:32）→ `setConsumeFromWhere(FIRST)`（:33）→
+//! `setConsumeTimestamp("20181109221800")`（:35，上邻注释 :34 写明 wrong time
+//! format 仅 TIMESTAMP 模式消费时生效）→ 注册 `MessageListenerConcurrently`
+//! （:36-43，打印 + `CONSUME_SUCCESS`）→ `start()`（:44）。
 //!
 //! 偏差见 `super::super`（`example/mod.rs` OUR DEVIATIONS）；另：
-//! - Java 消费是常驻回调（:50 后进程不退出）；演示收敛为“拉取-回调-返回”
+//! - Java 消费是常驻回调（:44 start 后进程驻留）；演示收敛为“拉取-回调-返回”
 //!   单轮 `run`（经 `pull_and_consume`，`consumer.rs:476`），
 //!   由调用方决定是否循环（与 `quickstart::consumer` 同例）。
 

@@ -157,8 +157,15 @@ pub fn run_pull(
             count += pulled.msg_found_list.len();
             match pulled.pull_status {
                 PullStatus::Found | PullStatus::NoMatchedMsg => {}
-                // Java :127-128（NO_NEW_MSG 跳出换队；OFFSET_ILLEGAL 同落换队）。
-                PullStatus::NoNewMsg | PullStatus::OffsetIllegal => break,
+                // Java :118-129 `switch` 语义：`FOUND/NO_MATCHED_MSG/OFFSET_ILLEGAL`
+                // 仅 `break` 出 switch（留在 `while` 内，用已前推的位点重拉）；
+                // 唯 `NO_NEW_MSG`（:123-124 `break SINGLE_MQ`）换队。
+                // Rust `match` 的空臂 = switch 的 `break`（留循环），`break` = 换队。
+                // 位点在 `:116`（Java 同位）先写表后判态，OffsetIllegal 时用已前推
+                // 位点重拉——与 Java 死磕同形；本演示位点表只前推不回退，正常路径
+                // 首拉即 Found/NoNewMsg，不会触达持续 Illegal 的死转。
+                PullStatus::OffsetIllegal => {}
+                PullStatus::NoNewMsg => break,
             }
         }
         summary.per_queue.push((mq.clone(), count));

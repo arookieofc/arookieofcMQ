@@ -7,9 +7,9 @@
 //!   startConsumeTimeMillis`）。
 //!
 //! OUR DEVIATIONS：`getBody(Class<T>)` 的 `byte[].class` 分支检查（
-//! `BytesMessageImpl.java:33-41`，非法类型抛 `OMSMessageFormatException`）→
+//! `BytesMessageImpl.java:36-43`，非法类型抛 `OMSMessageFormatException`）→
 //! Rust 类型系统静态承担（`body()` 直返字节切片；无非法类型可表达，已注）；
-//! `ToStringBuilder.reflectionToString`（`BytesMessageImpl.java:92-94`）→ 手写
+//! `ToStringBuilder.reflectionToString`（`BytesMessageImpl.java:110-112`）→ 手写
 //! 字段拼接；`ConsumeRequest` 的 `ProcessQueue` 以 `Arc` 持有（多回调共享）；
 //! `MessageExt/MessageQueue` 复用本树 `common`/`client` 类型（同对象，无转换层）。
 //! `ConsumeRequest::message_ext_mut` 显式建模 Java `getMessageExt`
@@ -26,7 +26,7 @@ use crate::common::message::MessageExt;
 // NonStandardKeys / RocketMQConstants
 // ---------------------------------------------------------------------------
 
-/// Java: `NonStandardKeys`（`NonStandardKeys.java:22-33`，10 常量逐字）。
+/// Java: `NonStandardKeys`（`NonStandardKeys.java:19-30`，10 常量逐字）。
 pub struct NonStandardKeys;
 
 impl NonStandardKeys {
@@ -52,7 +52,7 @@ impl NonStandardKeys {
     pub const PULL_MESSAGE_CACHE_CAPACITY: &'static str = "rmq.pull.message.cache.capacity";
 }
 
-/// Java: `RocketMQConstants`（`RocketMQConstants.java:22-29`）。
+/// Java: `RocketMQConstants`（`RocketMQConstants.java:19-26`）。
 pub struct RocketMQConstants;
 
 impl RocketMQConstants {
@@ -64,7 +64,7 @@ impl RocketMQConstants {
 // SendResultImpl
 // ---------------------------------------------------------------------------
 
-/// Java: `SendResultImpl`（`SendResultImpl.java:27-43`）。
+/// Java: `SendResultImpl`（`SendResultImpl.java:22-39`）。
 #[derive(Debug, Clone)]
 pub struct SendResultImpl {
     message_id: String,
@@ -85,7 +85,7 @@ impl SendResultImpl {
         &self.message_id
     }
 
-    /// 仍保留 `properties()`（Java 公开方法，`SendResultImpl.java:41-43`）。
+    /// 仍保留 `properties()`（Java 公开方法，`SendResultImpl.java:37-39`）。
     pub fn properties(&self) -> &KeyValue {
         &self.properties
     }
@@ -95,7 +95,9 @@ impl SendResultImpl {
 // BytesMessageImpl
 // ---------------------------------------------------------------------------
 
-/// Java: `BytesMessageImpl`（`BytesMessageImpl.java:30-95`）。
+/// Java: `BytesMessageImpl`（`BytesMessageImpl.java:26-113`；字段 27-29、
+/// 构造 31-34、`getBody` 36-43、`setBody` 45-49、headers 51-59、`put` 系
+/// 61-107、`toString` 110-112）。
 #[derive(Debug, Clone, Default)]
 pub struct BytesMessageImpl {
     sys_headers: KeyValue,
@@ -170,7 +172,8 @@ impl std::fmt::Display for BytesMessageImpl {
 // ConsumeRequest
 // ---------------------------------------------------------------------------
 
-/// Java: `ConsumeRequest`（`ConsumeRequest.java:27-61`）。
+/// Java: `ConsumeRequest`（`ConsumeRequest.java:23-55`；字段 24-27、
+/// 构造 29-34、getter/setter 36-54）。
 #[derive(Debug, Clone)]
 pub struct ConsumeRequest {
     message_ext: MessageExt,

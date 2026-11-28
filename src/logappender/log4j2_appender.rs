@@ -9,10 +9,11 @@
 //!   携带 Java 原文）；
 //! - 构造体内直连（`:73-93`）→ `build(broker)` 内 `get_instance`（`broker`
 //!   显式入参——见包注记），`catch (Exception e)`（`:84-92`）在进程内形态不可达；
-//! - `SerializedLayout.createLayout()` 缺省（`:177`）→ `None`（未设布局 `append`
-//!   期记错返回，不 panic——见包注记）；
-//! - `stop(timeout, TimeUnit)`（`:120-136`）→ `stop(&mut self) -> bool`
-//!   （超時无可等待之物，恒同步完成 `true`——见包注记）；
+//! - `SerializedLayout.createLayout()` 缺省（`:177`）→ 私有 `SerializedLayout`
+//!   等价值（稳定结构化文本字节；Java 为 Java 序列化字节，字节不等——见包注记）；
+//! - `stop(timeout, TimeUnit)`（`:120-135`）→ `stop(&mut self) -> bool`
+//!   （超時无可等待之物，恒同步完成 `true`；`producer` 字段不清零——
+//!   Java `:120-135` 亦不置空，`append :96-99` 停后仍投递——见包注记）；
 //! - `ErrorHandler` 缺席分支（`:86/:101` 的 `handler != null`）→ `SysLogger` +
 //!   `last_error` 恒记录；`ignoreExceptions` 存而无抛（Rust 无异常通道）。
 
@@ -56,10 +57,8 @@ impl RocketmqLog4j2Appender {
     }
 
     fn append_inner(&mut self, event: &LoggingEvent) {
-        // 框架 `isStarted` 前置门投影（`build` 置 `true`，`stop` 清除）。
-        if !self.started {
-            return;
-        }
+        // Java `append :96-99` 仅查 `null == producer`，无 `isStarted` 门
+        //（`stop :120-135` 亦不置空字段，停后仍投递；`started` 仅 `is_started` 观测）。
         if !self.passes_gates(event) {
             return;
         }
@@ -68,8 +67,8 @@ impl RocketmqLog4j2Appender {
             Some(p) => Arc::clone(p),
             None => return,
         };
-        // Java `:100`（`getLayout().toByteArray(event)`；布局缺席 Java 为 NPE，
-        // 此处记错返回——见包注记）。
+        // Java `:100`（`getLayout().toByteArray(event)`；`Builder :177` 缺省
+        // `SerializedLayout` 故正常恒有布局，`None` 分支仅防御性记错返回——见包注记）。
         let data = match &self.layout {
             Some(layout) => layout.format(event).into_bytes(),
             None => {
@@ -102,7 +101,7 @@ impl RocketmqLog4j2Appender {
         }
     }
 
-    /// Java: `stop`（`:120-136`，`timeout/TimeUnit` 已略——见包注记）。
+    /// Java: `stop`（`:120-135`，`timeout/TimeUnit` 已略——见包注记）。
     pub fn stop(&mut self) -> bool {
         // Java `:121`（`setStopping`）→ 直接进入清理（无中间态可观测）。
         let addr = self.name_server_address.clone();
@@ -111,8 +110,9 @@ impl RocketmqLog4j2Appender {
             .lock()
             .unwrap()
             .remove_and_close(&addr, &group);
-        // Java `:132-133`（`super.stop` + `setStopped`）+ `:126` GC。
-        self.producer = None;
+        // Java `:132-133`（`super.stop` 恒同步完成 + `setStopped`）；
+        // 注意 Java 不置空 `producer` 字段（构造 `:73-93` 持有），故停后
+        // `append :96-99`（仅 `null == producer` 门）仍投递，此处逐字保留。
         self.started = false;
         true
     }
@@ -153,6 +153,11 @@ impl RocketmqLog4j2Appender {
         self.name.as_deref()
     }
 
+    /// 布局对象（log4j2 `AbstractAppender#getLayout` 面；`set_layout` 对应面）。
+    pub fn get_layout(&self) -> Option<&dyn Layout> {
+        self.layout.as_deref()
+    }
+
     /// Java 构造 `ignoreExceptions` 观测（存而无抛——见文件注记）。
     pub fn ignore_exceptions(&self) -> bool {
         self.ignore_exceptions
@@ -187,6 +192,32 @@ impl LoggingAppender for RocketmqLog4j2Appender {
     }
 }
 
+/// Java `SerializedLayout`（`Builder :177` 缺省布局）的 std-only 等价值：
+/// Java 发射 `LogEvent` 的 Java 序列化字节；Rust 无 Java 序列化通道，
+/// 此处发射稳定结构化文本（UTF-8），字节不等但“缺省即有布局”语义等价。
+#[derive(Debug, Clone, Copy, Default)]
+struct SerializedLayout;
+
+impl Layout for SerializedLayout {
+    fn format(&self, event: &LoggingEvent) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            event.level(),
+            event.logger_name(),
+            event.thread_name(),
+            event.message(),
+        )
+    }
+
+    fn ignores_throwable(&self) -> bool {
+        false
+    }
+
+    fn kind(&self) -> &'static str {
+        "SerializedLayout"
+    }
+}
+
 /// Java: `Builder`（`:148-226`；`implements ...Builder<RocketmqLog4j2Appender>`）。
 #[derive(Default)]
 pub struct Builder {
@@ -202,10 +233,12 @@ pub struct Builder {
 }
 
 impl Builder {
-    /// Java: 私有 `Builder()`（`:176-179`；`layout` 缺省 `None`、
+    /// Java: 私有 `Builder()`（`:176-179`；`layout` 缺省
+    /// `SerializedLayout.createLayout()`（`:177`）→ [`SerializedLayout`]，
     /// `ignoreExceptions=true` 逐字——见文件注记）。
     fn new() -> Self {
         Self {
+            layout: Some(Box::new(SerializedLayout)),
             ignore_exceptions: true,
             ..Default::default()
         }
@@ -347,11 +380,43 @@ mod tests {
                 .any(|b| String::from_utf8_lossy(b).contains("hello log4j2")),
             "log4j2 append 消息应可拉回"
         );
-        // `stop` 后门禁：再次 `append` 不再落盘。
+        // Java `stop :120-135` 不置空 `producer`：停后 `append :96-99` 仍投递。
         assert!(appender.stop());
         assert!(!appender.is_started());
         appender.append(&LoggingEvent::now("fqn", "test", Level::INFO, "hello again", None));
-        assert_eq!(drain(&broker, topic).len(), bodies.len());
+        assert_eq!(drain(&broker, topic).len(), bodies.len() + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log4j2_default_layout_sends_without_set_layout() {
+        // Java `Builder :176-179`（`layout = SerializedLayout.createLayout()`）：
+        // 未调 `set_layout` 仍有缺省布局，`append :100` 直接发字节。
+        let (broker, dir) = crate::example::test_broker("logappender-log4j2-deflayout", 4);
+        let topic = "LogappenderLog4j2DefLayout";
+        let mut appender = RocketmqLog4j2Appender::new_builder()
+            .set_name("log4j2-deflayout")
+            .set_topic(topic)
+            .set_name_server_address("logappender-log4j2-deflayout")
+            .set_producer_group("logappender-log4j2-deflayout-group")
+            .build(&broker)
+            .expect("必填齐全时 build 应成功");
+        assert_eq!(
+            appender.get_layout().map(|l| l.kind()),
+            Some("SerializedLayout")
+        );
+        LoggingAppender::append(
+            &mut appender,
+            &LoggingEvent::now("fqn", "test", Level::INFO, "hello default", None),
+        );
+        assert!(appender.last_error().is_none());
+        let bodies = drain(&broker, topic);
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            String::from_utf8_lossy(&bodies[0]).contains("hello default"),
+            "缺省布局字节应可拉回"
+        );
+        appender.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

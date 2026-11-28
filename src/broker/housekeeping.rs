@@ -3,16 +3,16 @@
 //!
 //! | Rust 项 | Java 源（行号为 tag 内文件行） |
 //! |---------|-------------------------------|
-//! | [`ClientHousekeepingService`] | `ClientHousekeepingService.java:28-78` |
-//! | [`CLIENT_HOUSEKEEPING_INTERVAL_MILLIS`] | 同上 `:42-52`（`scheduleAtFixedRate` 10s 初延/10s 周期） |
-//! | [`HousekeepingReport`] | `scanExceptionChannel`（:54-58）三管理器扫描结果汇总 |
+//! | [`ClientHousekeepingService`] | `ClientHousekeepingService.java:30-90` |
+//! | [`CLIENT_HOUSEKEEPING_INTERVAL_MILLIS`] | 同上 `:43-52`（`scheduleAtFixedRate` 10s 初延/10s 周期） |
+//! | [`HousekeepingReport`] | `scanExceptionChannel`（:55-59）三管理器扫描结果汇总 |
 //!
 //! 调用点对齐（Java 行号）：
-//! - `start/scanExceptionChannel`（:36-58）→ [`ClientHousekeepingService::scan_exception_channels`]
+//! - `start/scanExceptionChannel`（:41-59）→ [`ClientHousekeepingService::scan_exception_channels`]
 //!  （producer/consumer/filter-server 三路扫描；无 executor，调用方按
 //!   [`CLIENT_HOUSEKEEPING_INTERVAL_MILLIS`] 周期驱动，见 C5 调用方驱动先例）。
-//! - `onChannelConnect` 空实现（:60-62）→ trait 默认方法（[`crate::remoting::net::ChannelEventListener`] 提供空默认）。
-//! - `onChannelClose/onChannelException/onChannelIdle`（:64-78）→ 同名三方法，
+//! - `onChannelConnect` 空实现（:66-68）→ trait 默认方法（[`crate::remoting::net::ChannelEventListener`] 提供空默认）。
+//! - `onChannelClose/onChannelException/onChannelIdle`（:70-89）→ 同名三方法，
 //!   producer + consumer `doChannelCloseEvent`，filter-server channel-less 无通道键
 //!   （见偏差），由周期扫描覆盖过期摘除。
 //!
@@ -33,11 +33,11 @@ use super::client_manager::{ConsumerManager, ProducerManager};
 use super::controller::FilterServerManager;
 use crate::remoting::net::ChannelEventListener;
 
-/// Java: `ClientHousekeepingService.java:42-52` —— `scheduleAtFixedRate(scan, 10s, 10s)`。
+/// Java: `ClientHousekeepingService.java:43-52` —— `scheduleAtFixedRate(scan, 10s, 10s)`。
 /// 调用方驱动周期（无 executor，见模块注记）。
 pub const CLIENT_HOUSEKEEPING_INTERVAL_MILLIS: u64 = 10_000;
 
-/// Java: `scanExceptionChannel`（:54-58）三路扫描结果汇总
+/// Java: `scanExceptionChannel`（:55-59）三路扫描结果汇总
 /// （`producerManager.scanNotActiveChannel` /
 /// `consumerManager.scanNotActiveChannel` / `filterServerManager.scanNotActiveChannel`）。
 #[derive(Debug, Default)]
@@ -73,7 +73,7 @@ impl ClientHousekeepingService {
         }
     }
 
-    /// Java: `scanExceptionChannel()`（:54-58）——三管理器各扫一遍。
+    /// Java: `scanExceptionChannel()`（:55-59）——三管理器各扫一遍。
     /// 调用方按 [`CLIENT_HOUSEKEEPING_INTERVAL_MILLIS`] 周期调用（`start()` 定时器替代）。
     pub fn scan_exception_channels(&self) -> HousekeepingReport {
         HousekeepingReport {
@@ -83,7 +83,7 @@ impl ClientHousekeepingService {
         }
     }
 
-    /// 三回调公共后端（Java :64-78 三方法体相同：producer + consumer +
+    /// 三回调公共后端（Java :71-89 三方法体相同：producer + consumer +
     /// filter-server 各 `doChannelCloseEvent`）。
     fn on_channel_gone(&self, remote_addr: &str) {
         self.producer_manager.do_channel_close_event(remote_addr);
@@ -93,20 +93,20 @@ impl ClientHousekeepingService {
 }
 
 impl ChannelEventListener for ClientHousekeepingService {
-    /// Java: `onChannelConnect`（:60-62）空实现 → trait 空默认（此处显式空写明对齐）。
+    /// Java: `onChannelConnect`（:66-68）空实现 → trait 空默认（此处显式空写明对齐）。
     fn on_channel_connect(&self, _remote_addr: &str, _channel_id: u64) {}
 
-    /// Java: `onChannelClose`（:64-69）。
+    /// Java: `onChannelClose`（:71-76）。
     fn on_channel_close(&self, remote_addr: &str, _channel_id: u64) {
         self.on_channel_gone(remote_addr);
     }
 
-    /// Java: `onChannelException`（:71-76，与 close 同体）。
+    /// Java: `onChannelException`（:78-83，与 close 同体）。
     fn on_channel_exception(&self, remote_addr: &str, _channel_id: u64) {
         self.on_channel_gone(remote_addr);
     }
 
-    /// Java: `onChannelIdle`（:77-82，与 close 同体）。
+    /// Java: `onChannelIdle`（:85-90，与 close 同体）。
     fn on_channel_idle(&self, remote_addr: &str, _channel_id: u64) {
         self.on_channel_gone(remote_addr);
     }
@@ -124,7 +124,7 @@ mod tests {
         )
     }
 
-    // Java :54-58：空表扫描返回空汇总（周期驱动入口冒烟）。
+    // Java :55-59：空表扫描返回空汇总（周期驱动入口冒烟）。
     #[test]
     fn scan_empty_managers_reports_empty() {
         let svc = service();
@@ -134,7 +134,7 @@ mod tests {
         assert!(report.filter_server_removed.is_empty());
     }
 
-    // Java :60-82：四回调空管理器下无 panic；connect 为显式空实现。
+    // Java :66-90：四回调空管理器下无 panic；connect 为显式空实现。
     #[test]
     fn channel_callbacks_noop_on_empty() {
         let svc = service();

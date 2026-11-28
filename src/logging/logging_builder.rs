@@ -1,4 +1,4 @@
-//! Java: `logging/inner/LoggingBuilder.java` 全文（tag `rocketmq-all-4.9.2`，17-1005 行）。
+//! Java: `logging/inner/LoggingBuilder.java` 全文（tag `rocketmq-all-4.9.2`，1-1230 行）。
 //!
 //! OUR DEVIATIONS：`withLayout/withName` 的空 `appender` NPE（`LoggingBuilder.java`
 //! 66-79 行，`appender.setLayout` 在 `appender==null` 时抛错）→ 布局/名暂存、
@@ -34,7 +34,7 @@ pub fn encoding() -> String {
     std::env::var(LOGGING_ENCODING).unwrap_or_else(|_| "UTF-8".to_string())
 }
 
-/// Java: `LoggingBuilder`（41-1005 行；`newAppenderBuilder/newLayoutBuilder` 入口）。
+/// Java: `LoggingBuilder`（41-1229 行；`newAppenderBuilder/newLayoutBuilder` 入口）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LoggingBuilder;
 
@@ -44,7 +44,7 @@ impl LoggingBuilder {
         AppenderBuilder::new()
     }
 
-    /// Java: `newLayoutBuilder`（`LoggingBuilder.java:880-882`）。
+    /// Java: `newLayoutBuilder`（`LoggingBuilder.java:1150-1152`）。
     pub fn new_layout_builder() -> LayoutBuilder {
         LayoutBuilder::new()
     }
@@ -108,7 +108,8 @@ impl AppenderBuilder {
         self
     }
 
-    /// Java: `withRollingFileAppender`（89-100 行；`maxFileSize` 字符串转整数）。
+    /// Java: `withRollingFileAppender`（95-107 行；`maxFileSize` 经
+    /// `Integer.parseInt` 32 位解析，`LoggingBuilder.java:102`）。
     pub fn with_rolling_file_appender(mut self, file: &str, max_file_size: &str, max_backup_index: usize) -> Self {
         let mut a = RollingFileAppender::new();
         a.set_file(file);
@@ -116,7 +117,16 @@ impl AppenderBuilder {
         a.set_buffered_io(false);
         a.set_encoding(encoding());
         a.set_immediate_flush(true);
-        a.set_maximum_file_size(max_file_size.parse::<u64>().unwrap_or(10 * 1024 * 1024));
+        // Java `Integer.parseInt` 非法/超 `i32` 界抛 `NumberFormatException`；
+        // 此处 `parse::<i32>` 失败即 `panic!`，措辞 `For input string: "..."` 与
+        // 仓内 `NumberFormatException` 对齐口径一致（`remoting/command.rs` 同式）。
+        // 负值：Java 置 `long` 负值（738 行字段）使 `size >= maxFileSize`
+        // （842-843 行）恒真、每次 `rollOver`；此处字段为 `u64`，负值钳为 0
+        // （`size >= 0` 同样恒真，滚动判定语义一致）。
+        let parsed: i32 = max_file_size
+            .parse()
+            .unwrap_or_else(|_| panic!("For input string: \"{max_file_size}\""));
+        a.set_maximum_file_size(parsed.max(0) as u64);
         a.set_max_backup_index(max_backup_index);
         a.activate_options();
         self.appender = Some(Box::new(a));
@@ -171,7 +181,7 @@ impl AppenderBuilder {
     }
 }
 
-/// Java: `LayoutBuilder`（885-907 行）。
+/// Java: `LayoutBuilder`（`LoggingBuilder.java:1154-1174`）。
 #[derive(Default)]
 pub struct LayoutBuilder {
     kind: Option<LayoutKind>,
@@ -260,11 +270,6 @@ impl QuietWriter {
         if let Some(c) = &mut self.count {
             *c = count;
         }
-    }
-
-    /// 替换底层写器（`setWriter/reset` 通道）。
-    fn replace(&mut self, writer: Box<dyn Write + Send>) {
-        self.writer = writer;
     }
 }
 
@@ -371,7 +376,7 @@ impl WriterAppender {
         } else {
             None
         };
-        let should_flush = self.immediate_flush;
+        let should_flush = self.should_flush(event);
         if let Some(qw) = &mut self.qw {
             let mut err: Option<(String, i32)> = None;
             qw.write_str(&text, &mut |m, c| err = Some((m, c)));
@@ -441,9 +446,10 @@ impl WriterAppender {
         self.qw = Some(qw);
     }
 
-    /// Java: `shouldFlush`（596-598 行）。
-    fn should_flush(&self, event: &LoggingEvent) -> bool {
-        event.message().is_empty() || self.immediate_flush
+    /// Java: `shouldFlush`（`LoggingBuilder.java:599-601`）：
+    /// `event != null && immediateFlush`（`event` 引用恒非空 → 仅 `immediate_flush`）。
+    fn should_flush(&self, _event: &LoggingEvent) -> bool {
+        self.immediate_flush
     }
 }
 
@@ -723,9 +729,14 @@ impl RollingFileAppender {
         self.max_backup_index = v;
     }
 
-    /// Java: `setMaximumFileSize/getMaximumFileSize`。
+    /// Java: `setMaximumFileSize`（831-833 行）。
     pub fn set_maximum_file_size(&mut self, v: u64) {
         self.max_file_size = v;
+    }
+
+    /// Java: `getMaximumFileSize`（752-754 行）。
+    pub fn get_maximum_file_size(&self) -> u64 {
+        self.max_file_size
     }
 
     /// 余下 `FileAppender` 透传口（builder 用）。
@@ -1325,7 +1336,7 @@ impl Write for SharedVec {
     }
 }
 
-/// Java: `ConsoleAppender`（1007-1052 行）。
+/// Java: `ConsoleAppender`（`LoggingBuilder.java:1108-1148`）。
 pub struct ConsoleAppender {
     inner: WriterAppender,
     target: String,
@@ -1777,6 +1788,71 @@ mod tests {
         );
         let p = std::env::temp_dir().join(name);
         (p.clone(), p.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    #[should_panic(expected = "For input string")]
+    fn warehouse_rolling_max_file_size_invalid_throws() {
+        // Java: `LoggingBuilder.java:102` `Integer.parseInt` 非法即抛
+        // `NumberFormatException`（旧实现静默回落 10MB）。
+        let _ = LoggingBuilder::new_appender_builder().with_rolling_file_appender(
+            "warehouse-invalid-size.log",
+            "abc",
+            1,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "For input string")]
+    fn warehouse_rolling_max_file_size_overflow_throws() {
+        // Java: `Integer.parseInt("3000000000")` 超 `i32` 界同样抛错。
+        let _ = LoggingBuilder::new_appender_builder().with_rolling_file_appender(
+            "warehouse-overflow-size.log",
+            "3000000000",
+            1,
+        );
+    }
+
+    #[test]
+    fn warehouse_rolling_max_file_size_values() {
+        // Java: `getMaximumFileSize`（752-754 行）；合法值直通，负值钳 0
+        //（Java 置 `long` 负值使 `size >= maxFileSize` 恒真、每次 `rollOver`；
+        // `u64` 字段下 0 同为恒真，滚动判定一致）。
+        let dir = std::env::temp_dir();
+        let tag = format!(
+            "warehouse-size-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let p1 = dir.join(format!("{tag}-v.log")).to_string_lossy().into_owned();
+        let a1 = LoggingBuilder::new_appender_builder()
+            .with_rolling_file_appender(&p1, "1024", 1)
+            .with_layout(LoggingBuilder::new_layout_builder().with_simple_layout().build())
+            .build();
+        assert_eq!(
+            a1.as_any()
+                .downcast_ref::<RollingFileAppender>()
+                .unwrap()
+                .get_maximum_file_size(),
+            1024
+        );
+        let _ = std::fs::remove_file(&p1);
+        let p2 = dir.join(format!("{tag}-n.log")).to_string_lossy().into_owned();
+        let a2 = LoggingBuilder::new_appender_builder()
+            .with_rolling_file_appender(&p2, "-1", 1)
+            .with_layout(LoggingBuilder::new_layout_builder().with_simple_layout().build())
+            .build();
+        assert_eq!(
+            a2.as_any()
+                .downcast_ref::<RollingFileAppender>()
+                .unwrap()
+                .get_maximum_file_size(),
+            0
+        );
+        let _ = std::fs::remove_file(&p2);
     }
 
     #[test]

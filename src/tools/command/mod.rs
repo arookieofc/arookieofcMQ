@@ -440,98 +440,123 @@ pub fn default_registry() -> CommandRegistry {
 /// Java: `CommandUtil.ERROR_MESSAGE`（`command/CommandUtil.java:39-40`）。
 pub const COMMAND_UTIL_ERROR_MESSAGE: &str = "Make sure the specified clusterName exists or the name server connected to is correct.";
 
-fn broker_name_set(
-    admin: &dyn MQAdminExt,
-    cluster_name: &str,
-) -> Result<BTreeSet<String>, AdminError> {
-    let info = admin.examine_broker_cluster_info()?;
-    // 空集合守卫优先：未知集群回空集（Java `fetchMaster*` 系打印 [error] 后回空表，
-    // `fetchBrokerNameByClusterName` 抛异常——见各函数注）。
-    Ok(info.cluster_addr_table.get(cluster_name).cloned().unwrap_or_default())
-}
-
 /// Java: `CommandUtil#fetchMasterAndSlaveDistinguish`
-///（`command/CommandUtil.java:43-75`：masterAddr → slaveAddr 列表；
-/// `brokerData/brokerAddrs == null` 跳过；`id == MASTER_ID` 跳过；未知集群打印 error 回空表）。
+///（`command/CommandUtil.java:43-76`：masterAddr（**可为 null**——`put(masterAddr,..)`
+/// 在判空前，无 master 的 broker 也占 `null` 键；slave 判 `get(id)==null` 留空串，
+/// 仅跳 `id==MASTER_ID`；`brokerData/brokerAddrs == null` 跳过；未知集群
+/// `System.out.printf("[error] %s", ERROR_MESSAGE)` 后回空表）。
+/// `[error]` 行写入 `out`（包注：Java 直打 stdout，此处注入）。
 pub fn fetch_master_and_slave_distinguish(
     admin: &dyn MQAdminExt,
     cluster_name: &str,
-) -> Result<BTreeMap<String, Vec<String>>, AdminError> {
+    out: &mut dyn Write,
+) -> Result<BTreeMap<Option<String>, Vec<String>>, AdminError> {
     use crate::common::mix_all::MASTER_ID;
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut out_map: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
     let info = admin.examine_broker_cluster_info()?;
-    let names = info.cluster_addr_table.get(cluster_name).cloned().unwrap_or_default();
-    if names.is_empty() {
-        return Ok(out);
-    }
+    let names = info.cluster_addr_table.get(cluster_name).cloned();
+    let names = match names {
+        Some(n) => n,
+        // Java 61-66：未知集群打印 `[error]` 后**回空表**（非异常路径）。
+        None => {
+            let _ = write!(out, "[error] {COMMAND_UTIL_ERROR_MESSAGE}");
+            return Ok(out_map);
+        }
+    };
     for broker_name in &names {
         let broker_data: Option<&BrokerData> = info.broker_addr_table.get(broker_name);
         let broker_data = match broker_data {
             Some(b) => b,
+            // Java 49-51：`brokerData == null || getBrokerAddrs() == null` → continue。
             None => continue,
         };
-        let master = match broker_data.broker_addrs.get(&MASTER_ID) {
-            Some(m) => m.clone(),
-            None => continue,
-        };
-        let slaves: Vec<String> = broker_data
-            .broker_addrs
-            .iter()
-            .filter(|(id, addr)| **id != MASTER_ID && !addr.is_empty())
-            .map(|(_, addr)| addr.clone())
-            .collect();
-        out.insert(master, slaves);
+        // Java 53-54：master 取值在判空前，null 亦 put（键 = null）。
+        let master = broker_data.broker_addrs.get(&MASTER_ID).cloned();
+        let slaves_entry = out_map.entry(master).or_default();
+        for (id, addr) in &broker_data.broker_addrs {
+            // Java 57-59：`get(id)==null || id==MASTER_ID` → continue（空串**保留**）。
+            if *id == MASTER_ID {
+                continue;
+            }
+            slaves_entry.push(addr.clone());
+        }
     }
-    let _ = out;
-    Ok(out)
+    Ok(out_map)
 }
 
 /// Java: `CommandUtil#fetchMasterAddrByClusterName`
-///（`command/CommandUtil.java:77-98`：master 地址集；未知集群打印 error 回空集）。
+///（`command/CommandUtil.java:78-103`：master 地址集；未知集群
+/// `System.out.printf("[error] %s", ERROR_MESSAGE)` 后回空集）。
+/// `[error]` 行写入 `out`（包注：Java 直打 stdout，此处注入）。
 pub fn fetch_master_addr_by_cluster_name(
     admin: &dyn MQAdminExt,
     cluster_name: &str,
+    out: &mut dyn Write,
 ) -> Result<HashSet<String>, AdminError> {
     use crate::common::mix_all::MASTER_ID;
     let mut masters = HashSet::new();
     let info = admin.examine_broker_cluster_info()?;
-    if let Some(names) = info.cluster_addr_table.get(cluster_name) {
-        for broker_name in names {
-            if let Some(bd) = info.broker_addr_table.get(broker_name) {
-                if let Some(addr) = bd.broker_addrs.get(&MASTER_ID) {
-                    masters.insert(addr.clone());
+    let names = info.cluster_addr_table.get(cluster_name).cloned();
+    match names {
+        Some(names) => {
+            for broker_name in names {
+                if let Some(bd) = info.broker_addr_table.get(&broker_name) {
+                    if let Some(addr) = bd.broker_addrs.get(&MASTER_ID) {
+                        masters.insert(addr.clone());
+                    }
                 }
             }
+        }
+        // Java 98-100：else 分支 printf `[error]`，仍回集合。
+        None => {
+            let _ = write!(out, "[error] {COMMAND_UTIL_ERROR_MESSAGE}");
         }
     }
     Ok(masters)
 }
 
 /// Java: `CommandUtil#fetchMasterAndSlaveAddrByClusterName`
-///（`command/CommandUtil.java:100-117`：全部地址集；未知集群回空集）。
+///（`command/CommandUtil.java:105-124`：全部地址集；未知集群 printf `[error]` 回空集）。
+/// `[error]` 行写入 `out`（包注：Java 直打 stdout，此处注入）。
 pub fn fetch_master_and_slave_addr_by_cluster_name(
     admin: &dyn MQAdminExt,
     cluster_name: &str,
+    out: &mut dyn Write,
 ) -> Result<HashSet<String>, AdminError> {
     let mut addrs = HashSet::new();
     let info = admin.examine_broker_cluster_info()?;
-    if let Some(names) = info.cluster_addr_table.get(cluster_name) {
-        for broker_name in names {
-            if let Some(bd) = info.broker_addr_table.get(broker_name) {
-                addrs.extend(bd.broker_addrs.values().cloned());
+    let names = info.cluster_addr_table.get(cluster_name).cloned();
+    match names {
+        Some(names) => {
+            for broker_name in names {
+                if let Some(bd) = info.broker_addr_table.get(&broker_name) {
+                    addrs.extend(bd.broker_addrs.values().cloned());
+                }
             }
+        }
+        // Java 119-121：else 分支 printf `[error]`，仍回集合。
+        None => {
+            let _ = write!(out, "[error] {COMMAND_UTIL_ERROR_MESSAGE}");
         }
     }
     Ok(addrs)
 }
 
-/// Java: `CommandUtil#fetchBrokerNameByClusterName`
-///（`command/CommandUtil.java:119-128`：未知/空集群抛异常——此处回 `AdminError::client`）。
+/// Java: `CommandUtil#fetchBrokerNameByClusterName`（:126-134）——
+/// `get(clusterName)` **未判空即 `.isEmpty()`**：未知集群为 `null.isEmpty()`
+/// → NPE；真实空集才 `throw Exception(ERROR_MESSAGE)`。此处未知集群
+/// panic 模拟 NPE（进程内不可恢复错误，同 `mix_all` broker_vip_channel
+/// 先例），空集转 `AdminError::client`。
 pub fn fetch_broker_name_by_cluster_name(
     admin: &dyn MQAdminExt,
     cluster_name: &str,
 ) -> Result<BTreeSet<String>, AdminError> {
-    let names = broker_name_set(admin, cluster_name)?;
+    let info = admin.examine_broker_cluster_info()?;
+    let names = match info.cluster_addr_table.get(cluster_name) {
+        Some(n) => n.clone(),
+        // Java `null.isEmpty()` NPE 同形（:131 行）。
+        None => panic!("NullPointerException: clusterAddrTable.get({cluster_name}) is null"),
+    };
     if names.is_empty() {
         return Err(AdminError::client(COMMAND_UTIL_ERROR_MESSAGE));
     }
@@ -620,7 +645,8 @@ mod tests {
         assert!(strip_subcommand_name(&["only".to_string()]).is_empty());
     }
 
-    // CommandUtil：主从区分（CommandUtil.java:43-75），含 MASTER_ID 跳过与空集守卫。
+    // CommandUtil：主从区分（CommandUtil.java:43-76），含 MASTER_ID 跳过、
+    // null-master 占键、空串 slave 保留与未知集群 `[error]` 打印回空表。
     #[test]
     fn command_util_master_slave() {
         use crate::namesrv::route::BrokerData;
@@ -651,16 +677,70 @@ mod tests {
             .unwrap()
             .cluster_addr_table
             .insert("C".to_string(), ["b0".to_string()].into_iter().collect());
-        let map = fetch_master_and_slave_distinguish(&admin, "C").unwrap();
+        let mut sink = Vec::new();
+        let map = fetch_master_and_slave_distinguish(&admin, "C", &mut sink).unwrap();
         assert_eq!(
-            map.get("10.0.0.1:10911"),
+            map.get(&Some("10.0.0.1:10911".to_string())),
             Some(&vec!["10.0.0.2:10911".to_string()])
         );
-        assert!(fetch_master_and_slave_distinguish(&admin, "NOPE").unwrap().is_empty());
+        assert!(sink.is_empty(), "已知集群不打印 [error]");
+        let mut sink2 = Vec::new();
+        let empty = fetch_master_and_slave_distinguish(&admin, "NOPE", &mut sink2).unwrap();
+        assert!(empty.is_empty());
+        // Java 61-66：未知集群 printf `[error] %s`。
+        assert!(String::from_utf8_lossy(&sink2).contains("[error] Make sure"));
+        // 无 master 的 broker：Java :53-54 null 亦占键（键 = None），slave 留列。
+        admin
+            .inner
+            .cluster_info
+            .lock()
+            .unwrap()
+            .broker_addr_table
+            .insert(
+                "b1".to_string(),
+                BrokerData {
+                    cluster: "C".to_string(),
+                    broker_name: "b1".to_string(),
+                    broker_addrs: {
+                        let mut m = HashMap::new();
+                        m.insert(1i64, String::new()); // 空串地址保留（:57-59 判 null 非 empty）
+                        m
+                    },
+                },
+            );
+        admin
+            .inner
+            .cluster_info
+            .lock()
+            .unwrap()
+            .cluster_addr_table
+            .get_mut("C")
+            .unwrap()
+            .insert("b1".to_string());
+        let mut sink3 = Vec::new();
+        let map2 = fetch_master_and_slave_distinguish(&admin, "C", &mut sink3).unwrap();
+        assert_eq!(
+            map2.get(&None),
+            Some(&vec![String::new()]),
+            "null master 占键 + 空串 slave 保留"
+        );
         assert_eq!(
             fetch_broker_name_by_addr(&admin, "10.0.0.2:10911").unwrap(),
             "b0"
         );
-        assert!(fetch_broker_name_by_cluster_name(&admin, "NOPE").is_err());
+        // 未知集群 → Java `null.isEmpty()` NPE panic（:131 行）。
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = fetch_broker_name_by_cluster_name(&admin, "NOPE");
+        }));
+        assert!(result.is_err(), "未知集群应 panic（NPE 同形）");
+        // 真实空集 → Exception(ERROR_MESSAGE)。
+        admin
+            .inner
+            .cluster_info
+            .lock()
+            .unwrap()
+            .cluster_addr_table
+            .insert("EMPTY".to_string(), BTreeSet::new());
+        assert!(fetch_broker_name_by_cluster_name(&admin, "EMPTY").is_err());
     }
 }

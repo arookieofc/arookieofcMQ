@@ -63,8 +63,12 @@ impl RocketmqLog4jAppender {
     /// Java: `activateOptions`（`:62-72`）——`broker` 显式入参（偏离见包注记）。
     pub fn activate_options(&mut self, broker: &Arc<InProcessBroker>) {
         SysLogger::debug("Getting initial context.");
+        // Java `checkEntryConditions :98-113`（`topic → "No topic"`、否则
+        // `tag → "No tag"` 的 `else-if` 逐字，发射点 `:108` 同形）。
         if !self.check_entry_conditions() {
-            self.report("entry conditions not met for RocketmqLog4jAppender");
+            let name = self.name.as_deref().unwrap_or("");
+            let fail = self.entry_fail().unwrap_or("No topic");
+            self.report(&format!("{fail} for RocketmqLog4jAppender named [{name}]."));
             return;
         }
         let addr = self.name_server_address.clone();
@@ -97,8 +101,9 @@ impl RocketmqLog4jAppender {
         if self.location_info {
             // no-op：见文件注记（Java `:80-82`）。
         }
-        // Java `:83`（`layout.format(event).getBytes()`；布局缺席 Java 为 NPE，
-        // 此处记错返回——见包注记）。
+        // Java `:84`（`layout.format(event).getBytes()` 取平台缺省字符集编码，
+        // 本树恒 UTF-8（`into_bytes`），非 UTF-8 平台字节不等（故意不仿平台字符集——
+        // 见包注记）；布局缺席 Java 为 NPE，此处记错返回）。
         let data = match &self.layout {
             Some(layout) => layout.format(event).into_bytes(),
             None => {
@@ -115,7 +120,8 @@ impl RocketmqLog4jAppender {
             }
         };
         let tag = self.tag.clone();
-        // Java `:88-94`（`sendOneway` + `errorHandler`）。
+        // Java `:88-94`（`sendOneway` + `errorHandler`；`:92` 的 `new String(data)`
+        // 取平台缺省字符集解码，本树恒 UTF-8（`from_utf8_lossy`）——见包注记）。
         if let Err(e) = ProducerInstance::send_with_producer(
             &producer,
             &topic,
@@ -245,6 +251,11 @@ impl RocketmqLog4jAppender {
         self.layout = Some(layout);
     }
 
+    /// 布局对象（log4j `AppenderSkeleton#getLayout` 面；`setLayout` 对应面）。
+    pub fn get_layout(&self) -> Option<&dyn Layout> {
+        self.layout.as_deref()
+    }
+
     /// 阈值门（Java `AppenderSkeleton.threshold` 投影；`None` = 未设）。
     pub fn set_threshold(&mut self, threshold: Option<Level>) {
         self.threshold = threshold;
@@ -340,6 +351,55 @@ mod tests {
         let after = LoggingEvent::now("fqn", "test", Level::ERROR, "hello log4j again", None);
         appender.append(&after);
         assert_eq!(drain(&broker, topic).len(), bodies.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log4j_entry_failure_text_per_gate() {
+        // Java `checkEntryConditions :98-113`：逐门 `No topic`/`No tag` + 附名。
+        let (broker, dir) = crate::example::test_broker("logappender-log4j-gate-text", 1);
+        let mut no_topic = RocketmqLog4jAppender::new();
+        no_topic.set_tag("T");
+        no_topic.activate_options(&broker);
+        assert!(!no_topic.is_ready());
+        assert_eq!(
+            no_topic.last_error(),
+            Some("No topic for RocketmqLog4jAppender named [].")
+        );
+        let mut no_tag = RocketmqLog4jAppender::new();
+        no_tag.set_topic("t");
+        no_tag.activate_options(&broker);
+        assert!(!no_tag.is_ready());
+        assert_eq!(
+            no_tag.last_error(),
+            Some("No tag for RocketmqLog4jAppender named [].")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log4j_utf8_bytes_pinned() {
+        // 字符集偏离钉：Java `:84` 平台缺省编码，本树恒 UTF-8。
+        let (broker, dir) = crate::example::test_broker("logappender-log4j-utf8", 4);
+        let topic = "LogappenderLog4jUtf8";
+        let mut appender = RocketmqLog4jAppender::new();
+        appender.set_topic(topic);
+        appender.set_tag("Utf8Tag");
+        appender.set_name_server_address("logappender-log4j-utf8");
+        appender.set_producer_group("logappender-log4j-utf8-group");
+        appender.set_layout(Box::new(SimpleLayout));
+        appender.activate_options(&broker);
+        let msg = "hello utf8";
+        appender.append(&LoggingEvent::now("fqn", "test", Level::ERROR, msg, None));
+        let bodies = drain(&broker, topic);
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0]
+                .windows(msg.as_bytes().len())
+                .any(|w| w == msg.as_bytes()),
+            "UTF-8 字节应原样落盘"
+        );
+        appender.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

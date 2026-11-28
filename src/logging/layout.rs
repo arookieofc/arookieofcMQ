@@ -1,5 +1,5 @@
 //! Java: `logging/inner/Layout.java` 全文（tag `rocketmq-all-4.9.2`，17-40 行）
-//! + `LoggingBuilder.SimpleLayout/DefaultLayout`（`LoggingBuilder.java:925-1005`）。
+//! + `LoggingBuilder.SimpleLayout/DefaultLayout`（`LoggingBuilder.java:1176-1229`）。
 //!
 //! OUR DEVIATIONS：`DefaultLayout` 的 `SimpleDateFormat("yyyy-MM-dd HH:mm:ss,SSS")`
 //! 为**本地时区**；std 无本地时区 → [`format_timestamp`] 以 UTC 手写 civil
@@ -36,7 +36,7 @@ pub trait Layout: Send + Sync {
     fn kind(&self) -> &'static str;
 }
 
-/// Java: `LoggingBuilder.SimpleLayout`（`LoggingBuilder.java:925-945`）：
+/// Java: `LoggingBuilder.SimpleLayout`（`LoggingBuilder.java:1176-1193`）：
 /// `"<LEVEL> - <msg>\r\n"`。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SimpleLayout;
@@ -55,7 +55,7 @@ impl Layout for SimpleLayout {
     }
 }
 
-/// Java: `LoggingBuilder.DefaultLayout`（`LoggingBuilder.java:949-1005`）：
+/// Java: `LoggingBuilder.DefaultLayout`（`LoggingBuilder.java:1199-1229`）：
 /// `%d{yyyy-MM-dd HH:mm:ss,SSS} %p %c - %m` + 异常行 + `\r\n`。
 /// 时间戳为 UTC（本地时区偏离——见文件注记）。
 #[derive(Debug, Clone, Copy, Default)]

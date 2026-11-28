@@ -5,15 +5,22 @@
 //! - `extFields` null 守卫（62-66 行）：Rust `ext_fields: HashMap` 非空性
 //!   由类型保证（恒初始化），守卫静态不可达，省去——已注。注意空映射不等价
 //!   于 null（Java 空映射仍走 switch + 组包），故不以 `is_empty` 替代。
-//! - `decodeCommandCustomHeader` 反射（100-116 行）：Rust header 经
-//!   `ext_fields` 填充（D1 约定）；三分支改直读 `consumerGroup/topic`
-//!  （`Option` 语义见下—— fail 点与 Java 一致，不抛——已注）。
+//! - `decodeCommandCustomHeader` 反射（`RemotingCommand.java:234-292`）：
+//!   三分支经对应 `*RequestHeader::from_ext_fields` 型解码（99-117 行用键
+//!   `consumerGroup/topic/clientID/queueId/commitOffset`——`@CFNotNull` 缺席
+//!   或错型 → `Err(AclException)` 上抛）；`@CFNullable` 缺席（UNREGISTER 的
+//!   `consumerGroup`）→ `None` → `addResourceAndPerm` no-op
+//!   （`PlainAccessResource.java:80-95`——已注）。
+//!   注：Java 解码逐字段吞错记日志（`RemotingCommand.java:281-283`），
+//!   此处 `@CFNotNull` 按本树 `from_ext_fields` 惯例严格要求，畸形头 fail-closed
+//!   面错（Java 侧容忍的缺界/错型此处 `Err`——已注）。
 //! - `HeartbeatData.decode`（91 行）：`from_json_bytes`（非 UTF-8
 //!   fail-closed，见 `heartbeat_data` 注记）；body 缺席/非法 →
-//!   `AclException`（Java 侧 `catch (Throwable)` 同收敛——已注）。
+//!   `Err(AclException)`（Java 侧 `catch (Throwable)` 同收敛——已注）。
 //! - `catch (Throwable t) → new AclException(t.getMessage(), t)`
-//!   （122-124 行）：`message_cause` 复刻——已注。
-//! - 缺席 ext 键（`topic`/`b`/`originTopic`/`group`/`consumerGroup`）与心跳
+//!   （122-124 行）：`parse` 经 `Result::Err` 面出（trait 签名同步改为可错）——已注。
+//! - 缺席 ext 键（SEND/V2/SEND_BACK/PULL/QUERY 的 `topic`/`b`/`originTopic`/
+//!   `group`/`consumerGroup`，Java 直接读 ext 不经型解码 73-89 行）与心跳
 //!   null `groupName`/`topic`：Java 传 null，`addResourceAndPerm` no-op
 //!  （`PlainAccessResource.java:87-95`），映射可保持 `None`
 //!  （`PlainPermissionManager.java:324-330` 空映射放行——已注）。
@@ -31,6 +38,10 @@ use super::plain_permission_manager::PlainPermissionManager;
 use super::session_credentials::{ACCESS_KEY, SECURITY_TOKEN, SIGNATURE};
 use crate::broker::query_processor::UNIQUE_MSG_QUERY_FLAG;
 use crate::common::heartbeat_data::HeartbeatData;
+use crate::common::protocol_header::{
+    GetConsumerListByGroupRequestHeader, UnregisterClientRequestHeader,
+    UpdateConsumerOffsetRequestHeader,
+};
 use crate::remoting::command::{RemotingCommand, RequestCode};
 
 /// Java: `PlainAccessValidator implements AccessValidator`
@@ -81,8 +92,14 @@ impl PlainAccessValidator {
 }
 
 impl AccessValidator for PlainAccessValidator {
-    /// Java: `parse`（52-136 行）。
-    fn parse(&self, request: &RemotingCommand, remote_addr: &str) -> PlainAccessResource {
+    /// Java: `parse`（52-136 行）：解码错（型头/`HeartbeatData`）经
+    /// `catch (Throwable t) → throw new AclException(t.getMessage(), t)`
+    ///（122-124 行）面出为 `Err`（trait 签名同步可错——`access_validator` 注记）。
+    fn parse(
+        &self,
+        request: &RemotingCommand,
+        remote_addr: &str,
+    ) -> Result<PlainAccessResource, AclException> {
         let mut resource = PlainAccessResource::new();
         // Java:54-58 白名单地址去端口（IPv6 末段截断 quirk 逐项复刻）。
         resource.white_remote_address = Some(match remote_addr.rfind(':') {
@@ -96,121 +113,122 @@ impl AccessValidator for PlainAccessValidator {
         resource.signature = request.ext_fields.get(SIGNATURE).cloned();
         resource.secret_token = request.ext_fields.get(SECURITY_TOKEN).cloned();
 
-        // Java:71-125 switch（`Throwable` 由 `switched` 收敛——见下）。
-        let switched: Result<(), AclException> = (|| {
-            match request.code {
-                // Java:73-75。
-                x if x == RequestCode::SendMessage as i32 => {
-                    resource.add_resource_and_perm(
-                        Self::topic_key(&request.ext_fields, "topic"),
-                        super::permission::PUB,
-                    );
-                }
-                // Java:76-78（`b` 为 `SendMessageRequestHeaderV2` 的 topic 键）。
-                x if x == RequestCode::SendMessageV2 as i32 => {
-                    resource.add_resource_and_perm(
-                        Self::topic_key(&request.ext_fields, "b"),
-                        super::permission::PUB,
-                    );
-                }
-                // Java:79-82。
-                x if x == RequestCode::ConsumerSendMsgBack as i32 => {
-                    resource.add_resource_and_perm(
-                        Self::topic_key(&request.ext_fields, "originTopic"),
-                        super::permission::PUB,
-                    );
-                    let retry = Self::retry_key(&request.ext_fields, "group");
+        // Java:71-121 switch（`catch (Throwable)` 122-124 行 → `?` 面出）。
+        match request.code {
+            // Java:73-75（直接读 ext，不经型解码）。
+            x if x == RequestCode::SendMessage as i32 => {
+                resource.add_resource_and_perm(
+                    Self::topic_key(&request.ext_fields, "topic"),
+                    super::permission::PUB,
+                );
+            }
+            // Java:76-78（`b` 为 `SendMessageRequestHeaderV2` 的 topic 键；直接读 ext）。
+            x if x == RequestCode::SendMessageV2 as i32 => {
+                resource.add_resource_and_perm(
+                    Self::topic_key(&request.ext_fields, "b"),
+                    super::permission::PUB,
+                );
+            }
+            // Java:79-82（直接读 ext）。
+            x if x == RequestCode::ConsumerSendMsgBack as i32 => {
+                resource.add_resource_and_perm(
+                    Self::topic_key(&request.ext_fields, "originTopic"),
+                    super::permission::PUB,
+                );
+                let retry = Self::retry_key(&request.ext_fields, "group");
+                resource
+                    .add_resource_and_perm(retry.as_deref(), super::permission::SUB);
+            }
+            // Java:83-86（直接读 ext）。
+            x if x == RequestCode::PullMessage as i32 => {
+                resource.add_resource_and_perm(
+                    Self::topic_key(&request.ext_fields, "topic"),
+                    super::permission::SUB,
+                );
+                let retry = Self::retry_key(&request.ext_fields, "consumerGroup");
+                resource
+                    .add_resource_and_perm(retry.as_deref(), super::permission::SUB);
+            }
+            // Java:87-89（直接读 ext）。
+            x if x == RequestCode::QueryMessage as i32 => {
+                resource.add_resource_and_perm(
+                    Self::topic_key(&request.ext_fields, "topic"),
+                    super::permission::SUB,
+                );
+            }
+            // Java:90-98 心跳解码。
+            x if x == RequestCode::HeartBeat as i32 => {
+                let body = request
+                    .body
+                    .as_deref()
+                    .ok_or_else(|| AclException::message("HeartbeatData body is missing"))?;
+                let heartbeat = HeartbeatData::from_json_bytes(body)
+                    .map_err(|e| AclException::message_cause(e.clone(), e))?;
+                for data in &heartbeat.consumer_data_set {
+                    // Java:93（`groupName` null → `getRetryTopic` null → no-op）。
+                    let retry =
+                        PlainAccessResource::get_retry_topic(data.group_name.as_deref());
                     resource
                         .add_resource_and_perm(retry.as_deref(), super::permission::SUB);
-                }
-                // Java:83-86。
-                x if x == RequestCode::PullMessage as i32 => {
-                    resource.add_resource_and_perm(
-                        Self::topic_key(&request.ext_fields, "topic"),
-                        super::permission::SUB,
-                    );
-                    let retry = Self::retry_key(&request.ext_fields, "consumerGroup");
-                    resource
-                        .add_resource_and_perm(retry.as_deref(), super::permission::SUB);
-                }
-                // Java:87-89。
-                x if x == RequestCode::QueryMessage as i32 => {
-                    resource.add_resource_and_perm(
-                        Self::topic_key(&request.ext_fields, "topic"),
-                        super::permission::SUB,
-                    );
-                }
-                // Java:90-98 心跳解码。
-                x if x == RequestCode::HeartBeat as i32 => {
-                    let body = request.body.as_deref().ok_or_else(|| {
-                        AclException::message("HeartbeatData body is missing")
-                    })?;
-                    let heartbeat = HeartbeatData::from_json_bytes(body).map_err(|e| {
-                        AclException::message_cause(e.clone(), e)
-                    })?;
-                    for data in &heartbeat.consumer_data_set {
-                        // Java:93（`groupName` null → `getRetryTopic` null → no-op）。
-                        let retry = PlainAccessResource::get_retry_topic(
-                            data.group_name.as_deref(),
+                    for sub in &data.subscription_data_set {
+                        // Java:94-96（topic null → no-op）。
+                        resource.add_resource_and_perm(
+                            sub.topic.as_deref(),
+                            super::permission::SUB,
                         );
-                        resource
-                            .add_resource_and_perm(retry.as_deref(), super::permission::SUB);
-                        for sub in &data.subscription_data_set {
-                            // Java:94-96（topic null → no-op）。
-                            resource.add_resource_and_perm(
-                                sub.topic.as_deref(),
-                                super::permission::SUB,
-                            );
-                        }
                     }
                 }
-                // Java:99-104（直读 ext；`consumerGroup` 缺席 → `"%RETRY%null"`）。
-                x if x == RequestCode::UnregisterClient as i32 => {
-                    let retry = Self::retry_key(&request.ext_fields, "consumerGroup");
-                    resource
-                        .add_resource_and_perm(retry.as_deref(), super::permission::SUB);
-                }
-                // Java:105-110。
-                x if x == RequestCode::GetConsumerListByGroup as i32 => {
-                    let retry = Self::retry_key(&request.ext_fields, "consumerGroup");
-                    resource
-                        .add_resource_and_perm(retry.as_deref(), super::permission::SUB);
-                }
-                // Java:111-117。
-                x if x == RequestCode::UpdateConsumerOffset as i32 => {
-                    let retry = Self::retry_key(&request.ext_fields, "consumerGroup");
-                    resource
-                        .add_resource_and_perm(retry.as_deref(), super::permission::SUB);
-                    resource.add_resource_and_perm(
-                        Self::topic_key(&request.ext_fields, "topic"),
-                        super::permission::SUB,
-                    );
-                }
-                // Java:118-119 default 空分支。
-                _ => {}
             }
-            Ok(())
-        })();
+            // Java:99-104 `decodeCommandCustomHeader(UnregisterClientRequestHeader)`：
+            // `clientID @CFNotNull` 缺席/错型 → `Err`；`consumerGroup @CFNullable`
+            // 缺席 → `None` → `getRetryTopic(null)` null → no-op（80-95 行）。
+            x if x == RequestCode::UnregisterClient as i32 => {
+                let header = UnregisterClientRequestHeader::from_ext_fields(request)
+                    .map_err(AclException::message)?;
+                let retry = PlainAccessResource::get_retry_topic(
+                    header.consumer_group.as_deref(),
+                );
+                resource.add_resource_and_perm(retry.as_deref(), super::permission::SUB);
+            }
+            // Java:105-110 `decodeCommandCustomHeader(GetConsumerListByGroupRequestHeader)`：
+            // `consumerGroup @CFNotNull` 缺席 → `Err`。
+            x if x == RequestCode::GetConsumerListByGroup as i32 => {
+                let header =
+                    GetConsumerListByGroupRequestHeader::from_ext_fields(request)
+                        .map_err(AclException::message)?;
+                let retry = PlainAccessResource::get_retry_topic(Some(
+                    header.consumer_group.as_str(),
+                ));
+                resource.add_resource_and_perm(retry.as_deref(), super::permission::SUB);
+            }
+            // Java:111-117 `decodeCommandCustomHeader(UpdateConsumerOffsetRequestHeader)`：
+            // `consumerGroup/topic/queueId/commitOffset @CFNotNull` 缺席/错型 → `Err`。
+            x if x == RequestCode::UpdateConsumerOffset as i32 => {
+                let header = UpdateConsumerOffsetRequestHeader::from_ext_fields(request)
+                    .map_err(AclException::message)?;
+                let retry = PlainAccessResource::get_retry_topic(Some(
+                    header.consumer_group.as_str(),
+                ));
+                resource.add_resource_and_perm(retry.as_deref(), super::permission::SUB);
+                resource.add_resource_and_perm(
+                    Some(header.topic.as_str()),
+                    super::permission::SUB,
+                );
+            }
+            // Java:118-119 default 空分支。
+            _ => {}
+        }
 
         // Java:126-134 组包（`SIGNATURE` + `UNIQUE_MSG_QUERY_FLAG` 排除，
-        // `TreeMap`→`BTreeMap`）。
+        // `TreeMap`→`BTreeMap`；失败抛 `RuntimeException` → `catch` 收敛 `Err`）。
         let mut map = BTreeMap::new();
         for (k, v) in &request.ext_fields {
             if k != SIGNATURE && k != UNIQUE_MSG_QUERY_FLAG {
                 map.insert(k.clone(), v.clone());
             }
         }
-        if let Ok(content) = acl_utils::combine_request_content(request, &map) {
-            resource.content = Some(content);
-        }
-        // Java:122-124 `catch (Throwable t) → throw new AclException(…)`：
-        // trait `parse` 签名无错位，错体经 `parse_checked` 面出；此处将资源标为
-        // 签名缺席（`validate` 在签名比对必败，fail-closed——`None` 永不等于
-        // 实签名；`content` 照常组包，仅供排障——已注）。
-        if switched.is_err() {
-            resource.signature = None;
-        }
-        resource
+        resource.content = Some(acl_utils::combine_request_content(request, &map)?);
+        Ok(resource)
     }
 
     /// Java: `validate`（138-141 行）。
@@ -260,24 +278,14 @@ impl AccessValidator for PlainAccessValidator {
 }
 
 impl PlainAccessValidator {
-    /// `parse` 的可错形态（Java `catch (Throwable t) → AclException`
-    /// 122-124 行的面出点；trait `parse` 签名无错位，按 Java 签名保持，
-    /// 需要错因的调用方走此入口）。
+    /// `parse` 的别名入口（历史兼容：trait `parse` 曾为无错位签名时，
+    /// 错因经此面出；现 `parse` 本体已可错，此处直转——行为一致）。
     pub fn parse_checked(
         &self,
         request: &RemotingCommand,
         remote_addr: &str,
     ) -> Result<PlainAccessResource, AclException> {
-        // 心跳/体缺席是唯一可错源（其余分支全为纯映射）；此处复核。
-        if request.code == RequestCode::HeartBeat as i32 {
-            let body = request
-                .body
-                .as_deref()
-                .ok_or_else(|| AclException::message("HeartbeatData body is missing"))?;
-            HeartbeatData::from_json_bytes(body)
-                .map_err(|e| AclException::message_cause(e.clone(), e))?;
-        }
-        Ok(AccessValidator::parse(self, request, remote_addr))
+        AccessValidator::parse(self, request, remote_addr)
     }
 }
 
@@ -340,7 +348,7 @@ mod tests {
         // Java: `contentTest`（65-80 行）+ `parse`（52-136 行）组包语义。
         let (_g, v) = validator();
         let (_hook, req) = signed_send("topicB");
-        let resource = AccessValidator::parse(&v, &req, "192.168.0.1");
+        let resource = AccessValidator::parse(&v, &req, "192.168.0.1").unwrap();
         // 白名单地址去端口（无端口输入即原文）。
         assert_eq!(resource.white_remote_address.as_deref(), Some("192.168.0.1"));
         assert_eq!(resource.request_code, RequestCode::SendMessage as i32);
@@ -360,7 +368,7 @@ mod tests {
             sig
         );
         // 带端口输入去端口。
-        let r2 = AccessValidator::parse(&v, &req, "127.0.0.1:9876");
+        let r2 = AccessValidator::parse(&v, &req, "127.0.0.1:9876").unwrap();
         assert_eq!(r2.white_remote_address.as_deref(), Some("127.0.0.1"));
         // ADDRESOURCE：topicB → PUB。
         assert_eq!(
@@ -379,13 +387,13 @@ mod tests {
         // SEND_MESSAGE_V2 取 `b` 键。
         let mut r = mk(RequestCode::SendMessageV2);
         r.ext_fields.insert("b".to_string(), "topicC".to_string());
-        let p = AccessValidator::parse(&v, &r, "9.9.9.9");
+        let p = AccessValidator::parse(&v, &r, "9.9.9.9").unwrap();
         assert!(p.resource_perm_map.as_ref().unwrap().contains_key("topicC"));
         // CONSUMER_SEND_MSG_BACK 双键。
         let mut r = mk(RequestCode::ConsumerSendMsgBack);
         r.ext_fields.insert("originTopic".to_string(), "topicO".to_string());
         r.ext_fields.insert("group".to_string(), "groupO".to_string());
-        let p = AccessValidator::parse(&v, &r, "9.9.9.9");
+        let p = AccessValidator::parse(&v, &r, "9.9.9.9").unwrap();
         let m = p.resource_perm_map.as_ref().unwrap();
         assert!(m.contains_key("topicO"));
         assert!(m.contains_key(PlainAccessResource::get_retry_topic(Some("groupO")).as_deref().unwrap()));
@@ -394,57 +402,84 @@ mod tests {
         r.ext_fields.insert("topic".to_string(), "topicP".to_string());
         r.ext_fields
             .insert("consumerGroup".to_string(), "groupP".to_string());
-        let p = AccessValidator::parse(&v, &r, "9.9.9.9");
+        let p = AccessValidator::parse(&v, &r, "9.9.9.9").unwrap();
         let m = p.resource_perm_map.as_ref().unwrap();
         assert!(m.contains_key("topicP"));
         assert!(m.contains_key(PlainAccessResource::get_retry_topic(Some("groupP")).as_deref().unwrap()));
         // QUERY_MESSAGE 单键。
         let mut r = mk(RequestCode::QueryMessage);
         r.ext_fields.insert("topic".to_string(), "topicQ".to_string());
-        let p = AccessValidator::parse(&v, &r, "9.9.9.9");
+        let p = AccessValidator::parse(&v, &r, "9.9.9.9").unwrap();
         assert!(p.resource_perm_map.as_ref().unwrap().contains_key("topicQ"));
-        // UNREGISTER_CLIENT / GET_CONSUMER_LIST_BY_GROUP / UPDATE_CONSUMER_OFFSET。
+        // UNREGISTER_CLIENT：型头解码（`clientID @CFNotNull` 必备；
+        // `consumerGroup @CFNullable` 缺席 → no-op）。
         let mut r = mk(RequestCode::UnregisterClient);
+        r.ext_fields.insert("clientID".to_string(), "cidU".to_string());
         r.ext_fields
             .insert("consumerGroup".to_string(), "groupU".to_string());
-        let p = AccessValidator::parse(&v, &r, "9.9.9.9");
+        let p = AccessValidator::parse(&v, &r, "9.9.9.9").unwrap();
         assert!(p
             .resource_perm_map
             .as_ref()
             .unwrap()
             .contains_key(PlainAccessResource::get_retry_topic(Some("groupU")).as_deref().unwrap()));
+        // UNREGISTER 缺 `consumerGroup`（nullable）→ 解码通过，映射保持 `None`；
+        // `checkPerm` 空映射直接放行（`PlainPermissionManager.java:324-330`）。
+        let mut r = mk(RequestCode::UnregisterClient);
+        r.ext_fields.insert("clientID".to_string(), "cidU".to_string());
+        let p = AccessValidator::parse(&v, &r, "9.9.9.9").unwrap();
+        assert!(p.resource_perm_map.is_none());
+        let owned = PlainAccessResource::new();
+        assert!(PlainPermissionManager::check_perm(&p, &owned).is_ok());
+        // UNREGISTER 缺 `clientID`（`@CFNotNull`）→ `Err`（Java 122-124 行抛）。
+        let r = mk(RequestCode::UnregisterClient);
+        assert!(AccessValidator::parse(&v, &r, "9.9.9.9").is_err());
+        // GET_CONSUMER_LIST_BY_GROUP：`consumerGroup @CFNotNull`。
         let mut r = mk(RequestCode::GetConsumerListByGroup);
         r.ext_fields
             .insert("consumerGroup".to_string(), "groupG".to_string());
-        let p = AccessValidator::parse(&v, &r, "9.9.9.9");
+        let p = AccessValidator::parse(&v, &r, "9.9.9.9").unwrap();
         assert!(p
             .resource_perm_map
             .as_ref()
             .unwrap()
             .contains_key(PlainAccessResource::get_retry_topic(Some("groupG")).as_deref().unwrap()));
+        // GET_LIST 缺 `consumerGroup` → `Err`。
+        let r = mk(RequestCode::GetConsumerListByGroup);
+        assert!(AccessValidator::parse(&v, &r, "9.9.9.9").is_err());
+        // UPDATE_CONSUMER_OFFSET：四键 `@CFNotNull` 全备。
         let mut r = mk(RequestCode::UpdateConsumerOffset);
         r.ext_fields
             .insert("consumerGroup".to_string(), "groupW".to_string());
         r.ext_fields.insert("topic".to_string(), "topicW".to_string());
-        let p = AccessValidator::parse(&v, &r, "9.9.9.9");
+        r.ext_fields.insert("queueId".to_string(), "3".to_string());
+        r.ext_fields.insert("commitOffset".to_string(), "42".to_string());
+        let p = AccessValidator::parse(&v, &r, "9.9.9.9").unwrap();
         let m = p.resource_perm_map.as_ref().unwrap();
         assert!(m.contains_key(PlainAccessResource::get_retry_topic(Some("groupW")).as_deref().unwrap()));
         assert!(m.contains_key("topicW"));
-        // 缺 consumerGroup/topic → Java null → no-op（`PlainAccessResource.java:87-95`）：
-        // 资源映射保持 `None`；`checkPerm` 空映射直接放行
-        // （`PlainPermissionManager.java:324-330`）。
-        let r = mk(RequestCode::UpdateConsumerOffset);
-        let p = AccessValidator::parse(&v, &r, "9.9.9.9");
-        assert!(p.resource_perm_map.is_none());
-        let owned = PlainAccessResource::new();
-        assert!(PlainPermissionManager::check_perm(&p, &owned).is_ok());
+        // UPDATE 缺 `queueId` → `Err`（Java `catch (Throwable)` 收敛；
+        // Java 逐字段吞错记日志的宽容形态此处按 `from_ext_fields` 惯例严格化——见包头注记）。
+        let mut r = mk(RequestCode::UpdateConsumerOffset);
+        r.ext_fields
+            .insert("consumerGroup".to_string(), "groupW".to_string());
+        r.ext_fields.insert("topic".to_string(), "topicW".to_string());
+        assert!(AccessValidator::parse(&v, &r, "9.9.9.9").is_err());
+        // UPDATE 错型 `queueId` → `Err`。
+        let mut r = mk(RequestCode::UpdateConsumerOffset);
+        r.ext_fields
+            .insert("consumerGroup".to_string(), "groupW".to_string());
+        r.ext_fields.insert("topic".to_string(), "topicW".to_string());
+        r.ext_fields.insert("queueId".to_string(), "not-a-number".to_string());
+        r.ext_fields.insert("commitOffset".to_string(), "42".to_string());
+        assert!(AccessValidator::parse(&v, &r, "9.9.9.9").is_err());
         // 端到端：无 topic 的 SEND_MESSAGE，DENY-default 账目，有效签名，
         // 非白名单地址 → Java 放行（`checkPerm` 空映射 `return`）。
         let creds = SessionCredentials::with_token("RocketMQ", "12345678", "87654321");
         let hook = AclClientRpcHook::new(creds);
         let mut r = mk(RequestCode::SendMessage);
         hook.do_before_request("", &mut r);
-        let p = AccessValidator::parse(&v, &r, "9.9.9.9");
+        let p = AccessValidator::parse(&v, &r, "9.9.9.9").unwrap();
         assert!(p.resource_perm_map.is_none());
         assert!(v.validate(&p as &dyn AccessResource).is_ok());
     }
@@ -462,7 +497,7 @@ mod tests {
         hb.consumer_data_set.push(consumer);
         let mut r = RemotingCommand::create_request(RequestCode::HeartBeat);
         r.body = Some(hb.to_json_bytes());
-        let p = AccessValidator::parse(&v, &r, "9.9.9.9");
+        let p = AccessValidator::parse(&v, &r, "9.9.9.9").unwrap();
         let m = p.resource_perm_map.as_ref().unwrap();
         assert!(m.contains_key(PlainAccessResource::get_retry_topic(Some("groupH")).as_deref().unwrap()));
         assert!(m.contains_key("topicH"));
@@ -477,7 +512,7 @@ mod tests {
         hb_null.consumer_data_set.push(consumer_null);
         let mut r_null = RemotingCommand::create_request(RequestCode::HeartBeat);
         r_null.body = Some(hb_null.to_json_bytes());
-        let p_null = AccessValidator::parse(&v, &r_null, "9.9.9.9");
+        let p_null = AccessValidator::parse(&v, &r_null, "9.9.9.9").unwrap();
         assert!(p_null.resource_perm_map.is_none());
         // 坏 body → `parse_checked` 面错（Java `catch (Throwable)`）。
         let mut bad = RemotingCommand::create_request(RequestCode::HeartBeat);

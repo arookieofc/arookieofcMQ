@@ -18,6 +18,8 @@
 //! → 同名 + `_with_*` 后缀方法（语义一一对应）。
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use super::domain::{BytesMessageImpl, SendResultImpl};
 use super::promise::DefaultPromise;
@@ -353,16 +355,81 @@ pub trait MessageListener: Send + Sync {
 }
 
 /// Java: `MessageListener.Context`（`attributes()` + `ack()`）。
+///
+/// `ack()` 的跨线程语义（`PushConsumerImpl.java:184-206`）：监听器可在另一线程
+/// `ack`，`consumeMessage` 经 `CountDownLatch.await(max(0, timeout-costs))`
+/// （`:199-204`）等待；此处以 [`ListenerAckHandle`]（`Condvar` 定时等待）同形。
 #[derive(Debug, Clone)]
 pub struct ListenerContext {
     /// 上下文属性（含 `MESSAGE_CONSUME_STATUS`）。
     pub properties: KeyValue,
     /// 是否已确认。
     pub acked: bool,
+    /// 跨线程确认句柄（`CountDownLatch` 同形，可克隆后在它线程 `ack`）。
+    ack_handle: ListenerAckHandle,
+}
+
+/// Java `CountDownLatch(1)`（`PushConsumerImpl.java:180`）的进程内同形：
+/// `ack()` 置位 + 唤醒等待者；`wait_for_ack` 定时等待（`await` 同形），
+/// 中断/超时按 Java `:202-204`（`catch InterruptedException` 忽略）直接返回。
+#[derive(Debug, Clone)]
+pub struct ListenerAckHandle {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ListenerAckHandle {
+    /// 新闭锁（未确认态）。
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    /// Java `CountDownLatch.countDown()`（`PushConsumerImpl.java:192`）。
+    pub fn ack(&self) {
+        let (flag, cond) = &*self.inner;
+        *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cond.notify_all();
+    }
+
+    /// Java `sync.await(max(0, timeout-costs), MILLISECONDS)`（`:202`）：
+    /// 等待确认至多 `budget_ms` 毫秒；返回是否已确认（超时/中断按 `:202-204`
+    /// 忽略，调用方随后按现状读 `MESSAGE_CONSUME_STATUS`）。
+    pub fn wait_for_ack(&self, budget_ms: u64) -> bool {
+        let (flag, cond) = &*self.inner;
+        let mut acked = flag.lock().unwrap_or_else(|e| e.into_inner());
+        if *acked {
+            return true;
+        }
+        if budget_ms == 0 {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(budget_ms);
+        while !*acked {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, result) = cond
+                .wait_timeout(acked, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            acked = guard;
+            if result.timed_out() {
+                break;
+            }
+        }
+        *acked
+    }
+}
+
+impl Default for ListenerAckHandle {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ListenerContext {
-    /// 新上下文（状态初值 `RECONSUME_LATER`，`PushConsumerImpl.java:191` 逐字）。
+    /// 新上下文（状态初值 `RECONSUME_LATER`，`PushConsumerImpl.java:182` 逐字）。
     pub fn new() -> Self {
         let mut properties = KeyValue::new();
         properties.put(
@@ -372,6 +439,7 @@ impl ListenerContext {
         Self {
             properties,
             acked: false,
+            ack_handle: ListenerAckHandle::new(),
         }
     }
 
@@ -380,13 +448,20 @@ impl ListenerContext {
         &self.properties
     }
 
-    /// Java: `ack()`（置 `CONSUME_SUCCESS` + 释放等待）。
+    /// Java: `ack()`（`PushConsumerImpl.java:190-195`：置 `CONSUME_SUCCESS` +
+    /// 释放等待）。
     pub fn ack(&mut self) {
         self.properties.put(
             super::domain::NonStandardKeys::MESSAGE_CONSUME_STATUS,
             "CONSUME_SUCCESS",
         );
         self.acked = true;
+        self.ack_handle.ack();
+    }
+
+    /// 跨线程确认句柄（`CountDownLatch` 同形；监听器可克隆后在它线程确认）。
+    pub fn ack_handle(&self) -> ListenerAckHandle {
+        self.ack_handle.clone()
     }
 }
 
@@ -553,5 +628,28 @@ mod tests {
         assert!(!kv.contains_key("missing"));
         assert_eq!(kv.get_string_or("missing", "dflt"), "dflt");
         assert_eq!(kv.get_long_or(BuiltinKeys::TIMEOUT, 7), 7);
+    }
+
+    #[test]
+    fn d6_listener_ack_handle_cross_thread_release() {
+        // Java `CountDownLatch(1)` 同形（`PushConsumerImpl.java:180-204`）：
+        // 初值未确认（`RECONSUME_LATER`，`:182`），它线程 `ack` 后等待释放，
+        // 零预算不等（`await(max(0, …))`，`:202`）。
+        let ctx = ListenerContext::new();
+        assert!(!ctx.acked);
+        assert_eq!(
+            ctx.attributes()
+                .get_string(crate::openmessaging::domain::NonStandardKeys::MESSAGE_CONSUME_STATUS)
+                .as_deref(),
+            Some("RECONSUME_LATER")
+        );
+        let handle = ctx.ack_handle();
+        assert!(!handle.wait_for_ack(0));
+        let releaser = handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            releaser.ack();
+        });
+        assert!(handle.wait_for_ack(5_000));
     }
 }

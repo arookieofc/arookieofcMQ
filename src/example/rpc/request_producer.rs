@@ -29,6 +29,13 @@ pub fn run(
     producer.start();
     // Java :37-39（tag 空串；`RemotingHelper.DEFAULT_CHARSET` 即 UTF-8）。
     let mut msg = Message::new(topic, Some(""), None, b"Hello world".to_vec());
+    // 演示侧预置 `CLUSTER`：Java 由 broker 落库时注入
+    // （`SendMessageProcessor.java:301`），进程内直发无此段，回执组装
+    // （`MessageUtil.java:31-46` 门控）要求请求携带。
+    msg.put_property(
+        crate::common::message::message_const::PROPERTY_CLUSTER,
+        "TestCluster",
+    );
     let reply = producer.request(&mut msg, ttl_ms);
     producer.shutdown();
     reply
@@ -49,7 +56,6 @@ mod tests {
             super::super::response_consumer::run(
                 &responder,
                 "RequestTopic",
-                "REPLY_TOPIC_IN_PROCESS",
                 "please_rename_unique_group_name",
                 "please_rename_unique_group_name",
                 b"reply message contents.",

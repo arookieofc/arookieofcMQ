@@ -12,7 +12,8 @@ use crate::remoting::command::CommandCustomHeader;
 pub const DEFAULT_PRODUCER_GROUP: &str = "DEFAULT_PRODUCER";
 /// 默认消费者组
 pub const DEFAULT_CONSUMER_GROUP: &str = "DEFAULT_CONSUMER";
-/// Java: MixAll.DEFAULT_TOPIC —— 自动创建 Topic 的默认 Key
+/// Java: TopicValidator.AUTO_CREATE_TOPIC_KEY_TOPIC（TopicValidator.java:30）——
+/// 自动创建 Topic 的默认 Key
 pub const DEFAULT_TOPIC: &str = "TBW102";
 /// RocketMQ 系统 Namespace
 pub const RK_SYS_TOPIC_PREFIX: &str = "RMQ_SYS_";
@@ -27,7 +28,7 @@ pub const CID_RMQ_SYS_PREFIX: &str = "CID_RMQ_SYS_";
 pub const DEFAULT_CONSUMER_TIMEOUT_MILLIS: i64 = 15 * 60 * 1000;
 /// Java: MixAll.NAMESRV_ADDR_ENV（MixAll.java:50）
 pub const NAMESRV_ADDR_ENV: &str = "NAMESRV_ADDR";
-/// Java: MixAll.ROCKETMQ_HOME_ENV（MixAll.java:52）—— `BrokerStartup:145-148`
+/// Java: MixAll.ROCKETMQ_HOME_ENV（MixAll.java:48）—— `BrokerStartup:145-148`
 /// rocketmqHome 检查的环境变量源
 pub const ROCKETMQ_HOME_ENV: &str = "ROCKETMQ_HOME";
 /// Java: MixAll.NAMESRV_ADDR_PROPERTY（MixAll.java:51）
@@ -49,7 +50,7 @@ pub const DLQ_GROUP_TOPIC_PREFIX: &str = "%DLQ%";
 /// 的后缀；原先在 `broker::client_manager` 本地定义，现收敛至此
 /// （`TopicConfigManager.java:143-148` 预置回执 topic 用）。
 pub const REPLY_TOPIC_POSTFIX: &str = "REPLY_TOPIC";
-/// Java: MixAll.REPLY_MESSAGE_FLAG（MixAll.java:80）—— `MSG_TYPE` 属性取此值
+/// Java: MixAll.REPLY_MESSAGE_FLAG（MixAll.java:85）—— `MSG_TYPE` 属性取此值
 /// 时为回执消息（`MQClientAPIImpl#sendMessage` L440-475 的 isReply 分支依据）。
 /// GitHub release-4.9.2 `MixAll.java` 取值（本地无该文件，值经 wire 行为核实）。
 pub const REPLY_MESSAGE_FLAG: &str = "reply";
@@ -66,7 +67,7 @@ pub fn get_dlq_topic(consumer_group: &str) -> String {
     format!("{}{}", DLQ_GROUP_TOPIC_PREFIX, consumer_group)
 }
 
-/// Java: MixAll#getReplyTopic（MixAll.java:114-116，GitHub release-4.9.2 原文，
+/// Java: MixAll#getReplyTopic（MixAll.java:102-104，GitHub release-4.9.2 原文，
 /// 本地无该文件）：`clusterName + "_" + REPLY_TOPIC_POSTFIX`。
 /// broker 预置回执 topic（`TopicConfigManager`）、`sendMessage` 回执落盘共用。
 pub fn get_reply_topic(cluster_name: &str) -> String {
@@ -95,22 +96,26 @@ pub fn get_ws_addr_with(domain: &str, subgroup: &str) -> String {
     }
 }
 
-/// Java: MixAll#brokerVIPChannel（MixAll.java:114-124）
+/// Java: MixAll#brokerVIPChannel（MixAll.java:114-124，rocketmq-all-4.9.2 tag）
 /// `is_change` 为真时把 `ip:port` 的端口减 2（VIP 通道默认 10911-2=10909）；
 /// 为假时原样返回。
-/// 偏差上报：Java 对非法端口抛 `NumberFormatException`；Rust 侧解析失败
-/// 或缺冒号时原样返回原地址（broker 链路不因工具函数 panic）。
+/// 对齐 Java：无冒号时 `substring(0, split=-1)` 抛 StringIndexOutOfBoundsException，
+/// 端口非法时 `Integer.parseInt` 抛 NumberFormatException；Rust 侧均以 panic 上浮
+///（端口 panic 措辞 `For input string: "..."` 与 Java 同）。
 pub fn broker_vip_channel(is_change: bool, broker_addr: &str) -> String {
     if !is_change {
         return broker_addr.to_string();
     }
-    match broker_addr.rfind(':') {
-        Some(idx) => match broker_addr[idx + 1..].parse::<i32>() {
-            Ok(port) => format!("{}:{}", &broker_addr[..idx], port - 2),
-            Err(_) => broker_addr.to_string(),
-        },
-        None => broker_addr.to_string(),
-    }
+    let split = broker_addr.rfind(':').unwrap_or_else(|| {
+        panic!(
+            "String index out of range: -1 (brokerAddr has no ':': {:?})",
+            broker_addr
+        )
+    });
+    let port: i32 = broker_addr[split + 1..]
+        .parse()
+        .unwrap_or_else(|_| panic!("For input string: \"{}\"", &broker_addr[split + 1..]));
+    format!("{}:{}", &broker_addr[..split], port - 2)
 }
 
 /// Java: `org.apache.rocketmq.common.protocol.header.ReplyMessageRequestHeader`
@@ -276,7 +281,7 @@ mod tests {
         assert!(!is_sys_consumer_group(""));
     }
 
-    /// Java: brokerVIPChannel 端口换算（MixAll.java:114-124）
+    /// Java: brokerVIPChannel 端口换算（MixAll.java:114-124，rocketmq-all-4.9.2 tag）
     #[test]
     fn vip_channel_port_minus_two() {
         assert_eq!(
@@ -287,12 +292,26 @@ mod tests {
             broker_vip_channel(false, "192.168.1.1:10911"),
             "192.168.1.1:10911"
         );
-        // 非法输入不 panic、原样返回（偏差：Java 抛异常）
-        assert_eq!(broker_vip_channel(true, "no-port"), "no-port");
-        assert_eq!(broker_vip_channel(true, "127.0.0.1:abc"), "127.0.0.1:abc");
     }
 
-    /// Java: MixAll#getReplyTopic（MixAll.java:114-116）+ REPLY 常量（:79-80）
+    /// Java: brokerVIPChannel 无冒号时 `substring(0, -1)` 抛
+    /// StringIndexOutOfBoundsException（MixAll.java:116-117）——此处 panic 上浮。
+    #[test]
+    #[should_panic]
+    fn vip_channel_no_colon_panics() {
+        let _ = broker_vip_channel(true, "no-port");
+    }
+
+    /// Java: brokerVIPChannel 非法端口时 `Integer.parseInt` 抛
+    /// NumberFormatException（MixAll.java:119）——此处 panic 上浮，
+    /// 措辞 `For input string: "abc"` 与 Java 同。
+    #[test]
+    #[should_panic(expected = "For input string")]
+    fn vip_channel_bad_port_panics() {
+        let _ = broker_vip_channel(true, "127.0.0.1:abc");
+    }
+
+    /// Java: MixAll#getReplyTopic（MixAll.java:102-104）+ REPLY 常量（:79-80）
     #[test]
     fn reply_topic_helpers() {
         assert_eq!(REPLY_TOPIC_POSTFIX, "REPLY_TOPIC");

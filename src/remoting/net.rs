@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -445,7 +445,6 @@ pub struct RemotingClient {
     addr: String,
     stream: Mutex<TcpStream>,
     /// Java: opaque → ResponseFuture 配对表（同步调用形态下仅校验回包 opaque）
-    next_opaque: AtomicI64,
     /// Java: `rpcHooks`（`NettyRemotingAbstract.java:88` 行）+
     /// `registerRPCHook`（`NettyRemotingClient.java` 去重追加同义）。
     /// 同步/oneway 入口用实例 hooks；静态 `invoke_async` 无实例，
@@ -519,7 +518,6 @@ fn fire_global_after_hooks(addr: &str, request: &RemotingCommand, response: &Rem
 /// 排队近似，非严格公平——见 `Semaphore` 注同类偏差）。
 struct CachedChannel {
     stream: Mutex<TcpStream>,
-    next_opaque: AtomicI64,
 }
 
 fn channel_table() -> &'static Mutex<HashMap<String, Arc<CachedChannel>>> {
@@ -536,7 +534,6 @@ fn get_or_create_channel(addr: &str) -> std::io::Result<Arc<CachedChannel>> {
     let stream = TcpStream::connect(addr)?;
     let fresh = Arc::new(CachedChannel {
         stream: Mutex::new(stream),
-        next_opaque: AtomicI64::new(0),
     });
     let mut table = channel_table().lock().unwrap();
     if let Some(existing) = table.get(addr).cloned() {
@@ -568,13 +565,13 @@ pub fn ensure_cached_channel(addr: &str) -> std::io::Result<()> {
 /// 成功复用不断连（Java 正常回包不断连同义）。
 pub fn cached_invoke_sync(
     addr: &str,
-    mut request: RemotingCommand,
+    request: RemotingCommand,
 ) -> std::io::Result<RemotingCommand> {
     let channel = get_or_create_channel(addr)?;
     // Java: doBeforeRpcHooks(addr, request)（`NettyRemotingClient.java:372` 行；
     // 静态入口无实例，以进程级全局 hooks 代之，见 `RemotingClient#rpc_hooks` 偏差注）。
     fire_global_before_hooks(addr, &request);
-    request.opaque = channel.next_opaque.fetch_add(1, Ordering::SeqCst);
+    // opaque 构造即定（RemotingCommand.java:57/:75 进程级静态序号），不覆盖。
     let mut guard = channel.stream.lock().unwrap();
     let stream: &mut TcpStream = &mut *guard;
     let outcome = (|| {
@@ -607,12 +604,12 @@ pub fn cached_invoke_sync(
 /// 失败摘除连接。进出时恢复该连接的超时设置为无（`None`），不污染后续调用。
 pub fn cached_invoke_sync_timeout(
     addr: &str,
-    mut request: RemotingCommand,
+    request: RemotingCommand,
     timeout_ms: u64,
 ) -> std::io::Result<RemotingCommand> {
     let channel = get_or_create_channel(addr)?;
     fire_global_before_hooks(addr, &request);
-    request.opaque = channel.next_opaque.fetch_add(1, Ordering::SeqCst);
+    // opaque 构造即定（RemotingCommand.java:57/:75 进程级静态序号），不覆盖。
     let timeout = Duration::from_millis(timeout_ms);
     let mut guard = channel.stream.lock().unwrap();
     let stream: &mut TcpStream = &mut *guard;
@@ -674,7 +671,7 @@ pub fn cached_invoke_oneway(
                 )
             }
         })?;
-    request.opaque = channel.next_opaque.fetch_add(1, Ordering::SeqCst);
+    // opaque 构造即定（RemotingCommand.java:57/:75 进程级静态序号），不覆盖。
     request.mark_oneway();
     let mut guard = channel.stream.lock().unwrap();
     let outcome = protocol::write_frame(&mut *guard, &request);
@@ -694,8 +691,7 @@ impl RemotingClient {
         Ok(Self {
             addr: addr.to_string(),
             stream: Mutex::new(TcpStream::connect(addr)?),
-            next_opaque: AtomicI64::new(0),
-            rpc_hooks: Mutex::new(Vec::new()),
+                rpc_hooks: Mutex::new(Vec::new()),
         })
     }
 
@@ -737,11 +733,13 @@ impl RemotingClient {
     /// - Java `timeoutMillis < costTime(getAndCreateChannel)` 前置熔断
     ///   （同文件 `370-373` 行）此处无对应物（连接建于 `connect`，cost=0）。
     /// - opaque 配对校验与 Java `responseTable` 配对同义（错配 `InvalidData`）。
-    pub fn invoke_sync(&self, mut request: RemotingCommand) -> std::io::Result<RemotingCommand> {
+    pub fn invoke_sync(&self, request: RemotingCommand) -> std::io::Result<RemotingCommand> {
         // Java: doBeforeRpcHooks(addr, request)（NettyRemotingClient.java:372 行）
         self.fire_before_hooks(&request);
-        // 客户端侧覆盖 opaque，与 command.rs 的静态序号解耦（Java 同义）
-        request.opaque = self.next_opaque.fetch_add(1, Ordering::SeqCst);
+        // opaque 为进程级静态序号（RemotingCommand.java:57 `static AtomicInteger
+        // requestId` + :75 字段初始化自增；构造即定，客户端不再覆盖）。
+        // 注意 Rust 构造体经 `create_request` 已取号；`with_type/Mark` 系列重建
+        // 不换号（Java :191 `createRequest` 单独取号对齐）。
         let mut guard = self.stream.lock().unwrap();
         let stream: &mut TcpStream = &mut *guard;
         protocol::write_frame(stream, &request)?;
@@ -767,12 +765,12 @@ impl RemotingClient {
     /// 进出时恢复该连接的超时设置为无（`None`），不污染后续无界调用。
     pub fn invoke_sync_timeout(
         &self,
-        mut request: RemotingCommand,
+        request: RemotingCommand,
         timeout_ms: u64,
     ) -> std::io::Result<RemotingCommand> {
         // Java: doBeforeRpcHooks(addr, request)（NettyRemotingClient.java:372 行）
         self.fire_before_hooks(&request);
-        request.opaque = self.next_opaque.fetch_add(1, Ordering::SeqCst);
+        // opaque 构造即定（RemotingCommand.java:57/:75 进程级静态序号），不覆盖。
         let timeout = Duration::from_millis(timeout_ms);
         let mut guard = self.stream.lock().unwrap();
         let stream: &mut TcpStream = &mut *guard;
@@ -818,7 +816,7 @@ impl RemotingClient {
                 "invokeOnewayImpl invoke too fast",
             )
         })?;
-        request.opaque = self.next_opaque.fetch_add(1, Ordering::SeqCst);
+        // opaque 构造即定（RemotingCommand.java:57/:75 进程级静态序号），不覆盖。
         request.mark_oneway();
         let mut guard = self.stream.lock().unwrap();
         let r = protocol::write_frame(&mut *guard, &request);
@@ -859,7 +857,7 @@ impl RemotingClient {
                     )
                 }
             })?;
-        request.opaque = self.next_opaque.fetch_add(1, Ordering::SeqCst);
+        // opaque 构造即定（RemotingCommand.java:57/:75 进程级静态序号），不覆盖。
         request.mark_oneway();
         let mut guard = self.stream.lock().unwrap();
         let r = protocol::write_frame(&mut *guard, &request);
@@ -927,7 +925,9 @@ impl RemotingClient {
         };
         let cost_ms = begin.elapsed().as_millis() as u64;
         if timeout_ms < cost_ms {
-            // Java invokeAsyncImpl:460-462 行（`once.release()` 即 drop guard）
+            // Java invokeAsyncImpl:459-462：超限**抛** RemotingTimeoutException
+            //（invokeAsync 捕获后经 callback.onException 投递，文案
+            // "invokeAsyncImpl call timeout"；once.release() 即 drop guard）
             drop(permit);
             let executor = shared_callback_executor();
             let _ = executor.execute(move || {
@@ -938,11 +938,9 @@ impl RemotingClient {
             return;
         }
         let remain_ms = timeout_ms - cost_ms;
-        let mut request = request;
-        // `invoke_sync` 用 `self.next_opaque` 覆盖；静态异步入口无 self，
-        // 以进程级序号覆盖（Java opaque 发送侧生成同义）。
-        static ASYNC_OPAQUE: AtomicI64 = AtomicI64::new(0);
-        request.opaque = ASYNC_OPAQUE.fetch_add(1, Ordering::SeqCst);
+        let request = request;
+        // opaque 构造即定（RemotingCommand.java:57/:75 进程级静态 requestId；
+        // Java 同/异步都不在发送侧换号）。
         let opaque = request.opaque;
         let addr_owned = addr.to_string();
         let future = Arc::new(ResponseFuture::new(
@@ -1209,9 +1207,10 @@ impl ResponseFuture {
             begin: Instant::now(),
             addr: addr.to_string(),
             callback,
-            send_request_ok: AtomicBool::new(false),
-            // Java ResponseFuture 构造默认 sendRequestOK=false；写出成功后置 true
-            //（invokeAsyncImpl:478 行），写失败保持 false。
+            send_request_ok: AtomicBool::new(true),
+            // Java ResponseFuture.java:39 `volatile boolean sendRequestOK = true`
+            // 字段初值即 true（构造不重置）；仅写失败路径 `failResponse`/
+            // invokeAsyncImpl listener 显式置 false。
             cause: Mutex::new(None),
             response: Mutex::new(None),
             fired: AtomicBool::new(false),
@@ -1833,6 +1832,8 @@ mod tests {
         assert!(!f.is_timeout(), "60s 超时窗内不得判定超时");
         assert_eq!(f.opaque(), 9_000_101);
         assert_eq!(f.timeout_ms(), 60_000);
+        assert!(f.is_send_request_ok(), "Java 字段初值即 true（ResponseFuture.java:39）");
+        f.set_send_request_ok(false);
         assert!(!f.is_send_request_ok());
         f.set_send_request_ok(true);
         assert!(f.is_send_request_ok());

@@ -7,11 +7,14 @@
 //! std 无对应），`UtilAll.bytes2string` → 大写十六进制（`common/UtilAll.java`
 //! `HEX_ARRAY="0123456789ABCDEF"`）；`Listener`（99-105 行）→
 //! `Arc<dyn Listener>`；`run` 内 `log.warn` 两处（77/86 行）→ 跳过/继续语义保留、
-//! 记录交调用方（`poll_once` 返回本轮事件，错误静默跳过与 Java `continue` 一致）。
+//! 记录交调用方（`poll_once` 返回本轮事件，错误静默跳过与 Java `continue` 一致）；
+//! `waitForRunning(500)`（70 行）→ `Mutex+Condvar` 可唤醒等待（`ServiceThread.java:129-139`
+//! `waitPoint.await(interval)`：`shutdown/wakeup`（:107/:123）`countDown` 立即醒），
+//! `shutdown` 立刻打断沉睡、不等 500ms。
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -36,6 +39,9 @@ struct Shared {
 /// Java: `FileWatchService`（36-106 行）。
 pub struct FileWatchService {
     shared: Arc<Mutex<Shared>>,
+    /// 可唤醒等待（`ServiceThread.waitPoint` 的 `Mutex<usize>+Condvar` 投影：
+    /// `wakeup/shutdown` 计数 +1 立即打断 `waitForRunning` 沉睡）。
+    wake: Arc<(Mutex<u64>, Condvar)>,
     stopped: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -63,6 +69,7 @@ impl FileWatchService {
                 hashes,
                 listener,
             })),
+            wake: Arc::new((Mutex::new(0), Condvar::new())),
             stopped: Arc::new(AtomicBool::new(false)),
             handle: None,
         })
@@ -90,18 +97,35 @@ impl FileWatchService {
     }
 
     /// Java: `run`（64-91 行）+ `ServiceThread.start`：起后台线程，
-    /// 每 `WATCH_INTERVAL` 毫秒轮询一次，`stopped` 后退出。
+    /// `waitForRunning(WATCH_INTERVAL)`（70 行）可唤醒沉睡 500ms 后轮询，
+    /// `stopped` 后退出。
     pub fn start(&mut self) {
         if self.handle.is_some() {
             return;
         }
         let shared = Arc::clone(&self.shared);
+        let wake = Arc::clone(&self.wake);
         let stopped = Arc::clone(&self.stopped);
         let handle = thread::Builder::new()
             .name("FileWatchService".to_string())
             .spawn(move || {
+                let (gate, cvar) = &*wake;
+                let mut epoch = gate.lock().unwrap_or_else(|e| e.into_inner());
+                let mut current = *epoch;
                 while !stopped.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(WATCH_INTERVAL_MILLIS));
+                    // Java `ServiceThread.waitForRunning(interval)`（:129-139）：
+                    // `waitPoint.await(interval)` 超时或 `wakeup/shutdown`（:107/:123）
+                    // `countDown` 均返回；此处以 epoch 计数实现同一唤醒门
+                    //（"未被打断则睡满 interval"；std `wait_timeout_while` 按值还守卫）。
+                    let (guard, _timeout) = cvar
+                        .wait_timeout_while(
+                            epoch,
+                            Duration::from_millis(WATCH_INTERVAL_MILLIS),
+                            |e| *e == current,
+                        )
+                        .unwrap_or_else(|e| e.into_inner());
+                    epoch = guard;
+                    current = *epoch;
                     if stopped.load(Ordering::SeqCst) {
                         break;
                     }
@@ -112,9 +136,19 @@ impl FileWatchService {
         self.handle = Some(handle);
     }
 
-    /// 停后台线程（`ServiceThread.shutdown` 对应；幂等）。
+    /// Java: `ServiceThread.wakeup()`（123-127 行）：立即打断沉睡。
+    pub fn wakeup(&self) {
+        let (gate, cvar) = &*self.wake;
+        let mut epoch = gate.lock().unwrap_or_else(|e| e.into_inner());
+        *epoch += 1;
+        cvar.notify_all();
+    }
+
+    /// 停后台线程（`ServiceThread.shutdown`（107 行 `countDown` notify + stopped）
+    /// 对应；立即打断沉睡；幂等）。
     pub fn shutdown(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.wakeup();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -133,24 +167,33 @@ impl Drop for FileWatchService {
 }
 
 /// 共享轮询体（`run` 内层 for，72-84 行）。
+///
+/// 锁纪律：`listener.onChanged` 在**锁外**调用（Java 无锁包裹；持锁回调若
+/// 回读/再入本服务即死锁，`poll_shared` 改为收集后放锁再回调）。
 fn poll_shared(shared: &Arc<Mutex<Shared>>) -> Vec<String> {
-    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-    let mut changed = Vec::new();
-    for i in 0..s.files.len() {
-        // Java 75：`newHash = hash(...)` 抛错 → warn + `continue`。
-        let new_hash = match hash_file(&s.files[i]) {
-            Ok(h) => h,
-            Err(_) => continue,
-        };
-        // Java 80-83：不等 → 更新 + `listener.onChanged`。
-        if new_hash != s.hashes[i] {
-            s.hashes[i] = new_hash;
-            let path = s.files[i].clone();
-            s.listener.on_changed(&path);
-            changed.push(path);
+    let mut events: Vec<String> = Vec::new();
+    {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        for i in 0..s.files.len() {
+            // Java 75：`newHash = hash(...)` 抛错 → warn + `continue`。
+            let new_hash = match hash_file(&s.files[i]) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            // Java 80-82：不等 → 更新；回调延后到放锁（见函数头锁纪律）。
+            if new_hash != s.hashes[i] {
+                s.hashes[i] = new_hash;
+                events.push(s.files[i].clone());
+            }
         }
     }
-    changed
+    if !events.is_empty() {
+        let listener = shared.lock().unwrap_or_else(|e| e.into_inner()).listener.clone();
+        for path in &events {
+            listener.on_changed(path);
+        }
+    }
+    events
 }
 
 /// Java: `hash(String)`（92-97 行）：`md.update(readAllBytes)` + `digest` +

@@ -2,11 +2,11 @@
 //!
 //! | Rust 项 | Java 源（行号 = tag 内行） |
 //! |---|---|
-//! | `TrackType` | `admin/api/TrackType.java:17-24`（6 变体原文序） |
-//! | `MessageTrack` | `admin/api/MessageTrack.java:22-54`（3 字段 + toString 格式） |
+//! | `TrackType` | `admin/api/TrackType.java:20-27`（6 变体原文序） |
+//! | `MessageTrack` | `admin/api/MessageTrack.java:20-54`（3 字段 + toString 格式） |
 //! | `MQAdminExt` trait | `admin/MQAdminExt.java:60-298`（方法逐项对齐，见各方法注） |
 //! | `DefaultMQAdminExt` | `admin/DefaultMQAdminExt.java:55-64`（默认 `adminExtGroup="admin_ext_group"`，`timeoutMillis=5000`，`createTopicKey=AUTO_CREATE_TOPIC_KEY_TOPIC`） |
-//! | `DefaultMQAdminExtImpl` | `admin/DefaultMQAdminExtImpl.java:48-113`（start/shutdown 状态机；`SYSTEM_GROUP_SET` 13 系统组；其余方法 remoting 调用退化为内存表） |
+//! | `DefaultMQAdminExtImpl` | `admin/DefaultMQAdminExtImpl.java:92-182`（start/shutdown 状态机；`SYSTEM_GROUP_SET` 13 系统组；其余方法 remoting 调用退化为内存表） |
 //!
 //! OUR DEVIATIONS（本文件内各处另有行内注）：
 //! - 通道：Java 版每个方法经 `MQClientInstance.invokeSync` 发 remoting 请求；std-only
@@ -89,7 +89,7 @@ pub type AdminResult<T> = Result<T, AdminError>;
 // ---------------------------------------------------------------------------
 
 /// Java: `org.apache.rocketmq.tools.admin.api.TrackType`
-///（`admin/api/TrackType.java:17-24`，6 变体原文序）。
+///（`admin/api/TrackType.java:20-27`，6 变体原文序）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrackType {
     /// Java: `CONSUMED`。
@@ -127,7 +127,7 @@ impl fmt::Display for TrackType {
 }
 
 /// Java: `org.apache.rocketmq.tools.admin.api.MessageTrack`
-///（`admin/api/MessageTrack.java:22-29`：`consumerGroup/trackType/exceptionDesc` 三字段）。
+///（`admin/api/MessageTrack.java:21-23`：`consumerGroup/trackType/exceptionDesc` 三字段）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageTrack {
     /// Java: `consumerGroup`。
@@ -154,7 +154,7 @@ impl MessageTrack {
 }
 
 impl fmt::Display for MessageTrack {
-    /// Java: `MessageTrack.java:48-53` 的 `toString`：
+    /// Java: `MessageTrack.java:50-53` 的 `toString`：
     /// `"MessageTrack [consumerGroup=" + ... + ", trackType=" + ... + ", exceptionDesc=" + ... + "]"`。
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -404,17 +404,22 @@ pub struct QueryResult {
 }
 
 /// Java: `org.apache.rocketmq.common.protocol.topic.OffsetMovedEvent`
-///（`DeleteMsgsEvent.offsetMovedEvent` 载荷最小集）。
+///（`OffsetMovedEvent.java:23-30`：`consumerGroup: String / messageQueue:
+/// MessageQueue / offsetRequest: long / offsetNew: long`；`extends
+/// RemotingSerializable` → JSON 序列化投影见包注）。
+/// `toString`（:44-48）形如
+/// `OffsetMovedEvent [consumerGroup=..., messageQueue=..., offsetRequest=..., offsetNew=...]`
+///（`MessageQueue.toString` 为 `topic@brokerName` 前缀队列簇）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OffsetMovedEvent {
     /// Java: `consumerGroup`。
     pub consumer_group: String,
-    /// Java: `topic`。
-    pub topic: String,
-    /// Java: `queueId`。
-    pub queue_id: i32,
-    /// Java: `offset`。
-    pub offset: i64,
+    /// Java: `messageQueue`（`MessageQueue`：topic/brokerName/queueId 三元组）。
+    pub message_queue: MessageQueue,
+    /// Java: `offsetRequest`。
+    pub offset_request: i64,
+    /// Java: `offsetNew`。
+    pub offset_new: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -843,18 +848,18 @@ pub trait MQAdminExt {
 // ---------------------------------------------------------------------------
 
 /// Java: `org.apache.rocketmq.tools.admin.DefaultMQAdminExtImpl`
-///（`admin/DefaultMQAdminExtImpl.java:48-113`：`ServiceState` 状态机 +
+///（`admin/DefaultMQAdminExtImpl.java:92-182`：`ServiceState` 状态机 +
 /// `SYSTEM_GROUP_SET` 13 系统组 + `timeoutMillis` 默认 20000）。
 ///
 /// 通道偏差：Java 版每个方法经 `MQClientInstance.invokeSync` 发 remoting 请求；
 /// 此处为内存表实现（键=地址/组/主题），由调用方装配；`start()` 仅翻转服务状态
-/// （`CREATE_JUST → RUNNING`，重复 start 报 `MQClientException`，对齐 84-106 行），
-/// `shutdown()` 仅翻转状态（对齐 109-124 行）。
+/// （`CREATE_JUST → RUNNING`，重复 start 报 `MQClientException`，对齐 131-163 行），
+/// `shutdown()` 仅翻转状态（对齐 166-182 行）。
 #[derive(Debug, Default)]
 pub struct DefaultMQAdminExtImpl {
     /// Java: `ServiceState serviceState`（`CREATE_JUST → RUNNING → SHUTDOWN_ALREADY`）。
     started: Mutex<bool>,
-    /// Java: `timeoutMillis`（Impl 侧默认 20000，`DefaultMQAdminExtImpl.java:54`）。
+    /// Java: `timeoutMillis`（Impl 侧默认 20000，`DefaultMQAdminExtImpl.java:99`）。
     pub timeout_millis: i64,
     /// namesrv 地址表（`getNameServerAddressList` 数据源）。
     pub namesrv_addrs: Mutex<Vec<String>>,
@@ -882,15 +887,16 @@ pub struct DefaultMQAdminExtImpl {
 
 impl DefaultMQAdminExtImpl {
     /// Java: `new DefaultMQAdminExtImpl(defaultMQAdminExt, rpcHook, timeoutMillis)`
-    ///（`DefaultMQAdminExtImpl.java:66-70`）。
+    ///（`DefaultMQAdminExtImpl.java:124-128`；双参重载 :120-122）。
     pub fn new(timeout_millis: i64) -> Self {
         Self { timeout_millis, ..Self::default() }
     }
 
-    /// Java `SYSTEM_GROUP_SET`（`DefaultMQAdminExtImpl.java:58-72`，13 系统组）。
+    /// Java `SYSTEM_GROUP_SET`（`DefaultMQAdminExtImpl.java:102-118`，13 系统组）。
     ///
-    /// 派生链：`MixAll.DEFAULT_CONSUMER_GROUP` 等 13 常量；此处取字面（`mix_all` 未建模全部），
-    /// 逐项与 Java static 块顺序一致。
+    /// 派生链：`MixAll` 13 常量（MONITOR_CONSUMER_GROUP=`__MONITOR_CONSUMER` MixAll.java:63、
+    /// SELF_TEST_P/C_GROUP MixAll.java:65-66、ONS_HTTP_PROXY_GROUP=`CID_ONS-HTTP-PROXY`
+    /// MixAll.java:67）；此处取字面（`mix_all` 未建模全部），逐项与 Java static 块一致。
     pub fn is_system_group(group: &str) -> bool {
         matches!(
             group,
@@ -898,15 +904,15 @@ impl DefaultMQAdminExtImpl {
                 | "DEFAULT_PRODUCER"
                 | "TOOLS_CONSUMER"
                 | "FILTERSRV_CONSUMER"
-                | "MONITOR_CONSUMER"
+                | "__MONITOR_CONSUMER"
                 | "CLIENT_INNER_PRODUCER"
-                | "SELF_TEST_P"
-                | "SELF_TEST_C"
-                | "ONS_HTTP_PROXY_GROUP"
+                | "SELF_TEST_P_GROUP"
+                | "SELF_TEST_C_GROUP"
+                | "CID_ONS-HTTP-PROXY"
                 | "CID_ONSAPI_PERMISSION"
                 | "CID_ONSAPI_OWNER"
                 | "CID_ONSAPI_PULL"
-                | "CID_SYS_RMQ_TRANS"
+                | "CID_RMQ_SYS_TRANS"
         )
     }
 
@@ -1003,7 +1009,7 @@ impl MQAdminExt for DefaultMQAdminExtImpl {
     }
 
     fn start(&mut self) -> AdminResult<()> {
-        // 对齐 DefaultMQAdminExtImpl.java:84-106：CREATE_JUST → RUNNING；
+        // 对齐 DefaultMQAdminExtImpl.java:131-163：CREATE_JUST → RUNNING；
         // 重复 start 报 MQClientException。
         let mut started = self.started.lock().unwrap();
         if *started {
@@ -1016,7 +1022,7 @@ impl MQAdminExt for DefaultMQAdminExtImpl {
     }
 
     fn shutdown(&mut self) {
-        // 对齐 DefaultMQAdminExtImpl.java:109-124：RUNNING → SHUTDOWN_ALREADY；
+        // 对齐 DefaultMQAdminExtImpl.java:166-182：RUNNING → SHUTDOWN_ALREADY；
         // CREATE_JUST 下空操作（此处统一置 false，幂等）。
         *self.started.lock().unwrap() = false;
     }
@@ -1701,8 +1707,8 @@ impl MQAdminExt for DefaultMQAdminExtImpl {
 // ---------------------------------------------------------------------------
 
 /// Java: `org.apache.rocketmq.tools.admin.DefaultMQAdminExt`
-///（`admin/DefaultMQAdminExt.java:52-64`：`adminExtGroup` 默认 `"admin_ext_group"`、
-/// `createTopicKey = TopicValidator.AUTO_CREATE_TOPIC_KEY_TOPIC`、`timeoutMillis = 5000`；
+///（`admin/DefaultMQAdminExt.java:62-87`：`adminExtGroup` 默认 `"admin_ext_group"`（:64）、
+/// `createTopicKey = TopicValidator.AUTO_CREATE_TOPIC_KEY_TOPIC`（:65）、`timeoutMillis = 5000`（:66）；
 /// 全部方法委托 `defaultMQAdminExtImpl`）。
 ///
 /// RPCHook 偏差：Java 4 构造器均可带 hook；std-only 无 hook 链，构造器以
@@ -1883,7 +1889,7 @@ impl MQAdminExt for DefaultMQAdminExt {
 mod tests {
     use super::*;
 
-    // TrackType：6 变体原文序（admin/api/TrackType.java:17-24）。
+    // TrackType：6 变体原文序（admin/api/TrackType.java:20-27）。
     #[test]
     fn track_type_names_in_java_order() {
         let names: Vec<&str> = [
@@ -1910,7 +1916,7 @@ mod tests {
         );
     }
 
-    // MessageTrack toString（admin/api/MessageTrack.java:48-53）。
+    // MessageTrack toString（admin/api/MessageTrack.java:50-53）。
     #[test]
     fn message_track_display_matches_java() {
         let m = MessageTrack::new("g", TrackType::Pull, "boom");
@@ -1920,7 +1926,7 @@ mod tests {
         );
     }
 
-    // DefaultMQAdminExt 默认值（DefaultMQAdminExt.java:54-56）。
+    // DefaultMQAdminExt 默认值（DefaultMQAdminExt.java:64-66）。
     #[test]
     fn default_admin_ext_values() {
         let a = DefaultMQAdminExt::new();
@@ -1929,7 +1935,7 @@ mod tests {
         assert_eq!(a.timeout_millis, 5000);
     }
 
-    // start/shutdown 状态机（DefaultMQAdminExtImpl.java:84-124）：重复 start 报错，shutdown 幂等。
+    // start/shutdown 状态机（DefaultMQAdminExtImpl.java:131-163）：重复 start 报错，shutdown 幂等。
     #[test]
     fn start_shutdown_state_machine() {
         let mut a = DefaultMQAdminExt::new();
@@ -2000,13 +2006,23 @@ mod tests {
         assert_eq!(s.compute_total_diff(), 6);
     }
 
-    // SYSTEM_GROUP_SET 13 系统组（DefaultMQAdminExtImpl.java:58-72）。
+    // SYSTEM_GROUP_SET 13 系统组（DefaultMQAdminExtImpl.java:102-118；
+    // 字面量取 MixAll.java:60-83 同名常量值）。
     #[test]
     fn system_group_set_members() {
-        for g in ["TOOLS_CONSUMER", "MONITOR_CONSUMER", "CID_SYS_RMQ_TRANS", "SELF_TEST_P"] {
+        for g in [
+            "TOOLS_CONSUMER",
+            "__MONITOR_CONSUMER",
+            "CID_RMQ_SYS_TRANS",
+            "SELF_TEST_P_GROUP",
+            "CID_ONS-HTTP-PROXY",
+        ] {
             assert!(DefaultMQAdminExtImpl::is_system_group(g), "{}", g);
         }
         assert!(!DefaultMQAdminExtImpl::is_system_group("my-group"));
+        // Java 原字面（无前缀/无 _GROUP 后缀）不属系统组。
+        assert!(!DefaultMQAdminExtImpl::is_system_group("MONITOR_CONSUMER"));
+        assert!(!DefaultMQAdminExtImpl::is_system_group("SELF_TEST_P"));
     }
 
     // getUserSubscriptionGroup 过滤系统组。

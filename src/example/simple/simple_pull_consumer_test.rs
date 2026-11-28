@@ -25,7 +25,7 @@ pub struct PullTestOptions {
     pub group: String,
     /// Java `:33` topic。
     pub topic: String,
-    /// Java `:34` broker 名（手工装配口径，逻辑名）。
+    /// Java `:34` broker 名（手工装配口径，`setBrokerName("vivedeMacBook-Pro.local")`）。
     pub broker_name: String,
     /// Java `:32` 队列号。
     pub queue_id: i32,
@@ -40,7 +40,7 @@ impl Default for PullTestOptions {
         Self {
             group: "please_rename_unique_group_name_5".to_string(),
             topic: "TopicTest3".to_string(),
-            broker_name: "broker-a".to_string(),
+            broker_name: "vivedeMacBook-Pro.local".to_string(),
             queue_id: 0,
             offset: 26,
             max_nums: 32,

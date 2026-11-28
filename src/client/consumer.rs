@@ -587,7 +587,7 @@ use crate::client::hook::{
     ConsumeMessageContext, ConsumeMessageHook, ConsumeReturnType, FilterMessageContext,
     FilterMessageHook, CONSUME_CONTEXT_TYPE,
 };
-use crate::client::process_queue::{ProcessQueue, PULL_MAX_IDLE_TIME_MILLIS};
+use crate::client::process_queue::ProcessQueue;
 use crate::client::rebalance::{
     AllocateAveragely, AllocateMessageQueueStrategy, ConsumeFromWhere, DelayedPullRequest,
     MessageModel, MessageQueue, PullRequest, SubscriptionData,
@@ -1121,6 +1121,10 @@ pub struct ConsumeMessageConcurrentlyService {
     sender: Mutex<Option<Sender<Option<ConcurrentJob>>>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     delayed_retries: Mutex<Vec<ConcurrentJob>>,
+    /// Java: `DefaultMQPushConsumer#getConsumeTimeout`（默认 15 分钟），
+    /// `cleanExpiredMsg` 的 `consumeTimeout * 60 * 1000` 基线（ProcessQueue.java:88）。
+    /// 服务侧持有值语义（Java 经 `DefaultMQPushConsumerImpl` 引用取值），默认 15。
+    consume_timeout_minutes: u64,
 }
 
 impl ConsumeMessageConcurrentlyService {
@@ -1133,6 +1137,7 @@ impl ConsumeMessageConcurrentlyService {
             sender: Mutex::new(Some(tx)),
             workers: Mutex::new(Vec::new()),
             delayed_retries: Mutex::new(Vec::new()),
+            consume_timeout_minutes: 15,
         });
         let n = thread_count.max(1);
         for _ in 0..n {
@@ -1195,9 +1200,26 @@ impl ConsumeMessageConcurrentlyService {
         }
     }
 
-    /// Java: `cleanExpiredMsg` 调度的过期清理（单次至多 16 条，见 `ProcessQueue`）。
-    pub fn clean_expire_msg(&self, pq: &ProcessQueue, expire_millis: i64) -> usize {
-        pq.clean_expired_msg(expire_millis).len()
+    /// 设置消费超时分钟数（Java `DefaultMQPushConsumer#setConsumeTimeout`，默认 15；
+    /// `clean_expire_msg` 按此换算毫秒基线）。
+    pub fn set_consume_timeout_minutes(&mut self, minutes: u64) {
+        self.consume_timeout_minutes = minutes;
+    }
+
+    /// Java: `cleanExpiredMsg` 调度的过期清理（`ProcessQueue.java:77-125`，单次至多 16 条）。
+    ///
+    /// 基线为 `CONSUME_START_TIME` 戳 + `consumeTimeout` 分钟（本服务
+    /// `consume_timeout_minutes`，默认 15），过期条目经 `send_back` 回送
+    /// （调用方传 `sendMessageBack(msg, 3)`，对齐 Java:103 的延迟级别 3）；
+    /// 顺序消费（`is_consume_orderly`）直接返回 0（Java:78-80）。
+    pub fn clean_expire_msg(
+        &self,
+        pq: &ProcessQueue,
+        is_consume_orderly: bool,
+        send_back: impl Fn(&MessageExt) -> bool,
+    ) -> usize {
+        pq.clean_expired_msg(is_consume_orderly, self.consume_timeout_minutes, send_back)
+            .len()
     }
 
     /// 延迟重试表规模（`submitConsumeRequestLater` 语义的本地表）。
@@ -2008,10 +2030,9 @@ impl DefaultMQPushConsumer {
         accumulate > self.consumer_config.lock().unwrap().adjust_thread_pool_nums_threshold
     }
 
-    /// 拉取位点是否过期（`now - lastPull > PULL_MAX_IDLE_TIME`）。
+    /// 拉取位点是否过期（`ProcessQueue#isPullExpired`，Java:70-72）。
     pub fn is_queue_pull_expired(pq: &ProcessQueue) -> bool {
-        crate::client::process_queue::now_millis() - pq.last_pull_timestamp()
-            > PULL_MAX_IDLE_TIME_MILLIS
+        pq.is_pull_expired()
     }
 
     /// Java: `pullMessage` 门控 + `PullAPIWrapper#pull` + `PullCallback` 首轮处理
@@ -3126,8 +3147,26 @@ mod consumer_runtime_tests {
     }
 
     #[test]
-    fn concurrent_service_pool_drains_on_shutdown() {
-        // Java ThreadPoolExecutor + submitConsumeRequest 切批：shutdown 后任务已排空。
+    fn concurrent_service_clean_expire_msg_orderly_gate_and_timeout() {
+        // Java cleanExpiredMsg（ProcessQueue.java:77-125）：顺序门禁 + 默认 15 分钟超时基线。
+        let svc = ConsumeMessageConcurrentlyService::new(1, 1);
+        let pq = ProcessQueue::new();
+        let mut stale = msg_at("T", 0);
+        stale.set_consume_start_timestamp(
+            &(crate::client::process_queue::now_millis() - 16 * 60 * 1000).to_string(),
+        );
+        pq.put_message(vec![stale]);
+        // orderly → 直接返回 0 且不回送（Java:78-80）。
+        assert_eq!(svc.clean_expire_msg(&pq, true, |_| panic!("orderly 不得回送")), 0);
+        assert_eq!(pq.snapshot_offsets(), vec![0]);
+        // 非 orderly + 默认 15 分钟超时 → 16 分钟前的戳过期并回送（Java:88/103）。
+        assert_eq!(svc.clean_expire_msg(&pq, false, |_| true), 1);
+        assert!(pq.snapshot_offsets().is_empty());
+        svc.shutdown();
+    }
+
+    #[test]
+    fn concurrent_service_pool_drains_on_shutdown() {        // Java ThreadPoolExecutor + submitConsumeRequest 切批：shutdown 后任务已排空。
         let svc = ConsumeMessageConcurrentlyService::new(1, 2);
         let done = Arc::new(AtomicI64::new(0));
         let done2 = Arc::clone(&done);

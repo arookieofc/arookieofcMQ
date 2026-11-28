@@ -137,14 +137,15 @@ impl fmt::Display for FailedMsgs {
     }
 }
 
-/// `OffsetMovedEvent` 的 `toString` 等价（`DeleteMsgsEvent` 渲染用；
-/// `OffsetMovedEvent.java` 不在参考快照内，按 `topic-common` 字段序）。
+/// Java: `OffsetMovedEvent.toString()`（`OffsetMovedEvent.java:44-48`）——
+/// `OffsetMovedEvent [consumerGroup=..., messageQueue=..., offsetRequest=...,
+/// offsetNew=...]`（`messageQueue` 即 `MessageQueue.toString`）。
 impl fmt::Display for OffsetMovedEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "OffsetMovedEvent [consumerGroup={}, topic={}, queueId={}, offset={}]",
-            self.consumer_group, self.topic, self.queue_id, self.offset
+            "OffsetMovedEvent [consumerGroup={}, messageQueue={}, offsetRequest={}, offsetNew={}]",
+            self.consumer_group, self.message_queue, self.offset_request, self.offset_new
         )
     }
 }
@@ -459,18 +460,25 @@ impl MonitorService {
     /// Java: `reportFailedMsgs` 空体（逐字保留）。
     pub fn report_failed_msgs(&self, _consumer_group: &str, _topic: &str, _out: &mut dyn Write) {}
 
-    /// Java: `reportConsumerRunningInfo(consumerGroup)`（`MonitorService.java` 公开方法；
-    /// `version < V3_1_8_SNAPSHOT` 跳过，逐 client try/catch 吞错，非空才上报——逐字）。
-    pub fn report_consumer_running_info(&self, consumer_group: &str, out: &mut dyn Write) {
-        let conn = match self.admin.examine_consumer_connection_info(consumer_group) {
-            Ok(c) => c,
-            Err(_) => return,
-        };
+    /// Java: `reportConsumerRunningInfo(consumerGroup)`（`MonitorService.java:244-266`，
+    /// **声明 throws**——`examineConsumerConnectionInfo`（:246）在 try 外，失败向上
+    /// 传播至 `doMonitorWork` 再至调度外壳；逐 client `getConsumerRunningInfo`
+    /// try/catch 吞错（:264-266），`version < V3_1_8_SNAPSHOT` 跳过，非空才上报）。
+    pub fn report_consumer_running_info(
+        &self,
+        consumer_group: &str,
+        out: &mut dyn Write,
+    ) -> Result<(), String> {
+        let conn = self
+            .admin
+            .examine_consumer_connection_info(consumer_group)
+            .map_err(|e| e.to_string())?;
         let mut table: BTreeMap<String, ConsumerRunningInfo> = BTreeMap::new();
         for c in &conn.connection_set {
             if c.version < VERSION_V3_1_8_SNAPSHOT_ORDINAL {
                 continue;
             }
+            // Java :264-266：单 client 失败吞错（空 catch）。
             if let Ok(info) = self.admin.get_consumer_running_info(consumer_group, &c.client_id, false) {
                 table.insert(c.client_id.clone(), info);
             }
@@ -478,22 +486,34 @@ impl MonitorService {
         if !table.is_empty() {
             self.listener.report_consumer_running_info(&table, out);
         }
+        Ok(())
     }
 
-    /// Java: `doMonitorWork`（`MonitorService.java` 公开方法；调度外壳已剥离——包注）。
-    /// `%RETRY%` 前缀 topic → 组名；逐组双上报各自吞错（逐字）。
-    pub fn do_monitor_work(&self, out: &mut dyn Write) {
+    /// Java: `doMonitorWork`（`MonitorService.java:168-194`，**声明 throws
+    /// RemotingException/MQClientException/InterruptedException**）：`fetchAllTopicList`
+    /// （:177）在 try 外，失败**传播且 `endRound` 不执行**（调用方
+    /// `startScheduleTask` :163-165 catch 后 `log.error("doMonitorWork Exception", e)`）；
+    /// `%RETRY%` 前缀 topic → 组名；逐组双上报各带独立 try/catch——
+    /// `reportUndoneMsgs` 内部吞错（此处方法内已收敛），`reportConsumerRunningInfo`
+    /// 失败**仅跳过该组**（:191-194 catch 注释掉的 log——逐字吞错）。
+    /// 返回 `Err` 时 `end_round` 已跳过（Java 同形）。
+    pub fn do_monitor_work(&self, out: &mut dyn Write) -> Result<(), String> {
         self.listener.begin_round(out);
-        if let Ok(topic_list) = self.admin.fetch_all_topic_list() {
-            for topic in &topic_list.topic_list {
-                if let Some(group) = topic.strip_prefix(RETRY_GROUP_TOPIC_PREFIX) {
-                    // Java 外层 try/catch 每组吞错（此处方法内已收敛不抛——同义）。
-                    self.report_undone_msgs(group, out);
-                    self.report_consumer_running_info(group, out);
-                }
+        let topic_list = self
+            .admin
+            .fetch_all_topic_list()
+            .map_err(|e| e.to_string())?;
+        for topic in &topic_list.topic_list {
+            if let Some(group) = topic.strip_prefix(RETRY_GROUP_TOPIC_PREFIX) {
+                // Java :185-188：reportUndoneMsgs 自带 try/catch 吞错。
+                self.report_undone_msgs(group, out);
+                // Java :190-193：reportConsumerRunningInfo 抛出被组级 catch 吞掉，
+                // 轮询继续——此处 Err 仅跳过本组。
+                let _ = self.report_consumer_running_info(group, out);
             }
         }
         self.listener.end_round(out);
+        Ok(())
     }
 }
 
@@ -534,7 +554,7 @@ mod tests {
         d.set_event_timestamp(9);
         assert_eq!(
             d.to_string(),
-            "DeleteMsgsEvent [offsetMovedEvent=OffsetMovedEvent [consumerGroup=, topic=, queueId=0, offset=0], eventTimestamp=9]"
+            "DeleteMsgsEvent [offsetMovedEvent=OffsetMovedEvent [consumerGroup=, messageQueue=MessageQueue [topic=, brokerName=, queueId=0], offsetRequest=0, offsetNew=0], eventTimestamp=9]"
         );
     }
 
@@ -605,7 +625,7 @@ mod tests {
         svc.start().unwrap();
         svc.admin.create_topic("%RETRY%G", "%RETRY%G", 1).unwrap();
         let mut out = Vec::new();
-        svc.do_monitor_work(&mut out);
+        svc.do_monitor_work(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("beginRound"));
         assert!(text.contains("endRound"));
@@ -629,5 +649,52 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Subscription different"));
         assert!(text.contains("ClientId: c2"));
+    }
+
+    // doMonitorWork `fetchAllTopicList` 失败（MonitorService.java:177 try 外）
+    // → Err 传播且 `endRound` 不执行（调用方 catch，:163-165 同形）。
+    // 未启动 admin：`require_started` 失败 → fetch_all_topic_list Err。
+    #[test]
+    fn monitor_round_error_skips_end_round() {
+        use std::sync::{Arc, Mutex};
+        let calls = Arc::new(Mutex::new(0usize));
+        struct Counting(Arc<Mutex<usize>>, DefaultMonitorListener);
+        impl MonitorListener for Counting {
+            fn begin_round(&self, out: &mut dyn Write) {
+                *self.0.lock().unwrap() += 1;
+                self.1.begin_round(out);
+            }
+            fn report_undone_msgs(&self, u: &UndoneMsgs, out: &mut dyn Write) {
+                self.1.report_undone_msgs(u, out);
+            }
+            fn report_failed_msgs(&self, f: &FailedMsgs, out: &mut dyn Write) {
+                self.1.report_failed_msgs(f, out);
+            }
+            fn report_delete_msgs_event(&self, e: &DeleteMsgsEvent, out: &mut dyn Write) {
+                self.1.report_delete_msgs_event(e, out);
+            }
+            fn report_consumer_running_info(
+                &self,
+                t: &BTreeMap<String, ConsumerRunningInfo>,
+                out: &mut dyn Write,
+            ) {
+                self.1.report_consumer_running_info(t, out);
+            }
+            fn end_round(&self, out: &mut dyn Write) {
+                *self.0.lock().unwrap() += 1;
+                self.1.end_round(out);
+            }
+        }
+        let counter = Arc::clone(&calls);
+        let svc = MonitorService::new(
+            MonitorConfig::new(),
+            Box::new(Counting(counter, DefaultMonitorListener)),
+        );
+        let mut out = Vec::new();
+        // 未启动 → fetch_all_topic_list Err → Err 传播。
+        assert!(svc.do_monitor_work(&mut out).is_err());
+        let total = *calls.lock().unwrap();
+        assert_eq!(total % 2, 1, "beginRound 执行而 endRound 未执行（奇数即 endRound 缺席）");
+        assert_eq!(total, 1, "且 beginRound 恰一次");
     }
 }
