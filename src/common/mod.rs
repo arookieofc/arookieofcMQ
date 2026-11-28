@@ -25,6 +25,7 @@ pub mod perm_name;
 pub mod protocol_header;
 pub mod rollback_stats;
 pub mod round_queue;
+pub mod stats;
 pub mod sys_flag;
 pub mod thread_utils;
 pub mod topic_validator;

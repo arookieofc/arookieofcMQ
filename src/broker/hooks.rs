@@ -39,9 +39,12 @@
 //!   `brokerController.getBrokerAddr()`）由调用方（controller 侧）供给。
 //! - 钩子异常：Java `catch (Throwable) { // Ignore }`；此处以
 //!   `std::panic::catch_unwind` 对等（panic 外的 `Err` 由钩子签名自行处理）。
-//! - `BrokerStatsManager` 的 inc 系列（topic/queue/broker put 计数）属 store 统计
-//!   层，未在本任务建模；此处只建模随 hook 上下文走的 commercial 四件套
-//!   （`commercialSendStats/Times/Size/Owner`），计数器本体 deferred。
+//! - `BrokerStatsManager` 的计数器本体已建模于 `store::broker_stats`
+//!   （`BrokerStatsManager` + `BrokerStats`，25 常量与 inc 系列逐字对齐
+//!   4.9.2）；本模块只建模随 hook 上下文走的 commercial 四件套
+//!   （`commercialSendStats/Times/Size/Owner`），常量 `COMMERCIAL_OWNER`/
+//!   `SIZE_PER_COUNT` 与管理器正源（`BrokerStatsManager.java:55/:57`）一致，
+//!   broker 侧把 hook 统计接入 inc 系列时可直接引用。
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;

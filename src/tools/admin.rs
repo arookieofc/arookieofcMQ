@@ -278,16 +278,20 @@ pub struct ProducerConnection {
     pub connection_set: Vec<Connection>,
 }
 
-/// Java: `org.apache.rocketmq.common.protocol.body.StatsSnapshot`
-///（`BrokerStatsData` 三成员类型：`sum/tps/times`）。
+/// Java: `org.apache.rocketmq.common.protocol.body.BrokerStatsItem`
+///（`BrokerStatsItem.java:20-48`：`sum/tps/avgpt`，无 times）。
+///
+/// 与 `common::stats::StatsSnapshot`（`common/stats/StatsSnapshot.java`：
+/// `sum/tps/avgpt/times`，stats 计算面内部类型）同名不同体，故分开建模；
+/// Java 侧 `BrokerStatsData` 三成员即本类型。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct StatsSnapshot {
+pub struct BrokerStatsItem {
     /// Java: `sum`。
     pub sum: i64,
     /// Java: `tps`。
     pub tps: f64,
-    /// Java: `times`。
-    pub times: i64,
+    /// Java: `avgpt`。
+    pub avgpt: f64,
 }
 
 /// Java: `org.apache.rocketmq.common.protocol.body.BrokerStatsData`
@@ -295,11 +299,11 @@ pub struct StatsSnapshot {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BrokerStatsData {
     /// Java: `statsMinute`。
-    pub stats_minute: StatsSnapshot,
+    pub stats_minute: BrokerStatsItem,
     /// Java: `statsHour`。
-    pub stats_hour: StatsSnapshot,
+    pub stats_hour: BrokerStatsItem,
     /// Java: `statsDay`。
-    pub stats_day: StatsSnapshot,
+    pub stats_day: BrokerStatsItem,
 }
 
 /// Java: `org.apache.rocketmq.common.protocol.body.ConsumeStatsList`

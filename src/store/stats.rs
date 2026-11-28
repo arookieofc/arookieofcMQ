@@ -208,6 +208,12 @@ impl StoreStatsService {
         self.get_transfered_total.fetch_add(n, Ordering::SeqCst);
     }
 
+    /// Java: `StoreStatsService.java:538` `getGetMessageTransferedMsgCount`
+    ///（LongAdder.get → 计数直读；`BrokerStats.java:48/:91` 取用面）。
+    pub fn get_message_transfered_msg_count(&self) -> u64 {
+        self.get_transfered_total.load(Ordering::SeqCst)
+    }
+
     /// Java: `putMessageFailedTimes`（`getPutMessageFailedTimes` 暴露）。
     pub fn add_put_failed(&self, n: u64) {
         self.put_failed_times.fetch_add(n, Ordering::SeqCst);
