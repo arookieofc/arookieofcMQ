@@ -215,7 +215,7 @@ impl SubCommand for StatsAllSubCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::admin::{BrokerStatsData, DefaultMQAdminExt, StatsSnapshot};
+    use crate::tools::admin::{BrokerStatsData, BrokerStatsItem, DefaultMQAdminExt};
     use crate::tools::command::default_registry;
 
     // 注册名。
@@ -229,9 +229,9 @@ mod tests {
     #[test]
     fn compute_24_hour_sum_order() {
         let bsd = |d: i64, h: i64, m: i64| BrokerStatsData {
-            stats_minute: StatsSnapshot { sum: m, tps: 0.0, times: 0 },
-            stats_hour: StatsSnapshot { sum: h, tps: 0.0, times: 0 },
-            stats_day: StatsSnapshot { sum: d, tps: 0.0, times: 0 },
+            stats_minute: BrokerStatsItem { sum: m, tps: 0.0, avgpt: 0.0 },
+            stats_hour: BrokerStatsItem { sum: h, tps: 0.0, avgpt: 0.0 },
+            stats_day: BrokerStatsItem { sum: d, tps: 0.0, avgpt: 0.0 },
         };
         assert_eq!(compute_24_hour_sum(&bsd(5, 6, 7)), 5);
         assert_eq!(compute_24_hour_sum(&bsd(0, 6, 7)), 6);
