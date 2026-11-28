@@ -804,8 +804,19 @@ impl MessageExt {
         self.prepared_transaction_offset = offset;
     }
 
-    /// Java: `MessageExt#getBornHostString`（MessageExt.java:144-152）——
-    /// bornHost 的 IP 字面量（`InetAddress#getHostAddress`），null-safe 为空串。
+    /// OMS 透出：`MessageAccessor#setConsumeStartTimeStamp` 经内层 `Message`
+    /// 属性表直写（`LocalMessageCache.poll:110-111` 经 `getMessageExt` 可写引用
+    /// 落键 `CONSUME_START_TIME`，此处为最小改动的显式透出）。
+    pub fn set_consume_start_timestamp(&mut self, timestamp: &str) {
+        self.message.set_consume_start_timestamp(timestamp);
+    }
+
+    /// OMS 透出：`MessageAccessor#getConsumeStartTimeStamp` 读内层 `Message` 属性表。
+    pub fn get_consume_start_timestamp(&self) -> Option<&String> {
+        self.message.get_consume_start_timestamp()
+    }
+
+    /// Java: `MessageExt#getBornHostString`（MessageExt.java:144-152）——    /// bornHost 的 IP 字面量（`InetAddress#getHostAddress`），null-safe 为空串。
     /// 偏差上报：`getBornHostNameString`（153-161 行，触发反向 DNS 解析主机名）
     /// std-only 无解析器，刻意不移植。
     pub fn get_born_host_string(&self) -> String {
