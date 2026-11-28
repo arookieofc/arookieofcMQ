@@ -11,17 +11,18 @@
 //! `"<pid>%OpenMessaging%<nanos>"` 逐字）；`MessageAccessor.putProperty`
 #![forbid(unsafe_code)]
 //! （系统键旁路）→ 直调 `put_property`（本树无用户键校验门）；
-//! `rmqMsg.getKeys()` 为空 → 跳过（Java 存 `null` 值，`getString` 仍得 `null`，
-//! 可观测一致）；`msgConvert` 的 `getBornHost/getStoreHost`（`InetSocketAddress`
-//! 渲染）→ `born_socket_addr/store_socket_addr` 的 `SocketAddr::to_string`
-//! 同形；`assert SEND_OK`（`:122`）→ `assert!`（`-ea` 开启态同形）；
+//! `msgConvert` 的 `getBornHost/getStoreHost`（`InetSocketAddress`
+//! 渲染）→ `string_value_of_socket_addr`（`String.valueOf` 前导斜线形，
+//! V6 括号形状偏差已注）；`assert SEND_OK`（`:122`）为 JVM 默认关闭态
+//! → 不建模门控（`SEND_OK` 门在调用方：同步 `send` 先抛
+//! `ProducerImpl.java:69-72`，异步 `onSuccess` `:100-103` 无门 resolve）；
 //! `cycle` 的 `remove()`（删底层迭代器当前元）→ 删最近一次返回元（`Vec`
 //! 背书可观测一致）；空 `cycle` 的 `next()` 抛 `NoSuchElementException`
 //! → `None`（Rust 无受检抛错，已注）。
 
 use super::api::{BuiltinKeys, KeyValue, OmsError};
 use super::domain::{BytesMessageImpl, SendResultImpl};
-use crate::client::producer::{SendResult, SendStatus};
+use crate::client::producer::SendResult;
 use crate::common::message::MessageExt;
 
 /// Java: `buildInstanceName`（`OMSUtil.java:43-45`）。
@@ -91,8 +92,20 @@ pub fn msg_convert_to_rmq(oms_message: &BytesMessageImpl) -> crate::common::mess
     rmq_message
 }
 
+/// Java: `String.valueOf(InetSocketAddress)`（`OMSUtil.java:98/100` 经
+/// `msgConvert` 调 `getBornHost/getStoreHost`）：`InetSocketAddress.toString()`
+/// 对纯 IP 端点渲染为 `"/<ip>:<port>"`（前导斜线，无主机名前缀）。
+/// `SocketAddr` 无主机名，此处恒前导斜线形；V6 括号（`[::1]:port`）与 Java
+/// 全零展开形偏差已注。
+fn string_value_of_socket_addr(addr: &std::net::SocketAddr) -> String {
+    format!("/{}", addr)
+}
+
 /// Java: `msgConvert(MessageExt)`（`OMSUtil.java:76-103`）：body 直拷 →
-/// 属性按 `isOMSHeader` 分流 → 七系统头依次置入（`:93-101`，后写覆盖）。
+/// 属性按 `isOMSHeader` 分流 → 七系统头依次置入（`:93-101`，后写覆盖；
+/// `SEARCH_KEYS` 恒置入——Java `:97` 不论 `getKeys()` 是否 `null`
+/// （`null` 值此处收敛为空串，`contains_key` 恒真同形；值侧
+/// `None/空串/值` 三分与 Java `null/空串/值` 三分偏差已注）。
 pub fn msg_convert_from_rmq(rmq_msg: &MessageExt) -> BytesMessageImpl {
     let mut oms_msg = BytesMessageImpl::new();
     oms_msg.set_body(rmq_msg.message.body.clone());
@@ -111,14 +124,16 @@ pub fn msg_convert_from_rmq(rmq_msg: &MessageExt) -> BytesMessageImpl {
     oms_msg
         .sys_headers_mut()
         .put(BuiltinKeys::DESTINATION, rmq_msg.message.topic.clone());
-    if let Some(keys) = rmq_msg.message.get_keys() {
-        oms_msg
-            .sys_headers_mut()
-            .put(BuiltinKeys::SEARCH_KEYS, keys.clone());
-    }
+    // `SEARCH_KEYS` 恒置入（Java `OMSUtil.java:97` 不论 `getKeys()` 是否 null）：
+    oms_msg
+        .sys_headers_mut()
+        .put(
+            BuiltinKeys::SEARCH_KEYS,
+            rmq_msg.message.get_keys().cloned().unwrap_or_default(),
+        );
     oms_msg.sys_headers_mut().put(
         BuiltinKeys::BORN_HOST,
-        rmq_msg.born_socket_addr().to_string(),
+        string_value_of_socket_addr(&rmq_msg.born_socket_addr()),
     );
     oms_msg.sys_headers_mut().put(
         BuiltinKeys::BORN_TIMESTAMP,
@@ -126,7 +141,7 @@ pub fn msg_convert_from_rmq(rmq_msg: &MessageExt) -> BytesMessageImpl {
     );
     oms_msg.sys_headers_mut().put(
         BuiltinKeys::STORE_HOST,
-        rmq_msg.store_socket_addr().to_string(),
+        string_value_of_socket_addr(&rmq_msg.store_socket_addr()),
     );
     oms_msg.sys_headers_mut().put(
         BuiltinKeys::STORE_TIMESTAMP,
@@ -152,12 +167,10 @@ pub fn is_oms_header(value: &str) -> bool {
     )
 }
 
-/// Java: `sendResultConvert`（`OMSUtil.java:121-124`；`assert SEND_OK` 逐字）。
+/// Java: `sendResultConvert`（`OMSUtil.java:121-124`；`assert SEND_OK`（`:122`）
+/// 为 JVM 默认关闭态 → 无门，直转；`SEND_OK` 门由调用方承担——同步 `send`
+/// 已在 `ProducerImpl.java:69-72` 先抛，异步 `onSuccess` `:100-103` 无门 resolve）。
 pub fn send_result_convert(rmq_result: &SendResult) -> SendResultImpl {
-    assert!(
-        matches!(rmq_result.send_status, SendStatus::SendOk),
-        "sendResultConvert requires SEND_OK"
-    );
     SendResultImpl::new(rmq_result.msg_id.clone(), KeyValue::new())
 }
 
@@ -225,6 +238,7 @@ impl<T: Clone> CycleIter<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::producer::SendStatus;
 
     #[test]
     fn d6_oms_util_build_instance_name_shape() {
@@ -267,6 +281,27 @@ mod tests {
             Some("NewMsgId")
         );
         assert_eq!(back.body(), &[b'a', b'b']);
+        // Java `OMSUtil.java:97`：`SEARCH_KEYS` 恒置入（无 keys → 空串），
+        // `String.valueOf` 前导斜线形（`:98/100`）。
+        assert!(back.sys_headers().contains_key(BuiltinKeys::SEARCH_KEYS));
+        assert_eq!(
+            back.sys_headers()
+                .get_string(BuiltinKeys::SEARCH_KEYS)
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            back.sys_headers()
+                .get_string(BuiltinKeys::BORN_HOST)
+                .as_deref(),
+            Some("/127.0.0.1:10911")
+        );
+        assert_eq!(
+            back.sys_headers()
+                .get_string(BuiltinKeys::STORE_HOST)
+                .as_deref(),
+            Some("/127.0.0.1:10911")
+        );
         assert!(is_oms_header(BuiltinKeys::DESTINATION));
         assert!(!is_oms_header("k"));
     }

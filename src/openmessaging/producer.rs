@@ -1,9 +1,9 @@
 //! Java: `openmessaging/.../producer/` 二文件（tag `rocketmq-all-4.9.2`）：
-//! - `AbstractOMSProducer.java` 全文（131 行）：字段（`:45-49`）、构造
+//! - `AbstractOMSProducer.java` 全文（144 行）：字段（`:45-49`）、构造
 //!   （`:51-73`）、`startup`（`:75-86`）、`shutdown`（`:87-93`）、
 //!   `checkProducerException`（`:95-130`）、`checkMessageType`（`:132-136`）、
 //!   `createBytesMessage`（`:138-144`）。
-//! - `ProducerImpl.java` 全文（125 行）：构造（`:38-40`）、`attributes`
+//! - `ProducerImpl.java` 全文（144 行）：构造（`:38-40`）、`attributes`
 //!   （`:42-45`）、`send×2 + send(tx)`（`:47-62`）、私有 `send`
 //!   （`:64-79`）、`sendAsync×2 + 私有`（`:81-114`）、`sendOneway×2`
 //!   （`:116-129`）、`createBatchMessageSender`（`:131-134`）、拦截器桩
@@ -145,8 +145,9 @@ impl AbstractOmsProducer {
     ///   （Java 取配置 `getSendMsgTimeout()`，此处同取 `send_msg_timeout_ms`）；
     /// - `MQBrokerException`（`:102-106`，`getErrorMessage`）→ `Runtime`
     ///   `"Received a broker exception, Topic={topic}, msgId={msgId}, {reason}"`；
-    /// - `RemotingConnectException`（`:108-114`）→ 本树发送层无独立连接异常
-    ///   变体（耗尽收敛进 `Exhausted`），此分支无落点（已注）；
+    /// - `RemotingConnectException`（`:108-114`）→ `Runtime`
+    ///   `"Network connection experiences failures. Topic={topic}, msgId={msgId}, {reason}"`
+    ///   （落点 `SendError::Connect`，顺序同 Java 先 broker 后 connect）；
     /// - 本地 `responseCode == -1` 即无路由（`:120-122`）→ `Runtime`
     ///   `"Topic does not exist, Topic={topic}, msgId={topic}"` 形；
     /// - `MESSAGE_ILLEGAL`（`:123-126`）→ `MessageFormat`
@@ -207,6 +208,13 @@ pub fn check_producer_exception_with_timeout(
             topic, msg_id, reason
         ));
     }
+    // Java `AbstractOMSProducer.java:108-114`（顺序同 Java：broker 后 connect）。
+    if let SendError::Connect { reason } = err {
+        out = OmsError::runtime(format!(
+            "Network connection experiences failures. Topic={}, msgId={}, {}",
+            topic, msg_id, reason
+        ));
+    }
     if matches!(err, SendError::NoRoute { .. }) {
         out = OmsError::runtime(format!("Topic does not exist, Topic={}, msgId={}", topic, msg_id));
     }
@@ -228,6 +236,20 @@ pub fn resolve_send_timeout(properties: &KeyValue, fallback_ms: u64) -> u64 {
     } else {
         fallback_ms
     }
+}
+
+/// Java `SendCallback#onSuccess`（`ProducerImpl.java:100-103`）：无条件置
+/// `MESSAGE_ID` + `promise.set(convert)`（`SEND_OK` 门只在同步 `send` `:69-72`；
+/// 异步 `onSuccess` 即 resolve，与状态无关）。
+fn resolve_async_success(
+    promise: &Arc<DefaultPromise<SendResultImpl>>,
+    message: &mut BytesMessageImpl,
+    rmq_result: &crate::client::producer::SendResult,
+) {
+    message
+        .sys_headers_mut()
+        .put(BuiltinKeys::MESSAGE_ID, rmq_result.msg_id.clone());
+    promise.set(send_result_convert(rmq_result));
 }
 
 // ---------------------------------------------------------------------------
@@ -290,7 +312,8 @@ impl ProducerImpl {
 
     /// Java: 私有 `sendAsync(Message, long)`（`ProducerImpl.java:93-114`）：
     /// 类型检查 → `msgConvert` → `send(rmq, callback, timeout)` →
-    /// `onSuccess` 置 `MESSAGE_ID + promise.set(convert)`（`:100-103`）/
+    /// `onSuccess` 置 `MESSAGE_ID + promise.set(convert)`（`:100-103`，无
+    /// `SEND_OK` 门：门控只在同步 `send`（`:69-72`）；`onSuccess` 即 resolve）/
     /// `onException` 进 `promise.setFailure`（`:106-108`）；外层 `catch`
     /// 进 `setFailure`（`:110-112`)。
     ///
@@ -319,16 +342,7 @@ impl ProducerImpl {
             .spawn(move || {
                 match producer.send_with_timeout(&mut rmq_message, timeout_ms) {
                     Ok(rmq_result) => {
-                        if !matches!(rmq_result.send_status, SendStatus::SendOk) {
-                            promise_in.set_failure(Some(OmsError::runtime(
-                                "Send message to RocketMQ broker failed.",
-                            )));
-                            return;
-                        }
-                        oms_copy
-                            .sys_headers_mut()
-                            .put(BuiltinKeys::MESSAGE_ID, rmq_result.msg_id.clone());
-                        promise_in.set(send_result_convert(&rmq_result));
+                        resolve_async_success(&promise_in, &mut oms_copy, &rmq_result);
                     }
                     Err(e) => {
                         promise_in.set_failure(Some(check_producer_exception_with_timeout(
@@ -566,6 +580,38 @@ mod tests {
     }
 
     #[test]
+    fn d6_producer_async_success_ignores_non_send_ok() {
+        // `ProducerImpl.java:100-103`：`onSuccess` 无 `SEND_OK` 门（门控只在
+        // 同步 `send` `:69-72`）；非 `SEND_OK` 回码同样 resolve 而非 failure。
+        use crate::client::producer::SendResult;
+        let promise: Arc<DefaultPromise<SendResultImpl>> = Arc::new(DefaultPromise::new());
+        let mut msg = BytesMessageImpl::new();
+        let rmq = SendResult {
+            send_status: SendStatus::FlushDiskTimeout,
+            msg_id: "mid-flush-timeout".to_string(),
+            message_queue_topic: "T".to_string(),
+            message_queue_broker_name: "b".to_string(),
+            message_queue_id: 0,
+            queue_offset: 0,
+            queue_commit_log_offset: 0,
+            region_id: None,
+            trace_on: false,
+            offset_msg_id: String::new(),
+        };
+        resolve_async_success(&promise, &mut msg, &rmq);
+        let got = promise
+            .get_with_timeout(1000)
+            .expect("非 SEND_OK 仍应 resolve");
+        assert_eq!(got.message_id(), "mid-flush-timeout");
+        assert_eq!(
+            msg.sys_headers()
+                .get_string(BuiltinKeys::MESSAGE_ID)
+                .as_deref(),
+            Some("mid-flush-timeout")
+        );
+    }
+
+    #[test]
     fn d6_producer_send_oneway_ignores_errors() {
         // `ProducerImpl.java:116-129`：oneway 无返回值、不抛错。
         let broker = test_broker(1);
@@ -641,6 +687,18 @@ mod tests {
             },
         );
         assert_eq!(e.message(), "Send message to RocketMQ broker failed.");
+        // `AbstractOMSProducer.java:108-114`：连接异常走专用文本分支。
+        let e = p.base().check_producer_exception(
+            "T",
+            "M1",
+            &SendError::Connect {
+                reason: "refused".to_string(),
+            },
+        );
+        assert_eq!(
+            e.message(),
+            "Network connection experiences failures. Topic=T, msgId=M1, refused"
+        );
     }
 
     #[test]

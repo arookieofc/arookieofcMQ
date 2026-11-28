@@ -247,7 +247,14 @@ impl InProcessBroker {
             };
         };
         PullResult {
-            pull_status: map_get_message_status(result.status),
+            // Java `PullMessageProcessor.java:279-320`：store 状态 → 回码 →
+            // 客户端 `MQClientAPIImpl.java:785-793` 回码 → `PullStatus`（两段
+            // 在此内联：`OFFSET_OVERFLOW_ONE`/`OFFSET_FOUND_NULL` →
+            // `PULL_NOT_FOUND` → `NO_NEW_MSG`；`OFFSET_OVERFLOW_BADLY`/
+            // `OFFSET_TOO_SMALL` → `PULL_OFFSET_MOVED` → `OFFSET_ILLEGAL`；
+            // `NO_MESSAGE_IN_QUEUE`/`NO_MATCHED_LOGIC_QUEUE` 按
+            // `requestOffset != 0` 分裂 `PULL_OFFSET_MOVED`/`PULL_NOT_FOUND`）。
+            pull_status: map_get_message_status(result.status, offset),
             next_begin_offset: result.next_begin_offset,
             min_offset: 0,
             max_offset: result.max_offset,
@@ -256,21 +263,36 @@ impl InProcessBroker {
     }
 }
 
-/// Java: PullMessageProcessor 回码 → `PullStatus`（与 `MQClientAPIImpl#pullMessage`
-/// 的 `processPullResponse` 同构；裸调用形态见
-/// `crate::client::mq_client_api::MQClientAPIImpl::pull_message`）。
-fn map_get_message_status(status: GetMessageStatus) -> PullStatus {
+/// Java: store 状态 → 回码（`PullMessageProcessor.java:279-320`）→ `PullStatus`
+/// （`MQClientAPIImpl.java:781-793`）两段映射；`offset` 即 `requestOffset`
+///（`NO_MESSAGE_IN_QUEUE`/`NO_MATCHED_LOGIC_QUEUE` 分裂用，`:288/299`）。
+fn map_get_message_status(status: GetMessageStatus, request_offset: i64) -> PullStatus {
     match status {
         GetMessageStatus::Found => PullStatus::Found,
         GetMessageStatus::NoMatchedMessage => PullStatus::NoMatchedMsg,
-        GetMessageStatus::NoMessageInQueue => PullStatus::NoNewMsg,
+        GetMessageStatus::NoMessageInQueue => {
+            if request_offset != 0 {
+                PullStatus::OffsetIllegal
+            } else {
+                PullStatus::NoNewMsg
+            }
+        }
         GetMessageStatus::OffsetOverflowBadly => PullStatus::OffsetIllegal,
-        GetMessageStatus::OffsetOverflowOne => PullStatus::OffsetIllegal,
+        // Java:315-316 `OFFSET_OVERFLOW_ONE → PULL_NOT_FOUND` → `NO_NEW_MSG`
+        //（offset 恰好等于 max：队列刚好拉空的边界，非位点漂移）。
+        GetMessageStatus::OffsetOverflowOne => PullStatus::NoNewMsg,
         GetMessageStatus::OffsetTooSmall => PullStatus::OffsetIllegal,
-        // Java GetMessageStatus 新增状态（A6b 落地）：OFFSET_FOUND_NULL→纠偏；
-        // NO_MATCHED_LOGIC_QUEUE/MESSAGE_WAS_REMOVING→按无匹配处理
-        GetMessageStatus::OffsetFoundNull => PullStatus::OffsetIllegal,
-        GetMessageStatus::NoMatchedLogicQueue => PullStatus::NoMatchedMsg,
+        // Java:306-307 `OFFSET_FOUND_NULL → PULL_NOT_FOUND` → `NO_NEW_MSG`。
+        GetMessageStatus::OffsetFoundNull => PullStatus::NoNewMsg,
+        GetMessageStatus::NoMatchedLogicQueue => {
+            if request_offset != 0 {
+                PullStatus::OffsetIllegal
+            } else {
+                PullStatus::NoNewMsg
+            }
+        }
+        // Java:283-284 `MESSAGE_WAS_REMOVING → PULL_RETRY_IMMEDIATELY` →
+        // `NO_MATCHED_MSG`。
         GetMessageStatus::MessageWasRemoving => PullStatus::NoMatchedMsg,
     }
 }
@@ -311,6 +333,101 @@ mod tests {
         assert_eq!(r.next_begin_offset, 7);
         assert!(r.msg_found_list.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 拉取状态两段映射回归（`PullMessageProcessor.java:279-320` →
+    /// `MQClientAPIImpl.java:781-793`）：`OFFSET_OVERFLOW_ONE`（offset 恰等
+    /// max，队列刚好拉空的边界）→ `PULL_NOT_FOUND` → `NO_NEW_MSG`。
+    /// 此前误映 `OFFSET_ILLEGAL` 且 next 回落 0，令客户端在拉空边界死循环
+    /// （offset 1 → Illegal → 回退 0 → Found → Illegal → …）。
+    #[test]
+    fn pull_status_mapping_overflow_one_is_no_new_msg() {
+        let (broker, dir) = broker("pullmap");
+        let mut m = Message::new("PullMapTopic", Some("TagA"), None, b"m0".to_vec());
+        broker.put_message(&mut m, 0).expect("put ok");
+
+        // offset < max：Found
+        let r = broker.get_message("PullMapTopic", 0, 0, 10);
+        assert_eq!(r.pull_status, PullStatus::Found);
+
+        // offset == max（拉空边界）→ NO_NEW_MSG（非 OFFSET_ILLEGAL），
+        // next 原样回传（Java nextOffsetCorrection(offset, offset)）
+        let r = broker.get_message("PullMapTopic", 0, 1, 10);
+        assert_eq!(r.pull_status, PullStatus::NoNewMsg);
+        assert_eq!(r.next_begin_offset, 1);
+
+        // offset > max → OFFSET_OVERFLOW_BADLY → OFFSET_ILLEGAL，
+        // next 校正（min == 0 → min = 0，Java 585-590 行）
+        let r = broker.get_message("PullMapTopic", 0, 2, 10);
+        assert_eq!(r.pull_status, PullStatus::OffsetIllegal);
+        assert_eq!(r.next_begin_offset, 0);
+
+        // 空队列 + requestOffset == 0 → NO_MESSAGE_IN_QUEUE → NO_NEW_MSG
+        //（Java :286-288 行 `requestOffset != 0` 分裂的零侧）
+        let r = broker.get_message("PullMapTopic", 3, 0, 10);
+        assert_eq!(r.pull_status, PullStatus::NoNewMsg);
+        assert_eq!(r.next_begin_offset, 0);
+
+        // 空队列 + requestOffset != 0 → PULL_OFFSET_MOVED → OFFSET_ILLEGAL
+        //（Java :288-291 行分裂的非零侧）
+        let r = broker.get_message("PullMapTopic", 3, 5, 10);
+        assert_eq!(r.pull_status, PullStatus::OffsetIllegal);
+        assert_eq!(r.next_begin_offset, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 映射表全量锁定（store 状态 → `PullStatus` 直查）。`NO_MATCHED_LOGIC_QUEUE`
+    /// 在本移植经 find_consume_queue get-or-create 不可达（见
+    /// `get_message_with_filter` 注记），变体映射仍须对齐 Java :288/299 行的
+    /// requestOffset 分裂；`OFFSET_TOO_SMALL` 同理需 min > 0 才端到端可达。
+    #[test]
+    fn pull_status_mapping_table_matches_java() {
+        use GetMessageStatus as S;
+        assert_eq!(map_get_message_status(S::Found, 0), PullStatus::Found);
+        assert_eq!(
+            map_get_message_status(S::NoMatchedMessage, 0),
+            PullStatus::NoMatchedMsg
+        );
+        // Java :283-284 MESSAGE_WAS_REMOVING → PULL_RETRY_IMMEDIATELY
+        assert_eq!(
+            map_get_message_status(S::MessageWasRemoving, 0),
+            PullStatus::NoMatchedMsg
+        );
+        // Java :315-316 OFFSET_OVERFLOW_ONE → PULL_NOT_FOUND
+        assert_eq!(
+            map_get_message_status(S::OffsetOverflowOne, 1),
+            PullStatus::NoNewMsg
+        );
+        // Java :306-307 OFFSET_FOUND_NULL → PULL_NOT_FOUND
+        assert_eq!(
+            map_get_message_status(S::OffsetFoundNull, 3),
+            PullStatus::NoNewMsg
+        );
+        assert_eq!(
+            map_get_message_status(S::OffsetOverflowBadly, 9),
+            PullStatus::OffsetIllegal
+        );
+        assert_eq!(
+            map_get_message_status(S::OffsetTooSmall, 2),
+            PullStatus::OffsetIllegal
+        );
+        // requestOffset 分裂（Java :286-288 / :297-299 行）
+        assert_eq!(
+            map_get_message_status(S::NoMessageInQueue, 0),
+            PullStatus::NoNewMsg
+        );
+        assert_eq!(
+            map_get_message_status(S::NoMessageInQueue, 7),
+            PullStatus::OffsetIllegal
+        );
+        assert_eq!(
+            map_get_message_status(S::NoMatchedLogicQueue, 0),
+            PullStatus::NoNewMsg
+        );
+        assert_eq!(
+            map_get_message_status(S::NoMatchedLogicQueue, 7),
+            PullStatus::OffsetIllegal
+        );
     }
 
     /// change_to_slave（BrokerController.java:1160-1190 行）：

@@ -4,9 +4,9 @@
 //!
 //! | Rust 项 | Java 源（行号为 tag 内文件行） |
 //! |---------|-------------------------------|
-//! | [`DefaultMessageFilter`] | `DefaultMessageFilter.java:27-53` |
-//! | `is_matched_by_consume_queue` | 同上 `:33-43` |
-//! | `is_matched_by_commit_log` | 同上 `:46-49`（恒 true） |
+//! | [`DefaultMessageFilter`] | `DefaultMessageFilter.java:24-50` |
+//! | `is_matched_by_consume_queue` | 同上 `:30-40` |
+//! | `is_matched_by_commit_log` | 同上 `:43-46`（恒 true） |
 //!
 //! DEVIATIONS:
 //! - Java `isMatchedByConsumeQueue(Long tagsCode, ConsumeQueueExt.CqExtUnit cqExtUnit)`
@@ -30,7 +30,7 @@ impl DefaultMessageFilter {
         Self { subscription_data }
     }
 
-    /// Java: `isMatchedByConsumeQueue(tagsCode, cqExtUnit)`（:33-43）——
+    /// Java: `isMatchedByConsumeQueue(tagsCode, cqExtUnit)`（:30-40）——
     /// `tagsCode == null || subscriptionData == null` → true；
     /// `isClassFilterMode()` → true；
     /// `subString == SUB_ALL` → true；
@@ -52,7 +52,7 @@ impl DefaultMessageFilter {
         }
     }
 
-    /// Java: `isMatchedByCommitLog(msgBuffer, properties)`（:46-49）恒 true。
+    /// Java: `isMatchedByCommitLog(msgBuffer, properties)`（:43-46）恒 true。
     pub fn is_matched_by_commit_log(&self) -> bool {
         true
     }
@@ -69,7 +69,7 @@ mod tests {
         s
     }
 
-    // Java :33-43：null tagsCode / null subscriptionData → true。
+    // Java :30-40：null tagsCode / null subscriptionData → true。
     #[test]
     fn null_inputs_match_all() {
         let f = DefaultMessageFilter::new(Some(tag_sub("*", &[])));

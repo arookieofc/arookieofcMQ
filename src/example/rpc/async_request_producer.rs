@@ -32,7 +32,13 @@ pub fn run(
     let producer = DefaultMQProducer::new(group, Arc::clone(broker));
     producer.start();
     // Java :45-47（tag 空串；DEFAULT_CHARSET 即 UTF-8）。
-    let msg = Message::new(topic, Some(""), None, b"Hello world".to_vec());
+    let mut msg = Message::new(topic, Some(""), None, b"Hello world".to_vec());
+    // 演示侧预置 `CLUSTER`（同 `request_producer::run`，`SendMessageProcessor.java:301`
+    // 注入的进程内等价，回执门控 `MessageUtil.java:31-46` 要求请求携带）。
+    msg.put_property(
+        crate::common::message::message_const::PROPERTY_CLUSTER,
+        "TestCluster",
+    );
     producer.request_async(&msg, callback, ttl_ms);
 }
 
@@ -71,7 +77,6 @@ mod tests {
             super::super::response_consumer::run(
                 &responder,
                 "RequestTopic",
-                "REPLY_TOPIC_IN_PROCESS",
                 "please_rename_unique_group_name",
                 "please_rename_unique_group_name",
                 b"reply message contents.",

@@ -1,16 +1,16 @@
 //! Java: `openmessaging/.../consumer/` 三文件（tag `rocketmq-all-4.9.2`）：
-//! - `LocalMessageCache.java` 全文（193 行）：字段（`:46-54`）、构造
+//! - `LocalMessageCache.java` 全文（213 行）：字段（`:46-54`）、构造
 //!   （`:56-64`）、`nextPullBatchNums`（`:66-68`）、`nextPullOffset`
 //!   （`:70-80`）、`updatePullOffset`（`:82-84`）、`submitConsumeRequest`
 //!   （`:86-91`）、`poll×2 + 私有`（`:93-118`）、`ack×2`（`:120-140`）、
 //!   `startup/shutdown`（`:142-155`）、`cleanExpireMsg`（`:157-204`）、
 //!   `getLockInProcessQueue`（`:206-212`）。
-//! - `PullConsumerImpl.java` 全文（161 行）：字段（`:42-50`）、构造
+//! - `PullConsumerImpl.java` 全文（185 行）：字段（`:42-50`）、构造
 //!   （`:52-84`）、`attributes`（`:86-89`）、`attachQueue×2`（`:91-101`）、
 //!   `detachQueue`（`:103-107`）、`receive×2`（`:109-119`）、`ack×2`
-//!   （`:121-129`）、`startup`（`:131-142`）、`registerPullTaskCallback +
-//!   doPullTask`（`:144-174`）、`shutdown`（`:176-184`）。
-//! - `PushConsumerImpl.java` 全文（178 行）：字段（`:44-49`）、构造
+//!   （`:121-129`）、`startup`（`:132-142`）、`registerPullTaskCallback +
+//!   doPullTask`（`:144-174`）、`shutdown`（`:177-184`）。
+//! - `PushConsumerImpl.java` 全文（209 行）：字段（`:44-49`）、构造
 //!   （`:51-80`）、`attributes`（`:82-85`）、`resume/suspend`
 //!   （`:87-100`）、`isSuspended`（`:102-105`）、`attachQueue×2`
 //!   （`:107-121`）、`detachQueue`（`:123-131`）、拦截器桩（`:134-142`）、
@@ -28,14 +28,17 @@
 //!   （`:157-159`，拉取位点表）→ 缓存自持 `BTreeMap<MessageQueue, ProcessQueue>`
 //!   （进程内无 rebalance 装配；逐队列树改逐 `consumedRequest` 快照，过期判定
 //!   `now - start > timeout分钟→毫秒` 逐字）。
-//! - `sendMessageBack(msg, 3)`（`:195`，重试主题回投）→ 同缓存重排队
-//!   （`start=0` 新请求；位点同样前推，可观测等价，已注）。
+//! - `sendMessageBack(msg, 3)`（`:195`，重试主题回投）→
+//!   `pull_consumer.send_message_back(msg, 3)` 直投（broker `%RETRY%` 主题；
+//!   逐队有序组内短路 `break` + 戳错 `Err` 中断整轮同形）。
 //! - `MQPullConsumerScheduleService + PullTaskCallback` 后台拉取
 //!   （`:144-174`）→ 调用方驱动 `pull_once`（单次 `doPullTask` 全形；无
 //!   ambient executor，与 `mod` §4 调用方驱动一致）。
 //! - `subscribeTable` 并发映射收敛进 `Arc<Mutex<HashMap>>`（闭包与
-//!   `consume_single` 共享）；`CountDownLatch.await(max(0, timeout-costs))`
-//!   （`:199-204`）→ 同步监听器已当场执行，取现状（无跨线程 ack 方，已注）。
+//!   `consume_single` 共享）。
+//! - `CountDownLatch(1) + await(max(0, timeout-costs))`（`PushConsumerImpl.java`
+//!   `:180-204`）→ [`ListenerAckHandle`][super::api::ListenerAckHandle]
+//!   （`Arc<(Mutex<bool>, Condvar)>` 定时等待同形；`ack()` 置状态 + 释放）.
 //! - `detachQueue` 的 `return null` 笔误（`PushConsumerImpl.java:131`）→ `()`.
 //! - `null receive`（`:111-113/:117-118`）→ `Option::None`；构造显式接
 //!   `Arc<InProcessBroker>`（§5）。
@@ -205,17 +208,6 @@ impl LocalMessageCache {
         self.not_empty.notify_one();
     }
 
-    /// 非阻塞入队（`sendMessageBack` 重排队用；满则丢弃，由调用方记位点）。
-    fn try_enqueue(&self, req: ConsumeRequest) -> bool {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= self.capacity {
-            return false;
-        }
-        q.push_back(req);
-        self.not_empty.notify_one();
-        true
-    }
-
     /// Java: `poll()`（`LocalMessageCache.java:93-95`，走配置超时）。
     pub fn poll(&self) -> Option<MessageExt> {
         self.poll_with_timeout(self.client_config.operation_timeout().max(0) as u64)
@@ -340,7 +332,10 @@ impl LocalMessageCache {
                 if this.shutdown_flag.load(Ordering::SeqCst) {
                     return;
                 }
-                this.clean_expire_msg();
+                // Java 调度器吞 `Throwable` 记错后下周期继续（此处记错同形）。
+                if let Err(e) = this.clean_expire_msg() {
+                    eprintln!("Gets expired message exception {}", e);
+                }
             })
             .expect("cleaner thread spawns");
         *slot = Some(handle);
@@ -364,35 +359,74 @@ impl LocalMessageCache {
 
     /// Java: `cleanExpireMsg`（`LocalMessageCache.java:157-204`）。
     ///
-    /// 遍历 `consumedRequest` 快照（rebalance 位点表缺席的等价面——见文件注记）：
-    /// 未交出（`start <= 0`，无戳）跳过；`now - start > timeout分钟→毫秒`
-    /// （`:178-179` 逐字）即过期 → 回投（`:195` 的 `sendMessageBack` 等价重排队）
-    /// + `ack` 前推位点（`:198`）。
-    pub fn clean_expire_msg(&self) {
+    /// 逐 `(MessageQueue, ProcessQueue)` 表项（此处为 `consumed` 快照按
+    /// `MessageQueue` 分组——rebalance 位点表缺席的等价面，见文件注记）组内按
+    /// `queue_offset` 升序（`TreeMap<Long, MessageExt>` 首条优先同形，
+    /// `:170-177`)：首条过期（`now - parseLong(CONSUME_START_TIME)`，
+    /// `:178-179` 逐字）→ `sendMessageBack(msg, 3)`（`:195`，经
+    /// `pull_consumer` 走 broker 重试主题；异常记错后继续，`:199-201` 同形）+
+    /// `ack(mq, pq, msg)`（`:198`，`ack_on_queue` 同形）；首条未过期/组空 →
+    /// `break`（`:181-186` 有序短路）。戳缺失/非法 → `parseLong` 同形抛错
+    /// （此处 `Err` 中断整轮，`:178` 未捕获；调用方记错）。
+    /// 返回回投条数。
+    pub fn clean_expire_msg(&self) -> Result<usize, String> {
         let timeout_ms =
             (self.client_config.rmq_message_consume_timeout() as i64).max(0) * 60 * 1000;
         let now = now_millis();
-        let snapshot: Vec<(String, ConsumeRequest)> = self
+        let mut groups: BTreeMap<MessageQueue, Vec<ConsumeRequest>> = BTreeMap::new();
+        for req in self
             .consumed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (msg_id, req) in snapshot {
-            if req.start_consume_time_millis() <= 0 {
-                continue;
-            }
-            if now - req.start_consume_time_millis() > timeout_ms {
-                let fresh = ConsumeRequest::new(
-                    req.message_ext().clone(),
-                    req.message_queue().clone(),
-                    Arc::clone(req.process_queue()),
-                );
-                let _ = self.try_enqueue(fresh);
-                self.ack(&msg_id);
+            .values()
+            .cloned()
+        {
+            groups
+                .entry(req.message_queue().clone())
+                .or_default()
+                .push(req);
+        }
+        let mut sent_back = 0usize;
+        for (mq, mut reqs) in groups {
+            // `TreeMap` 有序首条优先同形：按队列偏移升序。
+            reqs.sort_by_key(|r| r.message_ext().queue_offset);
+            for req in &reqs {
+                let stamp = req
+                    .message_ext()
+                    .get_consume_start_timestamp()
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "consume start timestamp missing for msg {}",
+                            req.message_ext().msg_id
+                        )
+                    })?;
+                // Java `Long.parseLong`（`:178`）：非法即抛，中断整轮。
+                let start: i64 = stamp.parse::<i64>().map_err(|_| {
+                    format!(
+                        "consume start timestamp illegal for msg {}: {}",
+                        req.message_ext().msg_id,
+                        stamp
+                    )
+                })?;
+                if now - start > timeout_ms {
+                    // Java `:194-201`：回投 + ack 同 `try`，异常记错后继续下一条。
+                    match self.pull_consumer.send_message_back(req.message_ext(), 3) {
+                        Ok(()) => {
+                            self.ack_on_queue(&mq, req.process_queue(), req.message_ext());
+                            sent_back += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("Send back expired msg exception {}", e);
+                        }
+                    }
+                } else {
+                    // Java `:181-186`：有序短路，本组剩余更新，无需再看。
+                    break;
+                }
             }
         }
+        Ok(sent_back)
     }
 }
 
@@ -533,7 +567,7 @@ impl PullConsumerImpl {
 }
 
 impl super::api::ServiceLifecycle for PullConsumerImpl {
-    /// Java: `startup()`（`PullConsumerImpl.java:131-142`，`scheduleService.start
+    /// Java: `startup()`（`PullConsumerImpl.java:132-142`，`scheduleService.start
     /// + localCache.startup`；`MQClientException` 包裹逐字）。
     fn startup(&mut self) -> Result<(), OmsError> {
         if !self.started {
@@ -546,7 +580,7 @@ impl super::api::ServiceLifecycle for PullConsumerImpl {
         Ok(())
     }
 
-    /// Java: `shutdown()`（`PullConsumerImpl.java:176-184`，`localCache +
+    /// Java: `shutdown()`（`PullConsumerImpl.java:177-184`，`localCache +
     /// scheduleService + pullConsumer` 顺序逐字；调度服务无体，已注）。
     fn shutdown(&mut self) {
         if self.started {
@@ -701,10 +735,11 @@ impl PushConsumerImpl {
     /// Java: `MessageListenerImpl.consumeMessage` 单条分发
     /// （`PushConsumerImpl.java:164-208`）：`msgConvert`（`:170`）→ 查订阅表，
     /// 缺席抛错（`:174-177`，消息逐字）→ 上下文预置 `RECONSUME_LATER`
-    /// （`:179-182`）→ `onReceived`（`:198`）→ 计时（`:197/:199`）→ 取
-    /// `MESSAGE_CONSUME_STATUS` 返回（`:206`).
-    ///
-    /// `CountDownLatch.await` 收敛说明见文件注记（同步监听器当场执行完毕）。
+    /// （`:179-182`）→ `onReceived`（`:198`）→ 计时（`:197/:199`）→
+    /// `await(max(0, timeout-costs))`（`:202`，[`ListenerAckHandle`] 同形，
+    /// 跨线程 `ack` 即释放）→ 取状态返回（`:206`；闭锁已落按 `CONSUME_SUCCESS`
+    /// 读——Java `ack()`（`:190-195`）唯一写者且必伴随 `countDown`，跨线程
+    /// `ack` 仅落闭锁不达 `properties`，此为 Java 次序的确定性等价）.
     pub fn consume_single(&self, rmq_msg: &MessageExt) -> Result<String, OmsError> {
         let table = self
             .subscribe_table
@@ -733,15 +768,31 @@ pub fn dispatch_to_listener(
         ))
     })?;
     let mut context = ListenerContext::new();
+    // Java: 监听器可在它线程 `ack`（`PushConsumerImpl.java:184-204`）：
+    // 先释放句柄（`CountDownLatch` 同形），`onReceived` 返回后按剩余预算等待。
+    let ack_handle = context.ack_handle();
     let begin = now_millis();
     listener.on_received(oms_msg, &mut context);
     let costs = now_millis().saturating_sub(begin);
-    let _await_budget_ms =
-        (consume_timeout_minutes as i64).max(0) * 60 * 1000 - costs.max(0);
-    Ok(context
-        .attributes()
-        .get_string(NonStandardKeys::MESSAGE_CONSUME_STATUS)
-        .unwrap_or_else(|| "RECONSUME_LATER".to_string()))
+    let await_budget_ms =
+        ((consume_timeout_minutes as i64).max(0) * 60 * 1000).saturating_sub(costs.max(0));
+    // Java `:202` `sync.await(max(0, timeout-costs), MILLISECONDS)`（中断按
+    // `:202-204` 忽略，调用方随后按现状读状态；超时 0 即不等待）。
+    let acked = ack_handle.wait_for_ack(await_budget_ms.max(0) as u64);
+    // Java `:206` 读 `contextProperties`；`ack()`（`:190-195`）是唯一写
+    // `CONSUME_SUCCESS` 者且必伴随 `countDown`（`:192-194`，先释放后写）——
+    // 闭锁已落即按 `CONSUME_SUCCESS` 读（跨线程 `ack` 亦然，Java 次序的
+    // 确定性等价）；未确认/超时按现状读（监听器直写 `properties` 的自定义
+    // 状态保留，同 Java 未 ack 时不被覆盖）。
+    let status = if acked {
+        "CONSUME_SUCCESS".to_string()
+    } else {
+        context
+            .attributes()
+            .get_string(NonStandardKeys::MESSAGE_CONSUME_STATUS)
+            .unwrap_or_else(|| "RECONSUME_LATER".to_string())
+    };
+    Ok(status)
 }
 
 impl super::api::ServiceLifecycle for PushConsumerImpl {
@@ -885,6 +936,20 @@ mod tests {
         }
     }
 
+    /// Java `CountDownLatch` 跨线程语义（`PushConsumerImpl.java:184-204`）：
+    /// 监听器把确认句柄递给它线程，`consumeMessage` 按预算等待后读到 SUCCESS.
+    struct DelayedAckListener;
+
+    impl MessageListener for DelayedAckListener {
+        fn on_received(&self, _message: BytesMessageImpl, context: &mut ListenerContext) {
+            let handle = context.ack_handle();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                handle.ack();
+            });
+        }
+    }
+
     fn running_pull_consumer(group: &str, broker: &Arc<InProcessBroker>) -> Arc<DefaultMQPullConsumer> {
         let c = Arc::new(DefaultMQPullConsumer::new(group, Arc::clone(broker)));
         c.start_checked().expect("pull consumer starts");
@@ -972,8 +1037,10 @@ mod tests {
     }
 
     #[test]
-    fn d6_cache_clean_expire_msg_requeues_and_advances() {
-        // `LocalMessageCache.java:157-204`：过期回投 + 位点前推；未交出跳过.
+    fn d6_cache_clean_expire_msg_sends_back_and_breaks() {
+        // `LocalMessageCache.java:157-204`：逐队有序首条扫描；过期
+        // `sendMessageBack(msg, 3)`（`:195`，broker 重试主题）+ `ack`（`:198`）；
+        // 首条新鲜即 `break`（`:181-186` 有序短路）。
         let broker = test_broker(1);
         let pull = running_pull_consumer("G_CACHE_3", &broker);
         let cache = LocalMessageCache::new(pull, ClientConfig::new());
@@ -985,28 +1052,67 @@ mod tests {
         let pq = cache.process_queue_for(&mq);
         let ext = test_message_ext("T_CACHE_EXP", "M_EXP_1", 0, b"old");
         pq.put_message(vec![ext.clone()]);
-        cache.submit_consume_request(ConsumeRequest::new(ext, mq.clone(), Arc::clone(&pq)));
-        let _ = cache.poll_with_timeout(1000).expect("hand out");
-        {
-            let mut consumed = cache.consumed.lock().unwrap();
-            let req = consumed.get_mut("M_EXP_1").unwrap();
-            req.set_start_consume_time_millis(now_millis() - 16 * 60 * 1000);
-        }
         let fresh = test_message_ext("T_CACHE_EXP", "M_FRESH", 1, b"new");
+        pq.put_message(vec![fresh.clone()]);
+        cache.submit_consume_request(ConsumeRequest::new(ext, mq.clone(), Arc::clone(&pq)));
         cache.submit_consume_request(ConsumeRequest::new(
             fresh,
             mq.clone(),
             Arc::clone(&pq),
         ));
-        cache.clean_expire_msg();
-        assert_eq!(cache.consumed_len(), 0);
-        // 重排队追加到队尾（`LinkedBlockingQueue` 同形）：先出后到的 FRESH，
-        // 再出回投的 EXP_1。
-        let first = cache.poll_with_timeout(1000).expect("fresh first");
-        assert_eq!(first.msg_id, "M_FRESH");
-        cache.ack(&first.msg_id);
-        let back = cache.poll_with_timeout(1000).expect("redelivered");
-        assert_eq!(back.msg_id, "M_EXP_1");
+        let _ = cache.poll_with_timeout(1000).expect("hand out old");
+        let _ = cache.poll_with_timeout(1000).expect("hand out fresh");
+        {
+            let mut consumed = cache.consumed.lock().unwrap();
+            let req = consumed.get_mut("M_EXP_1").unwrap();
+            // 过期判定以 `CONSUME_START_TIME` 属性为准（Java `:178`
+            // `parseLong(MessageAccessor.getConsumeStartTimeStamp(msg))`）。
+            let backdated = (now_millis() - 16 * 60 * 1000).to_string();
+            req.set_start_consume_time_millis(backdated.parse::<i64>().unwrap());
+            req.message_ext_mut()
+                .set_consume_start_timestamp(&backdated);
+        }
+        let sent = cache.clean_expire_msg().expect("clean ok");
+        assert_eq!(sent, 1);
+        // 过期者已 `ack` 摘除（`:198`）；新鲜者为首条即 `break`，仍在消费中。
+        assert_eq!(cache.consumed_len(), 1);
+        assert!(cache.consumed.lock().unwrap().contains_key("M_FRESH"));
+        // 回投落 broker `%RETRY%` 主题（Java `:195` 的 `sendMessageBack` 去向）。
+        let retry_topic = crate::common::mix_all::get_retry_topic("G_CACHE_3");
+        let pulled = broker.get_message(&retry_topic, 0, 0, 32);
+        assert_eq!(pulled.pull_status, PullStatus::Found);
+        assert!(pulled
+            .msg_found_list
+            .iter()
+            .any(|m| m.message.body == b"old"));
+    }
+
+    #[test]
+    fn d6_cache_clean_expire_msg_stamp_error_propagates() {
+        // `LocalMessageCache.java:178`（`Long.parseLong` 未捕获）：非法戳
+        // `Err` 中断整轮（调用方记错，见 `startup` 清理线程）。
+        let broker = test_broker(1);
+        let pull = running_pull_consumer("G_CACHE_STAMP_ERR", &broker);
+        let cache = LocalMessageCache::new(pull, ClientConfig::new());
+        let mq = MessageQueue {
+            topic: "T_CACHE_BAD_STAMP".to_string(),
+            broker_name: IN_PROCESS_BROKER_NAME.to_string(),
+            queue_id: 0,
+        };
+        let pq = cache.process_queue_for(&mq);
+        let ext = test_message_ext("T_CACHE_BAD_STAMP", "M_BAD_1", 0, b"bad");
+        pq.put_message(vec![ext.clone()]);
+        cache.submit_consume_request(ConsumeRequest::new(ext, mq.clone(), Arc::clone(&pq)));
+        let _ = cache.poll_with_timeout(1000).expect("hand out");
+        {
+            let mut consumed = cache.consumed.lock().unwrap();
+            let req = consumed.get_mut("M_BAD_1").unwrap();
+            req.message_ext_mut()
+                .set_consume_start_timestamp("not-a-number");
+        }
+        let err = cache.clean_expire_msg().expect_err("非法戳应中断整轮");
+        assert!(err.contains("M_BAD_1"), "实际: {}", err);
+        assert_eq!(cache.consumed_len(), 1);
     }
 
     #[test]
@@ -1107,8 +1213,16 @@ mod tests {
         assert_eq!(push.consume_single(&ext).unwrap(), "CONSUME_SUCCESS");
         assert_eq!(listener.seen.lock().unwrap().len(), 1);
 
-        let mut push2 =
-            PushConsumerImpl::new(consumer_properties("G_PUSH_2"), Arc::clone(&broker)).unwrap();
+        let mut props2 = consumer_properties("G_PUSH_2");
+        // 不确认路径：预算 0 即不等（`PushConsumerImpl.java:202` 同形），
+        // 否则默认 15 分钟预算会阻塞测试。键用 `NonStandardKeys` 点分形
+        //（`BeanUtils.java:167-174` 归一 + `getMethod` :121 大小写敏感——
+        // 已驼峰字面键会被归一成 `Rmqmessageconsumetimeout` 而落空，Java 同）。
+        props2.put(
+            NonStandardKeys::MESSAGE_CONSUME_TIMEOUT,
+            "0",
+        );
+        let mut push2 = PushConsumerImpl::new(props2, Arc::clone(&broker)).unwrap();
         let no_ack = Arc::new(NoAckListener {
             seen: Mutex::new(Vec::new()),
         });
@@ -1117,6 +1231,19 @@ mod tests {
         assert_eq!(push2.consume_single(&ext2).unwrap(), "RECONSUME_LATER");
         push.shutdown();
         push2.shutdown();
+    }
+
+    #[test]
+    fn d6_push_cross_thread_delayed_ack_reads_success() {
+        // `PushConsumerImpl.java:184-206`：监听器返回后 `await` 预算内它线程
+        // `ack` → 读到 `CONSUME_SUCCESS`（默认 15 分钟预算，50ms 延迟内释放）。
+        let broker = test_broker(1);
+        let mut push =
+            PushConsumerImpl::new(consumer_properties("G_PUSH_DELAY"), Arc::clone(&broker)).unwrap();
+        push.attach_queue("T_PUSH_DELAY", Arc::new(DelayedAckListener));
+        let ext = test_message_ext("T_PUSH_DELAY", "PD", 0, b"delayed");
+        assert_eq!(push.consume_single(&ext).unwrap(), "CONSUME_SUCCESS");
+        push.shutdown();
     }
 
     #[test]

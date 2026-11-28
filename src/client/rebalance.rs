@@ -23,11 +23,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::client::process_queue::ProcessQueue;
 
 /// 对齐 Java: List<MessageQueue>（topic + broker + queueId 的最小载体）
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+///（`Default`：`OffsetMovedEvent` 等载荷结构体 `#[derive(Default)]` 需要）。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct MessageQueue {
     pub topic: String,
     pub broker_name: String,
     pub queue_id: i32,
+}
+
+/// Java: `MessageQueue.toString()`（`common/message/MessageQueue.java:96-98`）——
+/// `MessageQueue [topic=..., brokerName=..., queueId=...]`。
+impl std::fmt::Display for MessageQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "MessageQueue [topic={}, brokerName={}, queueId={}]",
+            self.topic, self.broker_name, self.queue_id
+        )
+    }
 }
 
 /// Java: org.apache.rocketmq.client.consumer.rebalance.AllocateMessageQueueStrategy
@@ -2494,15 +2507,18 @@ mod rebalance_runtime_tests {
         );
         assert_eq!(d.len(), 1);
         let mq = d[0].mq.clone();
-        // 模拟顺序暂存：take 后不 commit
+        // 模拟顺序暂存：Java hasTempMessage（ProcessQueue.java:331-335）检查消息树非空；
+        // 取走一条后树仍有剩余即视为有暂存。
         let pq = d[0].process_queue.clone();
-        pq.put_message(vec![{
-            let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
-            let mut m = crate::common::message::MessageExt::new("T", vec![9], host);
-            m.queue_offset = 0;
-            m
-        }]);
-        let _taken = pq.take_messages(10);
+        for o in 0..2 {
+            pq.put_message(vec![{
+                let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+                let mut m = crate::common::message::MessageExt::new("T", vec![9], host);
+                m.queue_offset = o;
+                m
+            }]);
+        }
+        let _taken = pq.take_messages(1);
         assert!(pq.has_temp_message());
         let removed = p.remove_unnecessary_message_queue(&mq, &|_| {}, &|_| {}, true);
         assert!(!removed, "有暂存消息时应延迟摘除");

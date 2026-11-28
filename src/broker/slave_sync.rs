@@ -140,19 +140,24 @@ impl SlaveSynchronize {
                 eprintln!("SyncDelayOffset Exception, {}", master);
             }
             Ok(payload) => {
+                // Java `SlaveSynchronize.java:99-112`：99-100 行抓取；101 行
+                // `if (delayOffset != null)` 守卫仅包裹 103-110 行落盘，
+                // 112 行 `log.info("Update slave delay offset ...")` 在守卫之外、
+                // 内层 108-110 行 `catch (IOException)` 之外——null 跳过落盘照打
+                // Update，落盘 IOException 记 Persist 后仍打 Update。
+                // Rust `fetch_delay_offset: Ok(String)` 无 null 对应物
+                // （Ok 即非 null 路径；null 路径无载荷可写，仅 Update——此处
+                // 无条件 Update 已覆盖）；`saved=false` 仅加记 Persist，不吞 Update。
                 let path = self.delay_offset_path();
                 let saved = path
                     .parent()
                     .map(|dir| std::fs::create_dir_all(dir).is_ok())
                     .unwrap_or(false)
                     && std::fs::write(&path, payload).is_ok();
-                // Java 107 行 info 在 try 内（delayOffset 为 null 照打）；
-                // 内层落盘 IOException（108-110 行）仅记 error，不抛。
-                if saved {
-                    eprintln!("Update slave delay offset from master, {}", master);
-                } else {
+                if !saved {
                     eprintln!("Persist file Exception, {}", path.display());
                 }
+                eprintln!("Update slave delay offset from master, {}", master);
             }
         };
         match client.fetch_subscription_group(&master) {
@@ -425,6 +430,41 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join("config").join("delayOffset.json")).unwrap();
         assert_eq!(raw, body, "原文落盘");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Java `SlaveSynchronize.java:106-112`：内层落盘 `IOException`（108-110 行）
+    /// 仅记 Persist，不抛——112 行 Update 照打且后续订阅组分支继续。
+    /// `eprintln!` 日志不断言；断言无 panic、文件未落盘、后续分支仍执行。
+    #[test]
+    fn sync_all_delay_write_failure_still_syncs_subscription() {
+        // 以已存在文件充当 store_root_dir：`<file>/config/...` 建目录必败 → saved=false。
+        let marker = std::env::temp_dir().join("arookieofc_mq_slave_sync_delayfail");
+        let _ = std::fs::remove_dir_all(&marker);
+        let _ = std::fs::remove_file(&marker);
+        std::fs::write(&marker, b"blocking").unwrap();
+        let sync = SlaveSynchronize::new("me:10911", marker.clone());
+        sync.set_master_addr(Some("master:10911".to_string()));
+        let (topics, offsets, subs) = managers();
+        let master_subs = SubscriptionGroupManager::new();
+        master_subs.find_subscription_group_config("g-master-only");
+        master_subs.find_subscription_group_config("g-master-2");
+        let client = StubClient {
+            topic: Err("x".to_string()),
+            offset: Err("x".to_string()),
+            delay: Ok("{\"offsetTable\":{\"1\":77}}".to_string()),
+            sub: Ok(master_subs.encode()),
+        };
+        sync.sync_all(&topics, &offsets, &subs, &client);
+        assert!(
+            !marker.join("config").join("delayOffset.json").exists(),
+            "落盘失败时不得有文件"
+        );
+        assert_eq!(
+            subs.subscription_group_table_snapshot(),
+            master_subs.subscription_group_table_snapshot(),
+            "delay IOException 后订阅组分支仍执行（108-110 行吞错继续）"
+        );
+        let _ = std::fs::remove_file(&marker);
     }
 
     /// set/get master 地址往返（40-46 行）。

@@ -8,7 +8,8 @@
 //!   `putIfAbsent` 竞态在锁内检查-插入原子化（Winner 启动语义等价；全局单例
 //!   `getProducerInstance :47-49` → `OnceLock<Mutex<ProducerInstance>>`）；
 //! - `StringUtils.isBlank`（`:55-58`）→ `trim().is_empty()`；
-//! - `removeAndClose :78` 的 `group == null` 门 → 空串归一（Rust 无 null，见包注记）；
+//! - `removeAndClose :78` 的 `group == null` 门 → 空白归一（Rust 无 null；
+//!   另见 `remove_and_close` 注记：Java 移除路径空白组泄漏，此处故意修复）；
 //! - `getInstance` 抛错（`MQClientException`，`:55`）在进程内形态不可达
 //!   （`start` 为幂等门），直接返回 `Arc<DefaultMQProducer>`；
 //! - `closeAll :89-95` 的 `entrySet` 边遍历边删 → `mem::take` 整表移出后逐个
@@ -85,7 +86,10 @@ impl ProducerInstance {
         }
     }
 
-    /// Java: `removeAndClose`（`:77-87`）——移除并 `shutdown`（`:84`）。
+    /// Java: `removeAndClose`（`ProducerInstance.java:77-87`）——移除并 `shutdown`（`:84`）。
+    /// 偏离（故意的泄漏修复）：Java `:78-80` 仅 `group == null` 回落 `DEFAULT_GROUP`，
+    /// 空白组直拼 key、删不掉 `getInstance :55-58`（`isBlank` 归一）建的条目而泄漏；
+    /// 此处移除路径亦归一（`normalize_group`），空白组可正常移除。
     pub fn remove_and_close(&mut self, name_server_address: &str, group: &str) {
         let group = Self::normalize_group(group);
         let key = Self::gen_key(name_server_address, &group);
@@ -190,6 +194,21 @@ mod tests {
         let mut inst = ProducerInstance::get_producer_instance().lock().unwrap();
         inst.remove_and_close(addr, group);
         inst.remove_and_close(addr, DEFAULT_GROUP);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_and_close_blank_group_no_leak() {
+        // 泄漏修复钉：Java `removeAndClose :77-80` 空白组删不掉 `getInstance :55-58`
+        // 建的 `DEFAULT_GROUP` 条目；此处归一后可移除（新实例与旧指针不等）。
+        let (broker, dir) = crate::example::test_broker("logappender-pi-blank", 1);
+        let addr = "logappender-pi-blank";
+        let mut inst = ProducerInstance::get_producer_instance().lock().unwrap();
+        let a = inst.get_instance(&broker, addr, "   ");
+        inst.remove_and_close(addr, "   ");
+        let b = inst.get_instance(&broker, addr, "   ");
+        assert!(!Arc::ptr_eq(&a, &b));
+        inst.remove_and_close(addr, "   ");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

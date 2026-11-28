@@ -153,40 +153,42 @@ impl ConstantExpression {
         NowExpression
     }
 
-    /// Java: `createFromDecimal(String)`（39-54 行）：剥单个 `l`/`L` 后缀，
+    /// Java: `createFromDecimal(String)`（`ConstantExpression.java:39-54`，
+    /// tag `rocketmq-all-4.9.2`）：剥单个 `l`/`L` 后缀后交 `new Long(text)`；
+    /// `Long.parseLong` 接受首位 `+`/`-`，报错引用剥后缀后的文本
+    /// （`NumberFormatException: For input string: "<stripped>"`）。
     /// 限 Java `Long` 范围（Rust `i64` 同宽——已注），`int` 范围内仍以
     /// `Num` 承载（求值经引擎 `f64`，行为一致——已注）。
     pub fn create_from_decimal(text: &str) -> Result<Self, MQFilterException> {
         let t = text
             .strip_suffix(['l', 'L'])
             .unwrap_or(text);
-        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(MQFilterException::with_code(
                 -1,
-                format!("For input string: \"{text}\""),
+                format!("For input string: \"{t}\""),
             ));
         }
         match t.parse::<i64>() {
             Ok(v) => Ok(Self::number(v as f64)),
             Err(_) => Err(MQFilterException::with_code(
                 -1,
-                format!("For input string: \"{text}\""),
+                format!("For input string: \"{t}\""),
             )),
         }
     }
 
-    /// Java: `createFloat(String)`（56-65 行）。
-    ///
-    /// 逐字转写两臂守卫（`Double.MAX_VALUE/MIN_VALUE` 分别为
-    /// `f64::MAX/MIN_POSITIVE`——同为 IEEE 754 同值；消息中极值字面量按
-    /// Java `Double.toString` 拼写硬编码，见测试）：
-    /// `0.0`/负数/次正规同样落 `less than` 臂（Java `value < Double.MIN_VALUE`
-    /// 的逐字语义——已注）。
+    /// Java: `createFloat(String)`（`ConstantExpression.java:56-65`，
+    /// tag `rocketmq-all-4.9.2`）：`new Double(text)` 后两臂逐字转写
+    /// （`Double.MAX_VALUE/MIN_VALUE` 分别为 `f64::MAX/MIN_POSITIVE`——
+    /// 同为 IEEE 754 同值；`NaN` 双臂比较恒假故直落返回值，
+    /// `+Infinity` 落 `greater` 臂、`-Infinity`/零/负数/次正规落 `less` 臂）。
     pub fn create_float(text: &str) -> Result<Self, MQFilterException> {
         let v: f64 = text.parse().map_err(|_| {
             MQFilterException::with_code(-1, format!("For input string: \"{text}\""))
         })?;
-        if !v.is_finite() || v > f64::MAX {
+        if v > f64::MAX {
             return Err(MQFilterException::with_code(
                 -1,
                 format!("{text} is greater than 1.7976931348623157E308"),
@@ -561,8 +563,10 @@ impl ComparisonNode {
         Ok(LogicNode::or_sql(lt.sql(), gt.sql()))
     }
 
-    /// Java: `createInFilter`（76-81 行；`left` 非属性直接抛错——
-    /// Rust 侧以 `&PropertyExpression` 参数静态保证，见包注记）。
+    /// Java: `createInFilter`（`ComparisonExpression.java:73-80`，
+    /// tag `rocketmq-all-4.9.2`；`left` 非属性直接抛错——
+    /// Rust 侧以 `&PropertyExpression` 参数静态保证，见包注记；
+    /// 空列表经 [`UnaryNode::in_sql`] 短路为 `FALSE`）。
     pub fn create_in_filter(
         prop: &PropertyExpression,
         items: &[ConstantExpression],
@@ -745,8 +749,13 @@ impl UnaryNode {
         Self::new(format!("NOT ({inner})"))
     }
 
-    /// Java: `createInExpression`（75-152 行；`IN`/`NOT IN`，`toString` 见
-    /// 114-141 行）。
+    /// Java: `createInExpression`（`UnaryExpression.java:75-107`，
+    /// tag `rocketmq-all-4.9.2`；`IN`/`NOT IN`，`toString` 见
+    /// 114-141 行）：空列表即 `inList == null`，求值
+    /// `(inList != null && inList.contains(rvalue)) ^ not` 落
+    /// `FALSE`（`IN`）/`TRUE`（`NOT IN`），此处直接短路为布尔常量
+    /// （`SelectorParser.jj:337-376` 仍要求字面量至少一项，
+    /// 故 `IN ()` 解析期照旧拒绝——见引擎测试）。
     pub fn create_in_expression(
         prop: &PropertyExpression,
         items: &[ConstantExpression],
@@ -756,6 +765,12 @@ impl UnaryNode {
     }
 
     pub(crate) fn in_sql(prop_sql: String, items: Vec<String>, neg: bool) -> Self {
+        if items.is_empty() {
+            // Java: `UnaryExpression.java:80-81,101-105`（tag `rocketmq-all-4.9.2`）——
+            // 空列表 `inList` 为 `null`，`(false) ^ not`：`IN` → FALSE，
+            // `NOT IN` → TRUE。
+            return Self::new(if neg { "TRUE".to_string() } else { "FALSE".to_string() });
+        }
         Self::new(format!(
             "{} {}IN ({})",
             prop_sql,
@@ -925,7 +940,7 @@ mod tests {
 
     #[test]
     fn d6_constant_factories_match_java() {
-        // Java: `ConstantExpression.java:39-65`。
+        // Java: `ConstantExpression.java:39-65`（tag `rocketmq-all-4.9.2`）。
         assert_eq!(
             ConstantExpression::create_from_decimal("12l").unwrap().sql(),
             "12"
@@ -937,6 +952,67 @@ mod tests {
             "1e999 is greater than 1.7976931348623157E308"
         );
         assert_eq!(ConstantExpression::encode_string("'tag'"), "'''tag'''");
+    }
+
+    #[test]
+    fn d6_decimal_sign_and_stripped_error_text() {
+        // Java: `ConstantExpression.java:39-54`（tag `rocketmq-all-4.9.2`）——
+        // `new Long(text)` 接受首位 `+`/`-`；报错引用剥后缀后的文本。
+        assert_eq!(
+            ConstantExpression::create_from_decimal("+12").unwrap().sql(),
+            "12"
+        );
+        assert_eq!(
+            ConstantExpression::create_from_decimal("-12").unwrap().sql(),
+            "-12"
+        );
+        assert_eq!(
+            ConstantExpression::create_from_decimal("-12L").unwrap().sql(),
+            "-12"
+        );
+        assert_eq!(
+            ConstantExpression::create_from_decimal("12lL").unwrap_err().error_message(),
+            "For input string: \"12l\""
+        );
+        assert_eq!(
+            ConstantExpression::create_from_decimal("abc").unwrap_err().error_message(),
+            "For input string: \"abc\""
+        );
+    }
+
+    #[test]
+    fn d6_float_nan_and_negative_infinity_arms() {
+        // Java: `ConstantExpression.java:56-65`（tag `rocketmq-all-4.9.2`）——
+        // `NaN` 双臂比较恒假故直接返回；`-Infinity` 落 `less than` 臂。
+        let nan = ConstantExpression::create_float("NaN").unwrap();
+        assert!(matches!(nan.get_value(), ConstValue::Num(v) if v.is_nan()));
+        assert_eq!(
+            ConstantExpression::create_float("-Infinity").unwrap_err().error_message(),
+            "-Infinity is less than 4.9E-324"
+        );
+        assert_eq!(
+            ConstantExpression::create_float("Infinity").unwrap_err().error_message(),
+            "Infinity is greater than 1.7976931348623157E308"
+        );
+    }
+
+    #[test]
+    fn d6_empty_in_short_circuits_to_boolean() {
+        // Java: `UnaryExpression.java:80-81,101-105`（tag `rocketmq-all-4.9.2`）——
+        // 空列表 `inList == null`：`IN` → FALSE，`NOT IN` → TRUE。
+        let c = ctx(&[("a", "3")]);
+        let a = PropertyExpression::new("a");
+        let empty: Vec<ConstantExpression> = vec![];
+        let in_node = ComparisonNode::create_in_filter(&a, &empty, false);
+        assert_eq!(in_node.sql(), "FALSE");
+        assert!(!in_node.matches(&c).unwrap());
+        let not_in_node = ComparisonNode::create_in_filter(&a, &empty, true);
+        assert_eq!(not_in_node.sql(), "TRUE");
+        assert!(not_in_node.matches(&c).unwrap());
+        // 同一短路经 `create_in_expression`。
+        let direct = UnaryNode::create_in_expression(&a, &empty, false);
+        assert_eq!(direct.sql(), "FALSE");
+        assert!(!direct.matches(&c).unwrap());
     }
 
     #[test]

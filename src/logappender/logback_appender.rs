@@ -71,15 +71,17 @@ impl RocketmqLogbackAppender {
             ));
             errors += 1;
         }
-        // Java `:96-98`（`errors > 0 || !checkEntryConditions → return`）。
-        if errors > 0 || !self.check_entry_conditions() {
-            if self.entry_fail().is_some() {
-                let name = self.name.as_deref().unwrap_or("").to_string();
-                let fail = self.entry_fail().unwrap_or("No topic");
-                self.report(&format!(
-                    "{fail} for RocketmqLogbackAppender named [{name}]."
-                ));
-            }
+        // Java `:94`（`errors > 0 || !checkEntryConditions()` 短路：布局缺席
+        // `errors > 0` 即返，不再评估入口门，故不双报 `No topic`）。
+        if errors > 0 {
+            return;
+        }
+        if !self.check_entry_conditions() {
+            let name = self.name.as_deref().unwrap_or("").to_string();
+            let fail = self.entry_fail().unwrap_or("No topic");
+            self.report(&format!(
+                "{fail} for RocketmqLogbackAppender named [{name}]."
+            ));
             return;
         }
         // Java `:99-103`（`getInstance`；抛错分支不可达——见文件注记）。
@@ -107,7 +109,8 @@ impl RocketmqLogbackAppender {
         if !self.passes_gates(event) {
             return;
         }
-        // Java `:71`（`layout.doLayout(event)`；`start` 已保证布局存在，此处
+        // Java `:71`（`layout.doLayout(event)` + `getBytes()` 平台缺省编码，
+        // 本树恒 UTF-8（`as_bytes`）——见包注记；`start` 已保证布局存在，此处
         // 防御性记错返回）。
         let log_str = match &self.layout {
             Some(layout) => layout.format(event),
@@ -191,9 +194,9 @@ impl RocketmqLogbackAppender {
         SysLogger::error(message);
     }
 
-    /// Java: `getLayout`（`:145-147`）。
-    pub fn layout_kind(&self) -> Option<&'static str> {
-        self.layout.as_ref().map(|l| l.kind())
+    /// Java: `getLayout`（`:145-147`）——返回布局对象借用（`setLayout :152` 对应面）。
+    pub fn get_layout(&self) -> Option<&dyn Layout> {
+        self.layout.as_deref()
     }
 
     /// Java: `setLayout`（`:152-154`）。
@@ -309,7 +312,10 @@ mod tests {
         appender.set_name_server_address("logappender-logback");
         appender.set_producer_group("logappender-logback-group");
         appender.set_layout(Box::new(SimpleLayout));
-        assert!(appender.layout_kind().is_some());
+        assert_eq!(
+            appender.get_layout().map(|l| l.kind()),
+            Some("SimpleLayout")
+        );
         appender.start(&broker);
         assert!(appender.is_started());
         assert!(appender.check_entry_conditions());
@@ -336,12 +342,15 @@ mod tests {
     fn logback_start_requires_layout_and_topic() {
         // Java `start :88-98` 门面（无仓，不断言耗时，只断言门禁）。
         let (broker, dir) = crate::example::test_broker("logappender-logback-gate", 1);
-        // 无布局 → 不启动。
+        // 无布局 → 不启动，且仅记布局错（Java `:94` 短路，不双报 `No topic`）。
         let mut no_layout = RocketmqLogbackAppender::new();
         no_layout.set_topic("t");
         no_layout.start(&broker);
         assert!(!no_layout.is_started());
-        assert!(no_layout.last_error().is_some());
+        assert_eq!(
+            no_layout.last_error(),
+            Some("No layout set for the RocketmqLogbackAppender named \"\".")
+        );
         // 有布局但无 topic → 不启动（Java `:130-142` 只查 topic）。
         let mut no_topic = RocketmqLogbackAppender::new();
         no_topic.set_layout(Box::new(SimpleLayout));

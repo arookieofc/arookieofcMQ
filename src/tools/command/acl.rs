@@ -45,7 +45,9 @@ impl BrokerOrCluster {
             return Ok(vec![b.clone()]);
         }
         if let Some(c) = &self.cluster_name {
-            let set = super::fetch_master_addr_by_cluster_name(admin, c)
+            // Java CommandUtil 直打 System.out（`[error]` 分支），此处同源。
+            let mut stdout = std::io::stdout();
+            let set = super::fetch_master_addr_by_cluster_name(admin, c, &mut stdout)
                 .map_err(SubCommandException::from_admin)?;
             let mut v: Vec<String> = set.into_iter().collect();
             v.sort();

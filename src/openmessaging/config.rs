@@ -13,7 +13,7 @@
 
 use super::bean_utils::BeanSetter;
 
-/// Java: `ClientConfig`（`ClientConfig.java:28-199`）。
+/// Java: `ClientConfig`（`ClientConfig.java:22-194`；字段 23-41）。
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     driver_impl: Option<String>,
@@ -38,7 +38,7 @@ pub struct ClientConfig {
 }
 
 impl Default for ClientConfig {
-    /// Java: 字段初值（`ClientConfig.java:29-48`）。
+    /// Java: 字段初值（`ClientConfig.java:23-41`）。
     fn default() -> Self {
         Self {
             driver_impl: None,
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn d6_client_config_defaults() {
-        // `ClientConfig.java:29-48` 初值。
+        // `ClientConfig.java:23-41` 初值。
         let c = ClientConfig::new();
         assert_eq!(c.operation_timeout(), 5000);
         assert_eq!(c.rmq_producer_group(), "__OMS_PRODUCER_DEFAULT_GROUP");

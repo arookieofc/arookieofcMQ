@@ -55,12 +55,13 @@ pub const FILTER_DATA_NOT_LATEST: i32 = 28;
 /// 避免 `common → remoting` 依赖）。
 pub const REGISTER_MESSAGE_FILTER_CLASS: i32 = 302;
 
-/// Java: `filter/ExpressionType#isTagType` —— `type == null || TAG.equals(type)`。
+/// Java: `filter/ExpressionType#isTagType`（`ExpressionType.java:61-66`，
+/// tag `rocketmq-all-4.9.2`：`type == null || "".equals(type) || TAG.equals(type)`）。
 /// 注意 Java 用 `String.equals`，大小写敏感，此处同样敏感。
 pub fn is_tag_type(expression_type: Option<&str>) -> bool {
     match expression_type {
         None => true,
-        Some(t) => t == EXPRESSION_TYPE_TAG,
+        Some(t) => t.is_empty() || t == EXPRESSION_TYPE_TAG,
     }
 }
 
@@ -1209,8 +1210,10 @@ mod tests {
 
     #[test]
     fn tag_type_identity_matches_java() {
-        // Java: ExpressionType#isTagType（null → true；大小写敏感）。
+        // Java: ExpressionType#isTagType（ExpressionType.java:61-66，
+        // tag `rocketmq-all-4.9.2`：null/"" → true；大小写敏感）。
         assert!(is_tag_type(None));
+        assert!(is_tag_type(Some("")));
         assert!(is_tag_type(Some("TAG")));
         assert!(!is_tag_type(Some("SQL92")));
         assert!(!is_tag_type(Some("tag")));
@@ -1498,6 +1501,8 @@ mod tests {
         assert!(compile_with_type(Some("SQL92"), "a =").is_err());
         assert!(compile_with_type(None, "a = 1").is_err());
         assert!(compile_with_type(Some("TAG"), "a = 1").is_err());
+        // Java: ExpressionType.java:61-66 —— "" 同 TAG，不走编译。
+        assert!(compile_with_type(Some(""), "a = 1").is_err());
         assert!(compile_with_type(Some("FOO"), "a = 1").is_err());
     }
 
@@ -1522,6 +1527,10 @@ mod tests {
 
         let class = check_client_config(Some("SQL92"), Some("garbage((("), true, false);
         assert_eq!(class, CheckClientConfigResult::Success);
+
+        // Java: ExpressionType.java:61-66 —— "" 同 TAG，直接成功。
+        let empty = check_client_config(Some(""), Some("a = 1"), false, false);
+        assert_eq!(empty, CheckClientConfigResult::Success);
     }
 
     #[test]

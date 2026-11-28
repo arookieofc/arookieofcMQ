@@ -53,8 +53,10 @@ impl ShutdownHookThread {
     /// Java: `run`（53-69 行）：计数自增；首调执行回调并计时，
     /// 后续调用仅计数。`error` 携带回调失败（Java 61-63 行 `log.error` 对应）。
     /// 置位先于回调执行（Java 58-59 行顺序），故并发下回调至多执行一次；
-    /// 锁不横跨回调（Java `synchronized` 横跨——回调重入 `run` 会死锁，
-    /// 此处回调内不得重入，已注）。
+    /// 锁不横跨回调（Java `synchronized` 横跨 55-68 行——回调重入 `run`
+    /// 即死锁，此处回调内不得重入，已注；并发次调在 Java 阻塞至回调结束
+    /// 才见 `hasShutdown=true`，此处立即返回 `executed=false`——仅返回
+    /// 时机差异，回调一次性与计数语义不变）。
     pub fn run(&self) -> ShutdownReport {
         // Java `synchronized (this)`（55 行）：判定 + 计数 + 置位临界区。
         let mut guard = self.has_shutdown.lock().unwrap_or_else(|e| e.into_inner());

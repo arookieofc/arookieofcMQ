@@ -1,12 +1,12 @@
-//! Java: `logging/inner/SysLogger.java` 全文（tag `rocketmq-all-4.9.2`，17-72 行）。
+//! Java: `logging/inner/SysLogger.java` 全文（tag `rocketmq-all-4.9.2`，18-89 行）。
 //!
-//! OUR DEVIATIONS：`Throwable#printStackTrace`（42/53/71 行）→
-//! 调用方已渲染文本（`throwable: &str`），stdout/stderr 目标与前缀逐字；
+//! OUR DEVIATIONS：`Throwable#printStackTrace` 三组（debug 40-47 / error 56-65 /
+//! warn 79-88 行）→ 调用方已渲染文本（`throwable: &str`），stdout/stderr 目标与前缀逐字；
 //! 全局开关以 `AtomicBool` 承载（`static` 可变语义等价）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Java: 前缀三件套（28-30 行）。
+/// Java: 前缀三件套（26-28 行）。
 pub const PREFIX: &str = "RocketMQLog: ";
 pub const ERR_PREFIX: &str = "RocketMQLog:ERROR ";
 pub const WARN_PREFIX: &str = "RocketMQLog:WARN ";
@@ -14,18 +14,18 @@ pub const WARN_PREFIX: &str = "RocketMQLog:WARN ";
 static DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
 static QUIET_MODE: AtomicBool = AtomicBool::new(false);
 
-/// Java: `SysLogger`（`SysLogger.java:22-72`；静态工具类 →
+/// Java: `SysLogger`（`SysLogger.java:20-89`；静态工具类 →
 /// 单元结构体关联函数，`protected static` 字段 → 私有 `AtomicBool`）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SysLogger;
 
 impl SysLogger {
-    /// Java: `setInternalDebugging`（32-34 行）。
+    /// Java: `setInternalDebugging`（30-32 行）。
     pub fn set_internal_debugging(enabled: bool) {
         DEBUG_ENABLED.store(enabled, Ordering::SeqCst);
     }
 
-    /// Java: `setQuietMode`（62-64 行）。
+    /// Java: `setQuietMode`（67-69 行）。
     pub fn set_quiet_mode(quiet: bool) {
         QUIET_MODE.store(quiet, Ordering::SeqCst);
     }
@@ -40,14 +40,14 @@ impl SysLogger {
         QUIET_MODE.load(Ordering::SeqCst)
     }
 
-    /// Java: `debug(String)`（36-41 行）。
+    /// Java: `debug(String)`（34-38 行）。
     pub fn debug(msg: &str) {
         if DEBUG_ENABLED.load(Ordering::SeqCst) && !QUIET_MODE.load(Ordering::SeqCst) {
             eprintln!("{PREFIX}{msg}");
         }
     }
 
-    /// Java: `debug(String, Throwable)`（43-49 行；`t.printStackTrace(System.out)` →
+    /// Java: `debug(String, Throwable)`（40-47 行；`t.printStackTrace(System.out)` →
     /// 文本直写 stdout，已注）。
     pub fn debug_throwable(msg: &str, throwable: &str) {
         if DEBUG_ENABLED.load(Ordering::SeqCst) && !QUIET_MODE.load(Ordering::SeqCst) {
@@ -56,7 +56,7 @@ impl SysLogger {
         }
     }
 
-    /// Java: `error(String)`（51-56 行）。
+    /// Java: `error(String)`（49-54 行）。
     pub fn error(msg: &str) {
         if QUIET_MODE.load(Ordering::SeqCst) {
             return;
@@ -64,7 +64,7 @@ impl SysLogger {
         eprintln!("{ERR_PREFIX}{msg}");
     }
 
-    /// Java: `error(String, Throwable)`（58-66 行）。
+    /// Java: `error(String, Throwable)`（56-65 行）。
     pub fn error_throwable(msg: &str, throwable: &str) {
         if QUIET_MODE.load(Ordering::SeqCst) {
             return;
@@ -73,7 +73,7 @@ impl SysLogger {
         eprintln!("{throwable}");
     }
 
-    /// Java: `warn(String)`（62-68 行）。
+    /// Java: `warn(String)`（71-77 行）。
     pub fn warn(msg: &str) {
         if QUIET_MODE.load(Ordering::SeqCst) {
             return;
@@ -81,7 +81,7 @@ impl SysLogger {
         eprintln!("{WARN_PREFIX}{msg}");
     }
 
-    /// Java: `warn(String, Throwable)`（70-72 行）。
+    /// Java: `warn(String, Throwable)`（79-88 行）。
     pub fn warn_throwable(msg: &str, throwable: &str) {
         if QUIET_MODE.load(Ordering::SeqCst) {
             return;
@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn d6_switches_toggle() {
-        // Java 32-34/62-64：开关读写。
+        // Java 30-32/67-69：开关读写。
         SysLogger::set_internal_debugging(true);
         assert!(SysLogger::debug_enabled());
         SysLogger::set_internal_debugging(false);

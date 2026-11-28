@@ -1,16 +1,16 @@
 //! Java: `acl/common/AclException.java` 全文
-//!（tag `rocketmq-all-4.9.2`，17-66 行）。
+//!（tag `rocketmq-all-4.9.2`，17-63 行）。
 
 use std::fmt;
 
 /// Java: `AclException extends RuntimeException`
-///（`AclException.java:20-66`）；Rust 侧为结构体 + `Error`。
+///（`AclException.java:17-63`）；Rust 侧为结构体 + `Error`。
 ///
-/// 字段派生链：`status/code`（`AclException.java:24-25`）、
-/// `message/cause`（`RuntimeException` 四构造器，28-52 行）。
+/// 字段派生链：`status/code`（`AclException.java:22-23`）、
+/// `message/cause`（`RuntimeException` 四构造器，25-49 行）。
 #[derive(Debug, Clone)]
 pub struct AclException {
-    /// Java: `status`（28-37 行构造器对）。
+    /// Java: `status`（25-34 行构造器对）。
     pub status: Option<String>,
     /// Java: `code`（同上）。
     pub code: i32,
@@ -21,12 +21,12 @@ pub struct AclException {
 }
 
 impl AclException {
-    /// Java: `AclException(String status, int code)`（28-32 行）。
+    /// Java: `AclException(String status, int code)`（25-29 行）。
     pub fn with_status(status: &str, code: i32) -> Self {
         Self { status: Some(status.to_string()), code, message: String::new(), cause: None }
     }
 
-    /// Java: `AclException(String status, int code, String message)`（34-38 行）。
+    /// Java: `AclException(String status, int code, String message)`（31-35 行）。
     pub fn with_status_message(status: &str, code: i32, message: impl Into<String>) -> Self {
         Self {
             status: Some(status.to_string()),
@@ -36,18 +36,18 @@ impl AclException {
         }
     }
 
-    /// Java: `AclException(String message)`（40-42 行）。
+    /// Java: `AclException(String message)`（37-39 行）。
     pub fn message(message: impl Into<String>) -> Self {
         Self { status: None, code: 0, message: message.into(), cause: None }
     }
 
-    /// Java: `AclException(String message, Throwable throwable)`（44-46 行）。
+    /// Java: `AclException(String message, Throwable throwable)`（41-43 行）。
     pub fn message_cause(message: impl Into<String>, cause: impl ToString) -> Self {
         Self { status: None, code: 0, message: message.into(), cause: Some(cause.to_string()) }
     }
 
     /// Java: `AclException(String status, int code, String message, Throwable throwable)`
-    ///（48-52 行）。
+    ///（45-49 行）。
     pub fn full(
         status: &str,
         code: i32,
@@ -62,12 +62,12 @@ impl AclException {
         }
     }
 
-    /// Java: `getStatus`（54-56 行）。
+    /// Java: `getStatus`（51-53 行）。
     pub fn status(&self) -> Option<&str> {
         self.status.as_deref()
     }
 
-    /// Java: `getCode`（62-64 行）。
+    /// Java: `getCode`（59-61 行）。
     pub fn code(&self) -> i32 {
         self.code
     }
@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn d6_acl_exception_shapes_match_java() {
-        // Java: `AclException.java:28-52` 五构造器。
+        // Java: `AclException.java:25-49` 五构造器。
         let e = AclException::with_status("DENY", 1);
         assert_eq!(e.status(), Some("DENY"));
         assert_eq!(e.code(), 1);

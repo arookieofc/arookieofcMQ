@@ -2,10 +2,10 @@
 //!（`common/src/main/java/org/apache/rocketmq/common/sysflag/SubscriptionSysFlag.java`
 //! 全文，tag 42df791：`FLAG_UNIT` + `buildSysFlag/setUnitFlag/clearUnitFlag/hasUnitFlag`）。
 
-/// Java: `FLAG_UNIT = 0x1 << 0`（`SubscriptionSysFlag.java:23`）。
+/// Java: `FLAG_UNIT = 0x1 << 0`（`SubscriptionSysFlag.java:21`）。
 pub const FLAG_UNIT: i32 = 0x1;
 
-/// Java: `buildSysFlag(boolean unit)`（:25-31）。
+/// Java: `buildSysFlag(boolean unit)`（:23-31）。
 pub fn build_sys_flag(unit: bool) -> i32 {
     let mut sys_flag = 0;
     if unit {

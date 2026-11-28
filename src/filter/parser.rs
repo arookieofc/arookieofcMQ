@@ -145,7 +145,7 @@ impl super::expression::Expression for CompiledExpression {
 impl BooleanExpression for CompiledExpression {}
 
 // ---------------------------------------------------------------------------
-// 解析缓存（Java `PARSE_CACHE`，`SelectorParser.java:44`，Guava 最大 100 条，
+// 解析缓存（Java `PARSE_CACHE`，`SelectorParser.java:43`，Guava 最大 100 条，
 // 成功与 `MQFilterException` 失败皆缓存，见 48-77 行）
 // ---------------------------------------------------------------------------
 

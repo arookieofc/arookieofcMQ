@@ -1150,6 +1150,8 @@ mod tests {
             PutMessageStatus::FlushSlaveTimeout
         );
         assert_eq!(svc.pending_count(), 0);
+        // (d) 停机标志置位（Java `ServiceThread#isStopped` 面；shutdown 前恒假）。
+        assert!(svc.is_stopped());
     }
 
     #[test]

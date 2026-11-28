@@ -2,7 +2,7 @@
 //!（tag `rocketmq-all-4.9.2`，17-303 行）。
 //!
 //! OUR DEVIATIONS：
-//! - `UtilAll.bytes2string`（`AclUtils.java:235`，`hash` 用）：本树未建模，
+//! - `UtilAll.bytes2string`（`UtilAll.java:255-263`，`hash` 用）：本树未建模，
 //!   此处以小写 hex 直写（`FileWatchService` 侧仅做相等比较，行为等价——已注）。
 //! - `getYamlDataObject/writeDataObject`（239-275 行，snakeyaml）：
 //!   `yaml` 子模块为 std-only 最小子集（见包注记）；`getAclRPCHook`
@@ -67,11 +67,15 @@ pub fn is_colon(s: &str) -> bool {
     s.contains(':')
 }
 
-/// Java: `isScope(String num)`（165-167 行）。
-pub fn is_scope_str(num: &str) -> bool {
-    match num.trim().parse::<i64>() {
-        Ok(v) => is_scope_int(v),
-        Err(_) => false,
+/// Java: `isScope(String num)`（165-167 行）：`Integer.valueOf(num.trim())`
+///（`i32` 十进制）。非数字/超 `i32` 界抛 `NumberFormatException`（非受检，
+/// 原样上抛）；Rust 侧收敛为 `Err`（`NumberFormatException` 文式
+/// `For input string: "…"` 保留——调用方 `?` 上抛）。
+pub fn is_scope_str(num: &str) -> Result<bool, AclException> {
+    let trimmed = num.trim();
+    match trimmed.parse::<i32>() {
+        Ok(v) => Ok(is_scope_int(v as i64)),
+        Err(_) => Err(AclException::message(format!("For input string: \"{}\"", trimmed))),
     }
 }
 
@@ -86,19 +90,20 @@ pub fn is_ipv6_scope_int(num: i64) -> bool {
 }
 
 /// Java: `isScope(String[] num, int index)`（148-159 行；空 if 体逐项复刻）。
-pub fn is_scope_parts(num: &[&str], index: usize) -> bool {
+/// 内层 `isScope(String)` 的 `NumberFormatException` 原样上抛 → 此处 `?`。
+pub fn is_scope_parts(num: &[&str], index: usize) -> Result<bool, AclException> {
     if num.len() <= index {
         // Java:148-150 空 if ——逐项复刻（无操作，继续下循环）。
     }
     for i in 0..index {
         if i >= num.len() {
-            return false;
+            return Ok(false);
         }
-        if !is_scope_str(num[i]) {
-            return false;
+        if !is_scope_str(num[i])? {
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// Java: `isIPv6Scope(String[] num, int index)`（186-199 行）。
@@ -120,22 +125,25 @@ pub fn is_ipv6_scope_parts(num: &[&str], index: usize) -> bool {
 
 /// Java: `isScope(String netaddress, int index)`（132-146 行）：
 /// 含 `:` 按 IPv6 展开后判前 `index` 段十六进制域，否则按 `.` 切分判 4 段。
-pub fn is_scope(netaddress: &str, index: usize) -> bool {
+/// v4 数字段的 `NumberFormatException` 原样上抛 → 此处 `?`
+///（v6 十六进制段的 `NumberFormatException` Java 侧 `catch` 转 `false`，
+/// 见 `is_ipv6_scope_parts`——已注）。
+pub fn is_scope(netaddress: &str, index: usize) -> Result<bool, AclException> {
     if is_colon(netaddress) {
         let expanded = expand_ip(netaddress, 8);
         let parts: Vec<&str> = expanded.split(':').collect();
-        return is_ipv6_scope_parts(&parts, index);
+        return Ok(is_ipv6_scope_parts(&parts, index));
     }
     let parts: Vec<&str> = netaddress.split('.').collect();
     if parts.len() != 4 {
-        return false;
+        return Ok(false);
     }
     is_scope_parts(&parts, index)
 }
 
 /// Java: `verify(String netaddress, int index)`（116-120 行）。
 pub fn verify(netaddress: &str, index: usize) -> Result<(), AclException> {
-    if !is_scope(netaddress, index) {
+    if !is_scope(netaddress, index)? {
         return Err(AclException::message(format!(
             "Netaddress examine scope Exception netaddress is {}",
             netaddress
@@ -584,8 +592,15 @@ mod tests {
         assert!(is_colon("2::1"));
         assert!(is_scope_int(0) && is_scope_int(255) && !is_scope_int(256) && !is_scope_int(-1));
         assert!(is_ipv6_scope_int(0xffff) && !is_ipv6_scope_int(0x10000));
-        assert!(is_scope("192.168.0.1", 4));
-        assert!(!is_scope("192.168.0.256", 4));
+        assert!(is_scope("192.168.0.1", 4).unwrap());
+        assert!(!is_scope("192.168.0.256", 4).unwrap());
+        // Java: `isScope(String)`（165-167 行）`Integer.valueOf` 非数字抛
+        // `NumberFormatException` → 此处 `Err`（v6 十六进制段仍吞错判 `false`）。
+        assert!(is_scope_str("abc").is_err());
+        assert!(is_scope_str("").is_err());
+        assert!(is_scope_str("9999999999").is_err());
+        assert!(is_scope("192.168.0.xyz", 4).is_err());
+        assert!(is_scope("10.0.0.1", 2).unwrap());
         assert!(ipv6_address_check("2::ac5:78:1-200:*").is_ok());
         assert!(ipv6_address_check("2::ac5:*:1").is_err());
         assert_eq!(expand_ip("2::1", 8), "0002:0000:0000:0000:0000:0000:0000:0001");

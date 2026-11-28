@@ -8,7 +8,7 @@
 //! `trimmedCopy` 空数组抛 `IllegalStateException`（155-163 行）→
 //! 空 `Vec` 直返（不可达分支，调用方永不传空——`arrayFormat` 恒非空，已注）；
 //! `InnerLogger.error(Object.../1/2 参)` 调 `logger.warn`（`InnerLoggerFactory.java`
-//! 304-322 行，上游笔误）**逐字保留**并注记；`getLogger()` 暴露（165-167 行）。
+//! 154-169 行，上游笔误）**逐字保留**并注记；`getLogger()` 暴露（165-167 行）。
 
 use super::internal_logger::InternalLogger;
 use super::logger::Logger;
@@ -319,72 +319,211 @@ impl InternalLogger for InnerLogger {
     }
 
     fn debug1(&self, msg: &str, a: LogArg) {
+        // Java: `debug(String, Object)`（100-103 行）：`logger.debug(msg, throwable)` 双转发。
         let f = MessageFormatter::format(msg, a);
-        self.logger.debug(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.debug_err(&f.message, t),
+            None => self.logger.debug(&f.message),
+        }
     }
 
     fn debug2(&self, msg: &str, a: LogArg, b: LogArg) {
+        // Java: `debug(String, Object, Object)`（106-109 行）：同上双转发。
         let f = MessageFormatter::format2(msg, a, b);
-        self.logger.debug(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.debug_err(&f.message, t),
+            None => self.logger.debug(&f.message),
+        }
     }
 
     fn debug_args(&self, msg: &str, args: &[LogArg]) {
+        // Java: `debug(String, Object...)`（112-115 行）：`arrayFormat` 后双转发。
         let f = MessageFormatter::array_format(Some(msg), args.to_vec());
-        self.logger.debug(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.debug_err(&f.message, t),
+            None => self.logger.debug(&f.message),
+        }
     }
 
     fn info1(&self, msg: &str, a: LogArg) {
+        // Java: `info(String, Object)`（118-121 行）：`logger.info(msg, throwable)` 双转发。
         let f = MessageFormatter::format(msg, a);
-        self.logger.info(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.info_err(&f.message, t),
+            None => self.logger.info(&f.message),
+        }
     }
 
     fn info2(&self, msg: &str, a: LogArg, b: LogArg) {
+        // Java: `info(String, Object, Object)`（124-127 行）：同上双转发。
         let f = MessageFormatter::format2(msg, a, b);
-        self.logger.info(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.info_err(&f.message, t),
+            None => self.logger.info(&f.message),
+        }
     }
 
     fn info_args(&self, msg: &str, args: &[LogArg]) {
+        // Java: `info(String, Object...)`（130-133 行）：`arrayFormat` 后双转发。
         let f = MessageFormatter::array_format(Some(msg), args.to_vec());
-        self.logger.info(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.info_err(&f.message, t),
+            None => self.logger.info(&f.message),
+        }
     }
 
     fn warn1(&self, msg: &str, a: LogArg) {
+        // Java: `warn(String, Object)`（136-139 行）：`logger.warn(msg, throwable)` 双转发。
         let f = MessageFormatter::format(msg, a);
-        self.logger.warn(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.warn_err(&f.message, t),
+            None => self.logger.warn(&f.message),
+        }
     }
 
     fn warn2(&self, msg: &str, a: LogArg, b: LogArg) {
+        // Java: `warn(String, Object, Object)`（148-151 行）：同上双转发
+        //（`warn(String, Object...)` 在 142-145 行，同形）。
         let f = MessageFormatter::format2(msg, a, b);
-        self.logger.warn(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.warn_err(&f.message, t),
+            None => self.logger.warn(&f.message),
+        }
     }
 
     fn warn_args(&self, msg: &str, args: &[LogArg]) {
+        // Java: `warn(String, Object...)`（142-145 行）：`arrayFormat` 后双转发。
         let f = MessageFormatter::array_format(Some(msg), args.to_vec());
-        self.logger.warn(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.warn_err(&f.message, t),
+            None => self.logger.warn(&f.message),
+        }
     }
 
     // 注意：Java `InnerLogger.error(String, Object/…)` 三重载误调 `logger.warn`
-    //（`InnerLoggerFactory.java:304-322`），此处逐字保留并注记。
+    //（`InnerLoggerFactory.java:154-169`），此处逐字保留并注记。
 
     fn error1(&self, msg: &str, a: LogArg) {
+        // Java: `error(String, Object)`（154-157 行）：误调 `logger.warn(msg, throwable)`。
         let f = MessageFormatter::format(msg, a);
-        self.logger.warn(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.warn_err(&f.message, t),
+            None => self.logger.warn(&f.message),
+        }
     }
 
     fn error2(&self, msg: &str, a: LogArg, b: LogArg) {
+        // Java: `error(String, Object, Object)`（160-163 行）：误调 `logger.warn` 双转发。
         let f = MessageFormatter::format2(msg, a, b);
-        self.logger.warn(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.warn_err(&f.message, t),
+            None => self.logger.warn(&f.message),
+        }
     }
 
     fn error_args(&self, msg: &str, args: &[LogArg]) {
+        // Java: `error(String, Object...)`（166-169 行）：误调 `logger.warn` 双转发。
         let f = MessageFormatter::array_format(Some(msg), args.to_vec());
-        self.logger.warn(&f.message);
+        match f.throwable() {
+            Some(t) => self.logger.warn_err(&f.message, t),
+            None => self.logger.warn(&f.message),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::appender::{Appender, AppenderBase};
+    use crate::logging::internal_logger::InternalLogger;
+    use crate::logging::level::{DEBUG_INT, INFO_INT, WARN_INT};
+    use std::sync::{Arc, Mutex};
+
+    /// 捕获探针（记录级别/消息/异常有无）。
+    struct ProbeEvent {
+        level: i32,
+        message: String,
+        throwable: Option<String>,
+    }
+
+    struct Probe {
+        base: AppenderBase,
+        events: Arc<Mutex<Vec<ProbeEvent>>>,
+    }
+
+    impl Appender for Probe {
+        fn append_event(&mut self, event: &super::super::logging_event::LoggingEvent) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ProbeEvent {
+                    level: event.level().to_int(),
+                    message: event.message().to_string(),
+                    throwable: event.throwable_str().map(|v| v.join("\n")),
+                });
+        }
+
+        fn layout_kind(&self) -> Option<&'static str> {
+            None
+        }
+
+        fn name(&self) -> Option<&str> {
+            self.base.name.as_deref()
+        }
+
+        fn set_name(&mut self, name: String) {
+            self.base.name = Some(name);
+        }
+
+        fn set_layout(&mut self, layout: Box<dyn super::super::layout::Layout>) {
+            self.base.layout = Some(layout);
+        }
+
+        fn close(&mut self) {
+            self.base.closed = true;
+        }
+
+        fn is_closed(&self) -> bool {
+            self.base.closed
+        }
+
+        fn handle_error(&mut self, _message: &str, _code: i32) {}
+
+        fn handle_error_simple(&mut self, _message: &str) {}
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn warehouse_format_forwards_throwable_and_keeps_error_warn_typo() {
+        // Java: `InnerLoggerFactory.java:100-115` debug 双转发（消息 + 末参异常）；
+        // `error*` 154-169 行误调 `logger.warn`，仍须带异常（旧实现丢异常）。
+        let events: Arc<Mutex<Vec<ProbeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let inner = InnerLogger::new("warehouse-inner-throwable");
+        inner.inner_logger().add_appender(Box::new(Probe {
+            base: AppenderBase::new(),
+            events: Arc::clone(&events),
+        }));
+        // 占位多于参数外多一末参异常 → 异常提取并转发。
+        inner.debug_args("m {}", &[LogArg::text("a"), LogArg::error("boom")]);
+        // error 系列走 warn（笔误保留）且带异常。
+        inner.error_args("e {}", &[LogArg::text("b"), LogArg::error("kaboom")]);
+        // 无异常 → 普通通道。
+        inner.info1("i {}", LogArg::text("c"));
+        let ev = events.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(ev.len(), 3);
+        assert_eq!(ev[0].level, DEBUG_INT);
+        assert_eq!(ev[0].message, "m a");
+        assert!(ev[0].throwable.as_deref().unwrap().contains("boom"));
+        assert_eq!(ev[1].level, WARN_INT);
+        assert_eq!(ev[1].message, "e b");
+        assert!(ev[1].throwable.as_deref().unwrap().contains("kaboom"));
+        assert_eq!(ev[2].level, INFO_INT);
+        assert!(ev[2].throwable.is_none());
+        inner.inner_logger().remove_all_appenders();
+    }
 
     #[test]
     fn d6_formatter_basic_and_escape() {

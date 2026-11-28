@@ -38,10 +38,12 @@
 //! 不动）——`BrokerClientStore` 统一填门限值（恒过门，偏差已注）；外部自带版本表
 //! 的 `BrokerClientDeps` 实现可按真实版本回调，门逻辑本身 1:1。
 //!
-//! `MQ_VERSION_V3_0_7_SNAPSHOT_ORDINAL` 推导：`namesrv::processor` 已收敛
-//! `V3_0_11` 序数 28（4.9.2 枚举 SNAPSHOT/FINAL 成对排列）；V3_0_7_SNAPSHOT
-//! 距其 4 个版本对（7/8/9/10）即 8 档 → 28-8=20。参考快照缺 `MQVersion.java`
-//! 原文，待复核（见剩余缺口注）。
+//! `MQ_VERSION_V3_0_7_SNAPSHOT_ORDINAL` 取值：`MQVersion.java:42-70`
+//! 枚举首项 `V3_0_0_SNAPSHOT`（42 行，ordinal 0）起逐项计数，
+//! `V3_0_7_SNAPSHOT`（70 行）ordinal = 70-42 = 28；
+//! 与 `namesrv::processor` 已收敛的 `V3_0_11=37` 自洽
+//! （70 行 V3_0_7_SNAPSHOT=28 → 71 行 V3_0_7=29 → … → 80/81 行
+//! V3_0_11_SNAPSHOT/V3_0_11=36/37）。
 
 use crate::broker::client_manager::{
     ConsumerManager, ConsumerOffsetManager, NotifySender, TopicConfigManager,
@@ -240,8 +242,10 @@ impl<S: CheckSender> NotifySender for Broker2Client<S> {
 // ---------------------------------------------------------------------------
 
 /// Java: `MQVersion.Version.V3_0_7_SNAPSHOT.ordinal()`（reset 183 行 / getStatus
-/// 253 行版本门）。推导见文件头注（28-8=20；`MQVersion.java` 原文待复核）。
-pub const MQ_VERSION_V3_0_7_SNAPSHOT_ORDINAL: i32 = 20;
+/// 253 行版本门）。`MQVersion.java:42` 首项 ordinal 0 起计，
+/// 70 行 `V3_0_7_SNAPSHOT` ordinal = 70-42 = 28
+///（与 `namesrv::processor` 的 `V3_0_11=37` 自洽）。
+pub const MQ_VERSION_V3_0_7_SNAPSHOT_ORDINAL: i32 = 28;
 
 /// broker 回连 consumer 的通道快照（Java: `Channel + ClientChannelInfo{clientId, version}`）。
 /// `version` 对齐 `ClientChannelInfo#getVersion()`（`RemotingCommand` 协议版本号，
@@ -1056,6 +1060,13 @@ mod tests {
             FakeDeps::ch("127.0.0.1:20112", "cid-2"),
         ];
         d
+    }
+
+    /// Java `MQVersion.java:42-70`：枚举首项 `V3_0_0_SNAPSHOT`（42 行）
+    /// ordinal 0 起计，`V3_0_7_SNAPSHOT`（70 行）ordinal = 70-42 = 28。
+    #[test]
+    fn version_gate_ordinal_matches_java() {
+        assert_eq!(MQ_VERSION_V3_0_7_SNAPSHOT_ORDINAL, 28);
     }
 
     /// Java 78-82 行：callClient 往返——请求原样下发、回包原样返回。

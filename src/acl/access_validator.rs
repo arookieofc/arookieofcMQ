@@ -41,25 +41,31 @@ pub struct AclConfig {
     pub plain_access_configs: Vec<PlainAccessConfig>,
 }
 
-/// Java: `AccessValidator`（`AccessValidator.java:28-76`）。
+/// Java: `AccessValidator`（`AccessValidator.java:25-76`）。
 pub trait AccessValidator: Send + Sync {
     /// Java: `parse(RemotingCommand request, String remoteAddr)`
-    ///（40-44 行）：解析出访问资源（accessKey/签名/所需权限）。
-    fn parse(&self, request: &RemotingCommand, remote_addr: &str) -> PlainAccessResourceBox;
+    ///（34 行，抽象声明）：解析出访问资源（accessKey/签名/所需权限）。
+    /// Java 侧 `catch (Throwable t) → throw new AclException`
+    ///（`PlainAccessValidator.java:122-124`）经 `Result::Err` 面出。
+    fn parse(
+        &self,
+        request: &RemotingCommand,
+        remote_addr: &str,
+    ) -> Result<PlainAccessResourceBox, super::acl_exception::AclException>;
 
-    /// Java: `validate(AccessResource accessResource)`（46-50 行）。
+    /// Java: `validate(AccessResource accessResource)`（41 行）。
     fn validate(&self, access_resource: &dyn AccessResource) -> Result<(), super::acl_exception::AclException>;
 
-    /// Java: `updateAccessConfig(PlainAccessConfig)`（52-58 行）。
+    /// Java: `updateAccessConfig(PlainAccessConfig)`（49 行）。
     fn update_access_config(&self, config: &PlainAccessConfig) -> Result<bool, super::acl_exception::AclException>;
 
-    /// Java: `deleteAccessConfig(String accesskey)`（60-64 行）。
+    /// Java: `deleteAccessConfig(String accesskey)`（56 行）。
     fn delete_access_config(&self, access_key: &str) -> Result<bool, super::acl_exception::AclException>;
 
-    /// Java: `getAclConfigVersion()`（66-70 行）。
+    /// Java: `getAclConfigVersion()`（63 行）。
     fn acl_config_version(&self) -> String;
 
-    /// Java: `updateGlobalWhiteAddrsConfig(List globalWhiteAddrsList)`（72-76 行头）。
+    /// Java: `updateGlobalWhiteAddrsConfig(List globalWhiteAddrsList)`（69 行）。
     fn update_global_white_addrs_config(
         &self,
         addrs: &[String],

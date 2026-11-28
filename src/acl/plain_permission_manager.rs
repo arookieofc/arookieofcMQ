@@ -24,7 +24,8 @@
 //! - 互斥：Java 方法非同步；Rust `&self` 经 `Mutex`（毒化时取回 inner
 //!   继续，不 abort——D 系列 panic 约束——已注）。
 //! - 策略对象（388-389 行）：Rust 不存策略对象；`validate` 按 owned 白名单
-//!   现算策略，`remote_address_strategy_name` 记录派生源地址表达式——已注。
+//!   现算策略，`remote_address_strategy_name` 记录派生源地址表达式；
+//!   装载期全局/账目白名单即时校验（83-84/388-389 行抛语义 → `Err` 中止 `load`）——已注。
 //! - `updateAccessConfig(null)`（130-133 行）：`&` 引用非空，分支不可达，省去——已注。
 //! - `checkResourcePerms(null)`（136-137 行）：`None` 视为空跳过
 //!  （Java 侧 NPE；缺席即无可核，fail 侧在 `check_plain_access_config`
@@ -77,7 +78,7 @@ struct ManagerState {
     snapshot: Option<Vec<u8>>,
 }
 
-/// Java: `PlainPermissionManager`（`PlainPermissionManager.java:43-431`）。
+/// Java: `PlainPermissionManager`（`PlainPermissionManager.java:43-430`）。
 pub struct PlainPermissionManager {
     /// Java: `fileHome`（49 行；null 收敛为 `None`）。
     file_home: Option<String>,
@@ -176,10 +177,10 @@ impl PlainPermissionManager {
             .filter(|m| !m.is_empty())
             .ok_or_else(|| AclException::message(format!("{} file is not data", path)))?;
 
-        // Java:80-86 全局白名单。
+        // Java:80-86 全局白名单（非法模式构造期抛，83-84 行 → `?` 中止装载）。
         let mut globals: Vec<Box<dyn RemoteAddressStrategy>> = Vec::new();
         for addr in acl_utils::get_string_seq(&top, CONFIG_GLOBAL_WHITE_ADDRS) {
-            globals.push(self.factory.for_addr(&addr));
+            globals.push(self.factory.for_addr(&addr)?);
         }
 
         // Java:88-95 账目。
@@ -533,8 +534,10 @@ impl PlainPermissionManager {
                 Some(o) => permission::check_permission(*needed, *o),
             };
             if !pass {
+                // Java:347/352 两分支同文 `No default permission for %s`
+                //（缺键走默认权限 346-347 行；显式键判错 351-352 行亦同文——逐字复刻）。
                 return Err(AclException::message(format!(
-                    "No permission for {}",
+                    "No default permission for {}",
                     PlainAccessResource::print_str(Some(resource), is_group)
                         .as_deref()
                         .unwrap_or("null")
@@ -600,9 +603,11 @@ impl PlainPermissionManager {
             true,
             config.topic_perms.as_deref().unwrap_or(&[]),
         )?;
-        // Java:388-389 存策略对象 → 存派生源地址表达式（见包头注记）。
+        // Java:388-389 `setRemoteAddressStrategy(getRemoteAddressStrategy(…))`
+        //（构造期非法抛 → 中止装载）；Rust 存派生源地址表达式，此处即时校验。
         resource.remote_address_strategy_name = config.white_remote_address.clone();
-        let _ = &self.factory;
+        self.factory
+            .for_addr(config.white_remote_address.as_deref().unwrap_or(""))?;
         Ok(resource)
     }
 
@@ -624,8 +629,9 @@ impl PlainPermissionManager {
             .resources
             .get(ak)
             .ok_or_else(|| AclException::message(format!("No acl config for {}", ak)))?;
-        // Java:412-415 该 key 的白名单（命中即放行；现算策略——见包头注记）。
-        if strategy_for_addr(owned.white_remote_address.as_deref().unwrap_or(""))
+        // Java:412-415 该 key 的白名单（命中即放行；现算策略——见包头注记；
+        // 装载期已校验合法，此处 `?` 仅面出 stores 外的损坏模式）。
+        if strategy_for_addr(owned.white_remote_address.as_deref().unwrap_or(""))?
             .is_match(resource)
         {
             return Ok(());
@@ -776,6 +782,19 @@ mod tests {
     }
 
     #[test]
+    fn d6_plain_permission_manager_clean_authentication_info() {
+        // Java: `PlainPermissionManagerTest#cleanAuthenticationInfoTest`
+        //（199-208 行）：夹具装载后表非空 → `clearPermissionInfo`（357-360）
+        // → `plainAccessResourceMap` 空（Java 经反射读字段，此处直读状态）。
+        let (_g, m) = fixture_manager();
+        assert!(!m.lock_state().resources.is_empty());
+        m.clear_permission_info();
+        let st = m.lock_state();
+        assert!(st.resources.is_empty());
+        assert!(st.global_strategies.is_empty());
+    }
+
+    #[test]
     fn d6_plain_permission_manager_validate_paths() {
         // Java: `validate`（394-425 行）四段顺序：全局放行 → key 守卫 → 白名单 → 签名 → 权限。
         let (_g, m) = fixture_manager();
@@ -795,11 +814,17 @@ mod tests {
         bad_sig.signature = Some("bogus".to_string());
         let err = m.validate(&bad_sig).unwrap_err();
         assert!(format!("{}", err).contains("Check signature failed"));
-        // 签名对 + 默认权限不足（topicA 默认 DENY…此处 topicA 显式 DENY）。
+        // 签名对 + 默认权限不足（topicA 默认 DENY…此处 topicA 显式 DENY；
+        // Java:347/352 两分支同文 `No default permission for %s`）。
         let mut denied = signed_resource(&m, "RocketMQ101", "12345678", "8.8.8.8");
         denied.add_resource_and_perm(Some("topicA"), permission::SUB);
         let err = m.validate(&denied).unwrap_err();
-        assert!(format!("{}", err).contains("No permission"));
+        assert!(format!("{}", err).contains("No default permission for "));
+        // 缺键回落默认 likewise 同文（未知 topic 走 defaultTopicPerm=DENY）。
+        let mut denied_default = signed_resource(&m, "RocketMQ101", "12345678", "8.8.8.8");
+        denied_default.add_resource_and_perm(Some("topicUnknown"), permission::SUB);
+        let err = m.validate(&denied_default).unwrap_err();
+        assert!(format!("{}", err).contains("No default permission for topic:topicUnknown"));
         // 签名对 + 显式 PUB|SUB（topicB）通过。
         let mut allowed = signed_resource(&m, "RocketMQ101", "12345678", "8.8.8.8");
         allowed.add_resource_and_perm(Some("topicB"), permission::PUB);
@@ -903,5 +928,39 @@ mod tests {
         let err = PlainPermissionManager::with_paths(None, "plain_acl.yml".to_string())
             .unwrap_err();
         assert!(format!("{}", err).contains("file is not data"));
+    }
+
+    #[test]
+    fn d6_plain_permission_manager_illegal_whitelist_aborts_load() {
+        // Java: `load`（83-84 行全局 / 92+388-389 行账目）非法白名单构造期抛 →
+        // 装载中止（`RemoteAddressStrategyFactory.java:53/60/64/105/130` 行）。
+        let dir = TempDirGuard::new();
+        let home = dir.path().join("home-bad-global");
+        std::fs::create_dir_all(home.join("conf")).unwrap();
+        std::fs::write(
+            home.join("conf").join("plain_acl.yml"),
+            "globalWhiteRemoteAddresses:\n- 999.999.999.999\naccounts:\n- accessKey: RocketMQ101\n  secretKey: 12345678\n  admin: false\n",
+        )
+        .unwrap();
+        let err = PlainPermissionManager::with_paths(
+            Some(home.to_string_lossy().into_owned()),
+            "conf/plain_acl.yml".to_string(),
+        )
+        .unwrap_err();
+        assert!(format!("{}", err).contains("Netaddress examine Exception"));
+        // 账目白名单非法（范围越界）同样中止。
+        let home2 = dir.path().join("home-bad-account");
+        std::fs::create_dir_all(home2.join("conf")).unwrap();
+        std::fs::write(
+            home2.join("conf").join("plain_acl.yml"),
+            "globalWhiteRemoteAddresses:\n- 10.10.103.*\naccounts:\n- accessKey: RocketMQ101\n  secretKey: 12345678\n  whiteRemoteAddress: 192.168.0.1-300\n  admin: false\n",
+        )
+        .unwrap();
+        let err = PlainPermissionManager::with_paths(
+            Some(home2.to_string_lossy().into_owned()),
+            "conf/plain_acl.yml".to_string(),
+        )
+        .unwrap_err();
+        assert!(format!("{}", err).contains("RangeRemoteAddressStrategy"));
     }
 }

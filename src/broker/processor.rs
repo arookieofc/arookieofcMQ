@@ -62,8 +62,9 @@ pub struct BrokerRequestContext {
 //  msgCheck 见 AbstractSendMessageProcessor 167-235）
 // ---------------------------------------------------------------------------
 
-/// 文件内 Topic 配置快照 —— 对齐 TopicConfig.java:37-79 行
-/// （`readQueueNums / writeQueueNums / perm / topicFilterType / topicSysFlag / order`）。
+/// 文件内 Topic 配置快照 —— 对齐 TopicConfig.java:26-31 行字段
+/// （`readQueueNums / writeQueueNums / perm / topicFilterType / topicSysFlag / order`；
+/// decode 62-79 行；类 21-181 行）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TopicConfig {
     topic_name: String,
@@ -82,7 +83,7 @@ enum TopicFilterType {
     MultiTag,
 }
 
-/// 对齐 TopicConfig.java:63-73 行 `toString()`：
+/// 对齐 TopicConfig.java:175-180 行 `toString()`：
 /// `"TopicConfig [topicName=..., readQueueNums=..., writeQueueNums=..., perm=" +
 /// PermName.perm2String(perm) + ", topicFilterType=..., topicSysFlag=..., order=...]"`
 /// —— queueId 越界 remark 原样引用该格式。
@@ -1821,12 +1822,6 @@ fn set_hold_timer_enabled_for_test(v: bool) {
 #[cfg(test)]
 fn set_commercial_base_count_for_test(v: i32) {
     COMMERCIAL_BASE_COUNT.store(v, Ordering::Relaxed);
-}
-
-/// C6：trace 开关覆写（`BrokerConfig#traceOn` stand-in）。
-#[cfg(test)]
-fn set_trace_on_for_test(v: bool) {
-    TRACE_ON.store(v, Ordering::Relaxed);
 }
 
 /// B1c：注册服务端消费订阅快照（无订阅标志路径 174-220 行的

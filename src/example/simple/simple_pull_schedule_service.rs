@@ -15,9 +15,12 @@
 //! - 执行器/定时器不建：`MQPullConsumerScheduleService::run_pull_tasks`
 //!   由 `run` 按轮数调用方驱动，返回 `(mq, 下次延迟毫秒)` 供 pacing 观测；
 //! - `System.out.printf`（:46）收敛为 `ScheduleSummary` 计数。
-//! - 位点提交只当前进（`next.max(offset)`）：Java `:59` 无条件提交在远端成立
-//!   （队尾 `OVERFLOW_ONE` 的 next 即原位点）；进程内 `OffsetIllegal` 的 next
-//!   被回填为 `min_offset`（恒 0），无条件提交会倒回重消费，见实现处注记。
+//! - 位点提交只当前进（`next.max(offset)`）：Java `:59` 无条件提交。正确回码
+//!   下队尾 `OFFSET_OVERFLOW_ONE → NO_NEW_MSG` 的 next 即原位点
+//!   （`PullMessageProcessor.java:315-316`、`PullAPIWrapper.processPullResult`
+//!   原样透传），守卫是恒等安全网；旧注记所防的「Illegal 回填 min_offset」
+//!   缘于本树早期误映射（`OVERFLOW_ONE → OFFSET_ILLEGAL`），已由
+//!   `in_process.rs` 两段映射回归测试锁死，见 `in_process.rs` 映射注记。
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -92,13 +95,11 @@ impl PullTaskCallback for DemoPullTask {
             | PullStatus::OffsetIllegal => {}
         }
         // Java :59（`updateConsumeOffset(mq, nextBeginOffset)` 无条件提交）。
-        // 进程内偏差守卫：拉到队尾时回码为 `OffsetIllegal`（`OffsetOverflowOne`
-        // 同形），其 `next_begin_offset` 经 `PullAPIWrapper::process_pull_result`
-        // （`consumer.rs:3823-3826`）回填为 `min_offset`（进程内恒 0，
-        // `in_process.rs:243`），无条件提交会把位点倒回 0 造成重复消费；
-        // 远端形态队尾回码的 next 即原位点（store 侧按原值纠正，
-        // `default_message_store.rs:1374-1378`），故此处只当前进——
-        // 在正确回码下与 Java 无条件提交一致。
+        // 守卫说明：正确两段映射下队尾拉空回 `NO_NEW_MSG`，next 即原位点
+        //（`OFFSET_OVERFLOW_ONE` → `nextOffsetCorrection(offset, offset)`，
+        // `default_message_store.rs:1377`），`max(offset)` 是恒等安全网——
+        // 防御任何上游回退（如进程内 `OffsetIllegal` 的 next 被
+        // `process_pull_result` 回填为 `min_offset` 的分支，`consumer.rs:3862`）。
         let next = pull_result.next_begin_offset.max(offset);
         let _ = consumer.update_consume_offset(mq, next);
         *self.found.lock().unwrap() += pull_result.msg_found_list.len();

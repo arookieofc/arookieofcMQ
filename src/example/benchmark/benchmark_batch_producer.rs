@@ -35,23 +35,23 @@ use super::benchmark_acl_client;
 
 /// 批量压测参数（Java `buildCommandlineOptions :168-217` 选项收敛）。
 pub struct BatchOptions {
-    /// CLI `-t`（Java :60，缺省 `"BenchmarkTest"`）。
+    /// CLI `-t`（Java :64，缺省 `"BenchmarkTest"`）。
     pub topic: String,
-    /// CLI `-w`（Java :61，缺省 `64`；形状字段，顺序执行）。
+    /// CLI `-w`（Java :65，缺省 `64`；形状字段，顺序执行）。
     pub thread_count: usize,
-    /// CLI `-s`（Java :62，缺省 `128`）。
+    /// CLI `-s`（Java :66，缺省 `128`）。
     pub message_size: usize,
-    /// CLI `-b`（Java :63，缺省 `16`）。
+    /// CLI `-b`（Java :67，缺省 `16`）。
     pub batch_size: usize,
-    /// CLI `-k`（Java :64，缺省 `false`）。
+    /// CLI `-k`（Java :68，缺省 `false`）。
     pub key_enable: bool,
     /// CLI `-p`（Java propertySize，缺省 `0`）。
     pub property_size: usize,
-    /// CLI `-l`（Java tagCount，缺省 `0`）。
+    /// CLI `-l`（Java :70，tagCount，缺省 `0`）。
     pub tag_count: u64,
-    /// CLI `-m`（Java :66，缺省 `false`）。
+    /// CLI `-m`（Java :71，缺省 `false`）。
     pub trace_enable: bool,
-    /// CLI `-a`（Java :67，缺省 `false`）。
+    /// CLI `-a`（Java :72，缺省 `false`）。
     pub acl_enable: bool,
     /// 有界批数（无限循环的调用方投影）。
     pub batches: usize,

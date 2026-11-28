@@ -272,7 +272,7 @@ impl DeleteTopicSubCommand {
         out: &mut dyn Write,
     ) -> Result<(), SubCommandException> {
         let broker_addrs =
-            fetch_master_and_slave_addr_by_cluster_name(admin, cluster_name)
+            fetch_master_and_slave_addr_by_cluster_name(admin, cluster_name, out)
                 .map_err(SubCommandException::from_admin)?;
         admin
             .delete_topic_in_broker(&broker_addrs, topic)
@@ -954,7 +954,7 @@ impl SubCommand for UpdateTopicPermSubCommand {
             return Ok(());
         }
         if let Some(cluster) = &opts.cluster_name {
-            let masters = fetch_master_addr_by_cluster_name(admin, cluster)
+            let masters = fetch_master_addr_by_cluster_name(admin, cluster, out)
                 .map_err(SubCommandException::from_admin)?;
             for addr in &masters {
                 admin
@@ -1109,7 +1109,7 @@ impl SubCommand for UpdateTopicSubCommand {
             return Ok(());
         }
         if let Some(cluster) = &opts.cluster_name {
-            let masters = fetch_master_addr_by_cluster_name(admin, cluster)
+            let masters = fetch_master_addr_by_cluster_name(admin, cluster, out)
                 .map_err(SubCommandException::from_admin)?;
             // Java BTreeSet？`HashSet` 遍历无序；此处排序输出（确定性偏差——已注）。
             let mut addrs: Vec<&String> = masters.iter().collect();

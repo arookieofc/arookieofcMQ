@@ -201,7 +201,7 @@ impl RebalanceLockManager {
 // FilterServerManager —— 对齐 filtersrv/FilterServerManager.java
 // ---------------------------------------------------------------------------
 
-/// Java: `FilterServerManager.java:37`
+/// Java: `FilterServerManager.java:40`
 /// `FILTER_SERVER_MAX_IDLE_TIME_MILLS = 30000`。
 pub const FILTER_SERVER_MAX_IDLE_TIME_MILLIS: i64 = 30_000;
 
@@ -230,7 +230,7 @@ impl FilterServerManager {
         Self::default()
     }
 
-    /// Java: `start()`（47-59 行：5s 初延 / 30s 周期 `createFilterServer`）。
+    /// Java: `start()`（53-64 行：5s 初延 / 30s 周期 `createFilterServer`）。
     /// std-only 无调度器：置启动位，周期驱动由调用方按 5s/30s 调用
     /// [`FilterServerManager::creation_shortfall`]，见 deviations。
     pub fn start(&self) {
@@ -259,7 +259,7 @@ impl FilterServerManager {
         );
     }
 
-    /// Java: `scanNotActiveFilterServer()`（`FILTER_SERVER_MAX_IDLE_TIME_MILLS`
+    /// Java: `scanNotActiveChannel()`（114-127 行：`FILTER_SERVER_MAX_IDLE_TIME_MILLS`
     /// 未上报即摘除 + channel 关闭）——返回被摘除地址（channel 关闭动作 deferred，
     /// 见 deviations）。
     pub fn scan_not_active(&self) -> Vec<String> {
@@ -276,7 +276,7 @@ impl FilterServerManager {
         expired
     }
 
-    /// Java: `createFilterServer()`（61-69 行）——
+    /// Java: `createFilterServer()`（67-74 行）——
     /// `more = filterServerNums - table.size()`；`more > 0` 时逐个 shell 拉起。
     /// 此处返回待拉起个数（shell 拉起 deferred，命令拼装见
     /// [`FilterServerManager::build_start_command`]）。
@@ -285,7 +285,7 @@ impl FilterServerManager {
         (filter_server_nums - live).max(0) as usize
     }
 
-    /// Java: `buildStartCommand()`（71-87 行）纯拼装半段 ——
+    /// Java: `buildStartCommand()`（76-95 行）纯拼装半段 ——
     /// `-c configFile`（`BrokerStartup.configFile` 非空时）+
     /// `-n namesrvAddr`（非空时）；Windows `start /b ...mqfiltersrv.exe` /
     /// 其它 `sh .../startfsrv.sh`。`windows` 入参即
@@ -763,7 +763,7 @@ mod tests {
         assert!(m.is_locked("G", &q, "new"));
     }
 
-    /// FilterServerManager（FilterServerManager.java:37-87）：注册/过期/缺口/拼命令。
+    /// FilterServerManager（FilterServerManager.java:38-166）：注册/过期/缺口/拼命令。
     #[test]
     fn filter_server_register_scan_and_command() {
         let _s = serial();
@@ -788,7 +788,7 @@ mod tests {
         assert_eq!(f.creation_shortfall(2), 1);
         f.shutdown();
         assert!(!f.is_started());
-        // buildStartCommand（71-87 行）：-c/-n 拼接 + 双平台形态。
+        // buildStartCommand（76-95 行）：-c/-n 拼接 + 双平台形态。
         let cmd = FilterServerManager::build_start_command("/home/rocketmq", Some("127.0.0.1:9876"), Some("/f/broker.conf"), false);
         assert_eq!(cmd, "sh /home/rocketmq/bin/startfsrv.sh -c /f/broker.conf -n 127.0.0.1:9876");
         let win = FilterServerManager::build_start_command("C:\\rocketmq", None, None, true);

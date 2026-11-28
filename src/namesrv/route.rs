@@ -1026,6 +1026,11 @@ impl RouteInfoManager {
     /// 无记录的地址填空列表，Java 原文填 null，见 `encode_json` 偏差注）。
     /// `orderTopicConf` 由 `namesrv::processor` 按 KV 回填（Java 356-361），
     /// 此处留 None。
+    ///
+    /// 偏差（顺序）：Java 403 行 `setQueueDatas(queueDataList)` 为注册顺序的
+    /// live 列表，412 行 `brokerDataList` 按 `brokerNameSet`（`HashSet`）迭代序；
+    /// 此处 queue 按 broker 名排序、brokerData 随 queue 序，保证确定性
+    ///（内容等价，顺序未定义；单 topic 多 broker 时与 Java 字节序可能不同）。
     pub fn get_route_info(&self, topic: &str) -> Option<TopicRouteData> {
         let queue_table = self.topic_queue_table.lock().unwrap();
         let per_broker = queue_table.get(topic)?;
@@ -1066,31 +1071,43 @@ impl RouteInfoManager {
     }
 
     /// Java: `RouteInfoManager#scanNotActiveBroker`（442-454 行）—— 定时任务，
-    /// 只摘 `lastUpdateTimestamp + BROKER_CHANNEL_EXPIRED_TIME(120s) < now`
-    /// 的过期条目（阈值即 `BROKER_CHANNEL_EXPIRED_TIME_MILLIS`，经
-    /// `broker_live_timeout_millis` 可配）；过期条目逐个走 `on_channel_destroy`
-    ///（Java 449-452：先 `closeChannel` 再 `onChannelDestroy(remoteAddr, channel)`）。
+    /// 逐条检查 `lastUpdateTimestamp + BROKER_CHANNEL_EXPIRED_TIME(120s) < now`
+    ///（447 行；`long` 加法回绕语义，此处 `wrapping_add` 逐字对齐）。
+    /// 过期条目逐个处理（Java 448-452 行：先 `RemotingUtil.closeChannel(channel)`，
+    /// 再 `it.remove()`，最后 `onChannelDestroy(addr, channel)`）。
     ///
-    /// 偏差：Java 原文还 `RemotingUtil.closeChannel(channel)`；std-only
-    /// 无 Netty Channel 建模（通道断开由 `remoting::net` 的
-    /// `ChannelEventListener::on_channel_close` 回调驱动，该回调同样转调
-    /// `on_channel_destroy`），只做内存摘除。
+    /// 偏差：`RemotingUtil.closeChannel`（448 行）无 std-only 对等物 —— 通道断开由
+    /// `remoting::net` 的 `ChannelEventListener::on_channel_close` 回调驱动，
+    /// 该回调同样转调 `on_channel_destroy`；此处只做内存摘除（通道视为已断）。
+    /// Java 442-443 行在无锁 `HashMap` 上直接迭代（单线程调度器假设）；
+    /// 此处 `Mutex` 分段加锁：每次只取首个过期条目并摘除 live 行后即放锁，
+    /// 再走 `on_channel_destroy`（其内部同样先读锁定位后写锁摘除），
+    /// 避免持锁重入自死锁；逐条循环重扫保证并发注册的更新心跳可见。
     pub fn scan_not_active_broker(&self) {
-        let now = Self::now_millis();
-        let mut expired = Vec::new();
-        {
-            let live = self.broker_live_table.lock().unwrap();
-            for (addr, info) in live.iter() {
-                if now - info.last_update_timestamp > self.broker_live_timeout_millis {
-                    expired.push((addr.clone(), info.channel_id));
+        loop {
+            let now = Self::now_millis();
+            // Java 443-447 行的一次迭代步进：首个过期条目（`it.remove()` 对等）。
+            let expired: Option<(String, Option<u64>)> = {
+                let mut live = self.broker_live_table.lock().unwrap();
+                let hit = live
+                    .iter()
+                    .find(|(_, info)| {
+                        info.last_update_timestamp.wrapping_add(self.broker_live_timeout_millis)
+                            < now
+                    })
+                    .map(|(addr, info)| (addr.clone(), info.channel_id));
+                // Java 449 行 `it.remove()`：先摘 live 行（`onChannelDestroy`
+                // 内 490 行重复摘除即空操作，与 Java 两次摘除一致）。
+                if let Some((addr, _)) = &hit {
+                    live.remove(addr);
                 }
+                hit
+            };
+            match expired {
+                // Java 451 行：`onChannelDestroy(next.getKey(), next.getValue().getChannel())`
+                Some((addr, channel_id)) => self.on_channel_destroy(&addr, channel_id),
+                None => break,
             }
-        }
-        if expired.is_empty() {
-            return;
-        }
-        for (addr, channel_id) in &expired {
-            self.on_channel_destroy(addr, *channel_id);
         }
     }
 
@@ -1334,21 +1351,30 @@ impl RouteInfoManager {
 
     /// Java: `RouteInfoManager#getSystemTopicList`（625-655 行）——
     /// `TopicList{topicList=[cluster 名..., broker 名...], brokerAddr=首个地址}.encode()`。
+    /// `topicList` 为 `HashSet`（625-633 行 `add/addAll`；cluster 名与 broker 名
+    /// 相同时只保留一项，去重语义见 `system_topic_list_dedups_cluster_broker_collision`）。
     ///
-    /// 偏差：Java 按 HashMap 迭代序收集、取首个 broker 的首个地址；
-    /// 此处排序后收集、取最小 broker 名的最小 brokerId 地址，保证确定性。
+    /// 偏差：Java 输出顺序由 `HashMap`/`HashSet` 迭代序决定（未定义）；
+    /// 此处按 cluster 名排序、member 名排序后收集并去重，保证确定性
+    ///（内容等价，键序无关）；`brokerAddr` 取最小 broker 名的最小 brokerId 地址
+    ///（Java 635-646 行取迭代首个 broker 的首个地址，未定义，此处确定性替代）。
     pub fn get_system_topic_list(&self) -> Vec<u8> {
         let cluster_table = self.cluster_addr_table.lock().unwrap();
+        let mut seen = std::collections::HashSet::new();
         let mut topics = Vec::new();
         let mut clusters: Vec<&String> = cluster_table.keys().collect();
         clusters.sort();
         for c in clusters {
-            // Java 631-632: 先加 cluster 名，再加其全部 broker 名
-            topics.push((*c).clone());
-            let mut members: Vec<&String> = cluster_table[c].iter().collect();
-            members.sort();
-            for m in members {
-                topics.push((*m).clone());
+            // Java 631-632 行：先加 cluster 名，再加其全部 broker 名；
+            // HashSet.add 语义：cluster==broker 碰撞只保留一项。
+            for name in std::iter::once(c).chain({
+                let mut members: Vec<&String> = cluster_table[c].iter().collect();
+                members.sort();
+                members
+            }) {
+                if seen.insert((*name).clone()) {
+                    topics.push((*name).clone());
+                }
             }
         }
         let broker_addr = {
@@ -1474,10 +1500,12 @@ impl RouteInfoManager {
         topic_cnt
     }
 
-    /// Java: `RouteInfoManager#getAllTopicList` ——
-    /// `TopicList(topicQueueTable.keySet()).encode()`。
+    /// Java: `RouteInfoManager#getAllTopicList`（87-101 行）——
+    /// `TopicList(topicQueueTable.keySet()).encode()`（`topicList` 为 `HashSet`）。
     /// std-only 版返回 topic 名集合（`TopicList` JSON body 编码见
     /// namesrv::processor；`TopicList::decode` 对称解码）。
+    /// 偏差：Java 输出顺序为 `HashSet` 迭代序（未定义）；此处排序，
+    /// 仅为测试确定性（内容等价）。
     pub fn get_all_topic_list(&self) -> Vec<String> {
         let table = self.topic_queue_table.lock().unwrap();
         let mut topics: Vec<String> = table.keys().cloned().collect();
@@ -1485,9 +1513,11 @@ impl RouteInfoManager {
         topics
     }
 
-    /// Java: `RouteInfoManager#getTopicsByCluster(cluster)` ——
+    /// Java: `RouteInfoManager#getTopicsByCluster(cluster)`（657-686 行）——
     /// clusterAddrTable 取 brokerName 集合，遍历 topicQueueTable
-    /// 收集 QueueData.brokerName 命中的 topic。
+    /// 收集 QueueData.brokerName 命中的 topic（662-677 行；`brokerNameSet`
+    /// 为 `HashSet`，`topicList` 为 `HashSet`，均未定义顺序）。
+    /// 偏差：此处排序输出，仅为测试确定性（内容等价）。
     pub fn get_topics_by_cluster(&self, cluster: &str) -> Vec<String> {
         // Java: Set<String> brokerNameSet = clusterAddrTable.get(cluster)
         // （cluster 不存在时 Java NPE 被 catch 吃掉 → 空 TopicList）
@@ -2268,6 +2298,51 @@ mod tests {
             list.topic_list
         );
         assert_eq!(list.broker_addr, "127.0.0.1:10911", "回填首个 broker 地址");
+    }
+
+    /// Java `getSystemTopicList` 625-633 行：`topicList` 为 `HashSet`，
+    /// cluster 名与 broker 名相同时只保留一项（`add` 去重）。
+    #[test]
+    fn system_topic_list_dedups_cluster_broker_collision() {
+        let mgr = RouteInfoManager::new();
+        // cluster 名 == broker 名（Java HashSet 碰撞只留一项）
+        mgr.register_broker("C1", "C1", "127.0.0.1:10911", sample_queues());
+        let list = TopicList::decode(&mgr.get_system_topic_list()).unwrap();
+        assert_eq!(
+            list.topic_list,
+            vec!["C1".to_string()],
+            "碰撞去重后只留一项：{:?}",
+            list.topic_list
+        );
+        assert_eq!(list.broker_addr, "127.0.0.1:10911");
+    }
+
+    /// Java `scanNotActiveBroker` 447 行：`last + EXP < now` 严格小于才摘；
+    /// 恰等于阈值时保留（`wrapping_add` 逐字对齐，含回绕语义）。
+    #[test]
+    fn scan_expiry_boundary_strict_less_than() {
+        let mgr = RouteInfoManager::new();
+        mgr.register_broker("C1", "broker-a", "10.0.0.1:10911", sample_queues());
+        let now = RouteInfoManager::now_millis();
+        {
+            let mut live = mgr.broker_live_table.lock().unwrap();
+            // 恰好 now - EXP：last + EXP == now → 不摘
+            live.get_mut("10.0.0.1:10911").unwrap().last_update_timestamp =
+                now.wrapping_sub(BROKER_CHANNEL_EXPIRED_TIME_MILLIS);
+        }
+        mgr.scan_not_active_broker();
+        assert!(
+            mgr.get_route_info("TopicTest").is_some(),
+            "恰等于阈值不得摘除（Java 严格 <）"
+        );
+        {
+            let mut live = mgr.broker_live_table.lock().unwrap();
+            // 再老 1ms：last + EXP < now → 摘
+            live.get_mut("10.0.0.1:10911").unwrap().last_update_timestamp =
+                now.wrapping_sub(BROKER_CHANNEL_EXPIRED_TIME_MILLIS + 1);
+        }
+        mgr.scan_not_active_broker();
+        assert!(mgr.get_route_info("TopicTest").is_none(), "超阈值须摘除");
     }
 
     /// Java: 单元化三列表（688-765 行）—— 按首个 QueueData 的 sysFlag 过滤

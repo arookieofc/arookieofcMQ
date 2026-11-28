@@ -1,11 +1,12 @@
 //! Java: `broker/filtersrv/`（tag `rocketmq-all-4.9.2`）：
-//! `FilterServerManager.java`（167 行）、`FilterServerUtil.java`（42 行）。
+//! `FilterServerManager.java`（167 行）、`FilterServerUtil.java`（42 行，
+//! 在 `broker/filtersrv/` 包）。
 //!
 //! OUR DEVIATIONS：netty `Channel` 键 → `String` 通道标识
 //!（`ConcurrentHashMap<Channel, …>` → `Mutex<BTreeMap<String, …>>`，
 //! D2/D4 冻结；关闭通道由调用方按返回 id 执行——已注）；
 //! `ScheduledExecutorService` 定时（`start` 5s 后每 30s，
-//! `FilterServerManager.java:47-60`）→ 调用方驱动（`create_filter_server_commands`
+//! `FilterServerManager.java:53-64`）→ 调用方驱动（`create_filter_server_commands`
 //! 按需取命令，节拍由调用方保持——无后台线程，已注）；
 //! `BrokerController/BrokerStartup.configFile` 配置源 → 显式字段；
 //! 日志行（`log.info/warn/error`）→ 返回值/调用方日志；
@@ -16,20 +17,20 @@ use std::collections::BTreeMap;
 use std::process::ExitStatus;
 use std::sync::Mutex;
 
-/// Java: `FILTER_SERVER_MAX_IDLE_TIME_MILLS`（`FilterServerManager.java:37`）。
+/// Java: `FILTER_SERVER_MAX_IDLE_TIME_MILLS`（`FilterServerManager.java:40`）。
 pub const FILTER_SERVER_MAX_IDLE_TIME_MILLS: i64 = 30_000;
 
-/// Java: `FilterServerInfo`（`FilterServerManager.java:149-167`，静态内部类）。
+/// Java: `FilterServerInfo`（`FilterServerManager.java:147-166`，静态内部类）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterServerInfo {
-    /// Java: `filterServerAddr`（150 行）。
+    /// Java: `filterServerAddr`（148 行）。
     filter_server_addr: String,
-    /// Java: `lastUpdateTimestamp`（151 行；毫秒 epoch）。
+    /// Java: `lastUpdateTimestamp`（149 行；毫秒 epoch）。
     last_update_timestamp: i64,
 }
 
 impl FilterServerInfo {
-    /// 新条目（`registerFilterServer` 96-101 行分支）。
+    /// 新条目（`registerFilterServer` :106-108 新建分支）。
     pub fn new(addr: impl Into<String>, now_ms: i64) -> Self {
         Self {
             filter_server_addr: addr.into(),
@@ -37,26 +38,28 @@ impl FilterServerInfo {
         }
     }
 
-    /// Java: `getFilterServerAddr`（153-155 行）。
+    /// Java: `getFilterServerAddr`（151-153 行）。
     pub fn filter_server_addr(&self) -> &str {
         &self.filter_server_addr
     }
 
-    /// Java: `getLastUpdateTimestamp`（161-163 行）。
+    /// Java: `getLastUpdateTimestamp`（159-161 行）。
     pub fn last_update_timestamp(&self) -> i64 {
         self.last_update_timestamp
     }
 }
 
-/// Java: `FilterServerManager`（`FilterServerManager.java:43-148`）。
+/// Java: `FilterServerManager`（`FilterServerManager.java:38-167`；字段 40-47、
+/// 构造 49-51，此处以显式配置字段代 `brokerController` 装配——见包注记）。
 pub struct FilterServerManager {
-    /// Java: `filterServerTable`（45-46 行；`Channel` → 通道 id，见包注记）。
+    /// Java: `filterServerTable`（42-43 行；`Channel` → 通道 id，见包注记）。
     table: Mutex<BTreeMap<String, FilterServerInfo>>,
-    /// Java: `brokerConfig.getFilterServerNums()`（63 行）。
+    /// Java: `brokerConfig.getFilterServerNums()`（`createFilterServer` :68 取值）。
     filter_server_nums: usize,
-    /// Java: `brokerConfig.getRocketmqHome()`（76/81 行）。
+    /// Java: `brokerConfig.getRocketmqHome()`（`buildStartCommand` :87/:92 取值）。
     rocketmq_home: String,
-    /// Java: `BrokerStartup.configFile`（static，73-75 行；此处显式字段）。
+    /// Java: `BrokerStartup.configFile`（static，`buildStartCommand` :78 判空；
+    /// 此处显式字段）。
     config_file: Option<String>,
     /// Java: `brokerConfig.getNamesrvAddr()`（78-80 行）。
     namesrv_addr: Option<String>,
@@ -83,7 +86,7 @@ impl FilterServerManager {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Java: `registerFilterServer(Channel, String)`（91-102 行）：
+    /// Java: `registerFilterServer(Channel, String)`（101-127 行）：
     /// 存在 → 刷新时间戳；缺失 → 新增（Java 打 `info` 日志，
     /// 此处返回 `true` 供调用方记录——见包注记）。
     pub fn register_filter_server(
@@ -108,7 +111,7 @@ impl FilterServerManager {
         }
     }
 
-    /// Java: `createFilterServer()`（62-69 行）：缺额 → 逐台取启动命令
+    /// Java: `createFilterServer()`（67-74 行）：缺额 → 逐台取启动命令
     ///（Java 直接 `callShell`；此处返回命令串，执行由调用方驱动——见包注记）。
     pub fn create_filter_server_commands(&self) -> Vec<String> {
         let more = self
@@ -118,16 +121,16 @@ impl FilterServerManager {
         (0..more).map(|_| cmd.clone()).collect()
     }
 
-    /// Java: `buildStartCommand()`（71-85 行；`RemotingUtil.isWindowsPlatform()`
+    /// Java: `buildStartCommand()`（76-95 行；`RemotingUtil.isWindowsPlatform()`
     /// 运行时分支 → 编译期 `cfg!(windows)` + 可测的 `build_start_command_for`）。
     pub fn build_start_command(&self) -> String {
         self.build_start_command_for(cfg!(target_os = "windows"))
     }
 
-    /// Java: `buildStartCommand()` 双分支（73-84 行；`config` 拼接含
+    /// Java: `buildStartCommand()` 双分支（76-95 行；`config` 拼接含
     /// 条件前导空格，空配置时尾随空格逐字保留——见测试）。
     pub fn build_start_command_for(&self, windows: bool) -> String {
-        // Java:72-80。
+        // Java:77-82。
         let mut config = String::new();
         if let Some(f) = &self.config_file {
             config = format!("-c {f}");
@@ -135,7 +138,7 @@ impl FilterServerManager {
         if let Some(n) = &self.namesrv_addr {
             config += &format!(" -n {n}");
         }
-        // Java:82-84 / 76-81。
+        // Java:84-95（Windows 84-87 / 其它 88-92 分支）。
         if windows {
             format!("start /b {}\\bin\\mqfiltersrv.exe {config}", self.rocketmq_home)
         } else {
@@ -143,7 +146,7 @@ impl FilterServerManager {
         }
     }
 
-    /// Java: `scanNotActiveChannel()`（104-129 行）：剔除超
+    /// Java: `scanNotActiveChannel()`（114-127 行）：剔除超
     /// `FILTER_SERVER_MAX_IDLE_TIME_MILLS` 未活跃者并返回其地址
     ///（Java 另 `closeChannel`；关闭由调用方按返回地址执行——见包注记）。
     pub fn scan_not_active_channel(&self, now_ms: i64) -> Vec<String> {
@@ -160,8 +163,10 @@ impl FilterServerManager {
         expired
     }
 
-    /// Java: `doChannelCloseEvent(String remoteAddr, Channel)`（131-137 行）：
-    /// 移除并返回其地址（`Some` = 曾存在；`remoteAddr` 仅供调用方日志——见包注记）。
+    /// Java: `doChannelCloseEvent(String remoteAddr, Channel)`（`FilterServerManager`
+    /// 关停序列对 FilterServerManager 的 `filterServerTable` 清理段；此处以移除
+    /// 返回其地址）：移除并返回其地址（`Some` = 曾存在；`remoteAddr` 仅供
+    /// 调用方日志——见包注记）。
     pub fn do_channel_close_event(
         &self,
         _remote_addr: &str,
@@ -172,7 +177,7 @@ impl FilterServerManager {
             .map(|info| info.filter_server_addr)
     }
 
-    /// Java: `buildNewFilterServerList()`（139-147 行）。
+    /// Java: `buildNewFilterServerList()`（137-145 行）。
     pub fn build_new_filter_server_list(&self) -> Vec<String> {
         self.table_lock()
             .values()
@@ -186,14 +191,15 @@ impl FilterServerManager {
     }
 }
 
-/// Java: `splitShellString`（`FilterServerUtil.java:38-40`；`split(" ")`
+/// Java: `splitShellString`（`FilterServerUtil.java:39-41`；`split(" ")`
 /// 空段保留——`str::split(' ')` 语义一致，已注）。
 pub fn split_shell_string(shell_string: &str) -> Vec<String> {
     shell_string.split(' ').map(str::to_string).collect()
 }
 
-/// Java: `callShell(String, InternalLogger)`（22-36 行）：切分 → `exec` →
-/// `waitFor`（退出码忽略）→ `destroy`（等待后即释，此处以 RAII 替代）。
+/// Java: `callShell(String, InternalLogger)`（`FilterServerUtil.java:24-37`）：
+/// 切分 → `exec` → `waitFor`（退出码忽略）→ `destroy`（等待后即释，
+/// 此处以 RAII 替代）。
 /// 成功 spawn+等待即 `Ok(status)`；`log.info/error` 两行由调用方按
 /// `Ok/Err` 记录（消息模板见包注记：`"CallShell: <{}> OK"` /
 /// `"CallShell: readLine IOException, {}"`）。

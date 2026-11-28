@@ -175,15 +175,15 @@ pub struct RunningFlags {
 }
 
 impl RunningFlags {
-    /// Java: RunningFlags.java:27-31（NOT_READABLE_BIT = 1）
+    /// Java: RunningFlags.java:21（NOT_READABLE_BIT = 1）
     pub const NOT_READABLE_BIT: i32 = 1;
-    /// Java: RunningFlags.java:29（NOT_WRITEABLE_BIT = 1 << 1）
+    /// Java: RunningFlags.java:23（NOT_WRITEABLE_BIT = 1 << 1）
     pub const NOT_WRITEABLE_BIT: i32 = 1 << 1;
-    /// Java: RunningFlags.java:31（WRITE_LOGICS_QUEUE_ERROR_BIT = 1 << 2）
+    /// Java: RunningFlags.java:25（WRITE_LOGICS_QUEUE_ERROR_BIT = 1 << 2）
     pub const WRITE_LOGICS_QUEUE_ERROR_BIT: i32 = 1 << 2;
-    /// Java: RunningFlags.java:33（WRITE_INDEX_FILE_ERROR_BIT = 1 << 3）
+    /// Java: RunningFlags.java:27（WRITE_INDEX_FILE_ERROR_BIT = 1 << 3）
     pub const WRITE_INDEX_FILE_ERROR_BIT: i32 = 1 << 3;
-    /// Java: RunningFlags.java:35（DISK_FULL_BIT = 1 << 4）
+    /// Java: RunningFlags.java:29（DISK_FULL_BIT = 1 << 4）
     pub const DISK_FULL_BIT: i32 = 1 << 4;
 
     pub fn new() -> Self {
@@ -194,7 +194,7 @@ impl RunningFlags {
         self.flag_bits.load(Ordering::SeqCst)
     }
 
-    /// Java: getAndMakeReadable（59-64 行）
+    /// Java: getAndMakeReadable（41-46 行）
     pub fn get_and_make_readable(&self) -> bool {
         let result = self.is_readable();
         if !result {
@@ -203,12 +203,12 @@ impl RunningFlags {
         result
     }
 
-    /// Java: isReadable（66-72 行）
+    /// Java: isReadable（48-54 行）
     pub fn is_readable(&self) -> bool {
         (self.get_flag_bits() & Self::NOT_READABLE_BIT) == 0
     }
 
-    /// Java: getAndMakeNotReadable（74-80 行）
+    /// Java: getAndMakeNotReadable（56-62 行）
     pub fn get_and_make_not_readable(&self) -> bool {
         let result = self.is_readable();
         if result {
@@ -217,7 +217,7 @@ impl RunningFlags {
         result
     }
 
-    /// Java: getAndMakeWriteable（82-88 行）
+    /// Java: getAndMakeWriteable（64-70 行）
     pub fn get_and_make_writeable(&self) -> bool {
         let result = self.is_writeable();
         if !result {
@@ -226,7 +226,7 @@ impl RunningFlags {
         result
     }
 
-    /// Java: isWriteable（90-96 行）
+    /// Java: isWriteable（72-78 行）
     pub fn is_writeable(&self) -> bool {
         (self.get_flag_bits()
             & (Self::NOT_WRITEABLE_BIT
@@ -236,7 +236,7 @@ impl RunningFlags {
             == 0
     }
 
-    /// Java: isCQWriteable（99-105 行）—— 仅忽略 DISK_FULL（CQ 照写）。
+    /// Java: isCQWriteable（81-87 行）—— 仅忽略 DISK_FULL（CQ 照写）。
     pub fn is_cq_writeable(&self) -> bool {
         (self.get_flag_bits()
             & (Self::NOT_WRITEABLE_BIT
@@ -245,7 +245,7 @@ impl RunningFlags {
             == 0
     }
 
-    /// Java: getAndMakeNotWriteable（107-113 行）
+    /// Java: getAndMakeNotWriteable（89-95 行）
     pub fn get_and_make_not_writeable(&self) -> bool {
         let result = self.is_writeable();
         if result {
@@ -254,7 +254,7 @@ impl RunningFlags {
         result
     }
 
-    /// Java: makeLogicsQueueError（115-117 行）
+    /// Java: makeLogicsQueueError（97-99 行）
     pub fn make_logics_queue_error(&self) {
         self.flag_bits.fetch_or(Self::WRITE_LOGICS_QUEUE_ERROR_BIT, Ordering::SeqCst);
     }
@@ -264,14 +264,14 @@ impl RunningFlags {
         self.flag_bits.fetch_or(Self::WRITE_INDEX_FILE_ERROR_BIT, Ordering::SeqCst);
     }
 
-    /// Java: getAndMakeDiskFull（127-131 行）
+    /// Java: getAndMakeDiskFull（109-113 行）
     pub fn get_and_make_disk_full(&self) -> bool {
         let result = (self.get_flag_bits() & Self::DISK_FULL_BIT) != Self::DISK_FULL_BIT;
         self.flag_bits.fetch_or(Self::DISK_FULL_BIT, Ordering::SeqCst);
         result
     }
 
-    /// Java: getAndMakeDiskOK（133-137 行）
+    /// Java: getAndMakeDiskOK（115-119 行）
     pub fn get_and_make_disk_ok(&self) -> bool {
         let result = (self.get_flag_bits() & Self::DISK_FULL_BIT) != Self::DISK_FULL_BIT;
         self.flag_bits.fetch_and(!Self::DISK_FULL_BIT, Ordering::SeqCst);

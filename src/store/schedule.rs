@@ -321,14 +321,14 @@ impl ScheduleMessageService {
     }
 
     /// Java: `StorePathConfigHelper#getDelayOffsetStorePath(root)` ——
-    /// `<root>/config/delayOffset.json`（StorePathConfigHelper.java:52-54 行）。
+    /// `<root>/config/delayOffset.json`（StorePathConfigHelper.java:47-49 行）。
     pub fn delay_offset_path(&self) -> PathBuf {
         self.store_path_root_dir
             .join("config")
             .join("delayOffset.json")
     }
 
-    /// Java: `ScheduleMessageService#encode(prettyFormat)`（222-226 行）——
+    /// Java: `ScheduleMessageService#encode(prettyFormat)`（226-230 行）——
     /// `DelayOffsetSerializeWrapper{offsetTable}` 的 JSON（`{"offsetTable":{"1":100}}`，
     /// 整型键按 JSON 对象键写成字符串；prettyFormat 只影响空白，本版恒紧凑，
     /// 线格式与 `toJson(false)` 一致）。级别按升序写出（确定性）。
@@ -360,7 +360,7 @@ impl ScheduleMessageService {
         }
     }
 
-    /// Java: `ConfigManager#persist`（ConfigManager.java:68-77 行）——
+    /// Java: `ConfigManager#persist`（ConfigManager.java:70-80 行）——
     /// `encode(true)` 写主文件（只写主文件，不写 .bak）。
     /// root 未装配（单测直构）→ 跳过，返回 false（Java 无此分支，std-only 护栏）。
     pub fn persist(&self) -> bool {

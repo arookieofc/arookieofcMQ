@@ -660,7 +660,7 @@ pub fn cal_msg_length(sys_flag: i32, body_len: usize, topic_len: usize, props_le
 ///
 /// Java 有两个重载：`checkMessageAndReturnSize(byteBuffer, checkCRC)` 调
 /// `checkMessageAndReturnSize(byteBuffer, checkCRC, true)`（CommitLog.java:266-268）——
-/// `readBody=false` 时跳过 body（`position += bodyLen`，Java 342-344 行）且不校验 CRC。
+/// `readBody=false` 时跳过 body（`position += bodyLen`，Java 335-336 行）且不校验 CRC。
 /// recover 两处调用点（`recoverNormally` Java:205、`recoverAbnormally` Java:464）
 /// 均传 `MessageStoreConfig#isCheckCRCOnRecover`（默认 true，MessageStoreConfig.java:93）。
 /// 回填 tagsCode/延迟投递时间戳进 DispatchRequest 由调用方（dispatch 侧）按既有逻辑处理。
@@ -1336,6 +1336,16 @@ impl CommitLog {
             }
             if topic.encode_utf16().count() > i8::MAX as usize {
                 return PutMessageResult::failed(PutMessageStatus::MessageIllegal);
+            }
+            // Java: `MessageExtEncoder#encode`（CommitLog.java:1513-1521）第二道门
+            // —— propertiesData **UTF-8 字节数** > Short.MAX_VALUE →
+            // PROPERTIES_SIZE_EXCEEDED，`asyncPutMessage` :636-639 直接返回
+            //（**不经** 681-684 行 MESSAGE_ILLEGAL 映射——该映射仅作用于
+            // appendMessage 结果）。UTF-16 门放行而字节门超限（如 11000 个
+            // CJK = 11000 单元 / 33003 字节）时 Java 回本码；缺此门会在
+            // `putShort(propertiesLength)` 处截断回绕损坏帧。
+            if inner.bytes_props.len() > i16::MAX as usize {
+                return PutMessageResult::failed(PutMessageStatus::PropertiesSizeExceeded);
             }
         }
         let encoded_probe = MessageDecoder::encode(inner);
@@ -2156,6 +2166,61 @@ mod tests {
         assert_eq!(
             cl.put_message(&mut m).status,
             PutMessageStatus::MessageIllegal
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java `MessageExtEncoder#encode`（CommitLog.java:1513-1521）第二道门按
+    /// **UTF-8 字节**判（`propertiesData.length > Short.MAX_VALUE` →
+    /// PROPERTIES_SIZE_EXCEEDED，`asyncPutMessage` :636-639 直接返回、不经
+    /// 681-684 行 MESSAGE_ILLEGAL 映射）。UTF-16 门放行而字节门超限的
+    /// 分界样本：11000 个 CJK 字符 = 11000 UTF-16 单元（≤32767 放行）
+    /// = 33000 UTF-8 字节（>32767 → 本码 PROPERTIES_SIZE_EXCEEDED）。
+    /// 缺此门时 `putShort(propertiesLength)` 截断回绕损坏帧。
+    #[test]
+    fn cjk_props_over_byte_limit_return_properties_size_exceeded() {
+        let (cl, dir) = commit_log("props_byte_gate");
+        let mut m = inner_msg("T", 0, b"x");
+        m.message_ext
+            .message
+            .properties
+            .insert("k".to_string(), "中".repeat(11000));
+        m.bytes_props =
+            crate::common::message::encode_properties(&m.message_ext.message.properties);
+        assert_eq!(
+            m.bytes_props.len() > i16::MAX as usize,
+            true,
+            "样本须超字节门"
+        );
+        assert_eq!(
+            cl.put_message(&mut m).status,
+            PutMessageStatus::PropertiesSizeExceeded
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 字节门内（32767 B 下限样本：10900 个 CJK = 10900 单元 / 32700 字节）
+    /// → 正常落盘 Ok（两道门均放行）。映射文件给足 64K 装下 ~33K 消息。
+    #[test]
+    fn cjk_props_within_byte_limit_put_ok() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_cl_props_byte_ok");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let cl = CommitLog::new(config);
+        let mut m = inner_msg("T", 0, b"x");
+        m.message_ext
+            .message
+            .properties
+            .insert("k".to_string(), "中".repeat(10900));
+        m.bytes_props =
+            crate::common::message::encode_properties(&m.message_ext.message.properties);
+        assert_eq!(
+            cl.put_message(&mut m).status,
+            PutMessageStatus::Ok
         );
         let _ = std::fs::remove_dir_all(dir);
     }
