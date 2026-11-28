@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arookieofcMQ::broker::admin_processor::{
-    handle_get_consumer_status, handle_reset_offset,
+    handle_get_consumer_status, handle_reset_offset, handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::client_manager::{
@@ -250,6 +250,12 @@ fn main() {
         broker.register_processor(
             RequestCode::InvokeBrokerToGetConsumerStatus,
             Arc::new(move |req| handle_get_consumer_status(&ac223, &*ad223, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :220 行）315 →
+        // ViewBrokerStatsData：getStatsItem 三桶快照 encode 成 body。
+        broker.register_processor(
+            RequestCode::ViewBrokerStatsData,
+            Arc::new(move |req| handle_view_broker_stats_data(req)),
         );
     }
     let br = broker.clone();

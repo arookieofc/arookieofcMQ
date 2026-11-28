@@ -2,9 +2,10 @@
 //! `org.apache.rocketmq.broker.processor.AdminBrokerProcessor` 的 222/223 分支
 //!（`rocketmq-all-4.9.2` tag 原文）。
 //!
-//! - 分发（`AdminBrokerProcessor.java:196-199`，4.9.2 tag）：
+//! - 分发（`AdminBrokerProcessor.java:196-224`，4.9.2 tag）：
 //!   `INVOKE_BROKER_TO_RESET_OFFSET`(222) → `resetOffset`，
-//!   `INVOKE_BROKER_TO_GET_CONSUMER_STATUS`(223) → `getConsumerStatus`。
+//!   `INVOKE_BROKER_TO_GET_CONSUMER_STATUS`(223) → `getConsumerStatus`，
+//!   `VIEW_BROKER_STATS_DATA`(315) → `ViewBrokerStatsData`（Java :220 行）。
 //! - code 222 → `resetOffset`（`AdminBrokerProcessor.java:998-1013`，4.9.2 tag）：
 //!   `ResetOffsetRequestHeader` 解码 →
 //!   `log.info("[reset-offset] reset offset started by {}...")` → `language == CPP` 定
@@ -13,6 +14,17 @@
 //! - code 223 → `getConsumerStatus`（`AdminBrokerProcessor.java:1016-1025`，4.9.2 tag）：
 //!   `GetConsumerStatusRequestHeader` 解码 → `Broker2Client#getConsumeStatus` 直转聚合
 //!   （`Broker2Client.java:230-298`）。
+//! - code 315 → `ViewBrokerStatsData`（`AdminBrokerProcessor.java:1260-1305`，4.9.2 tag）：
+//!   `ViewBrokerStatsDataRequestHeader` 解码（:1262-1263）→
+//!   `getBrokerStatsManager().getStatsItem(statsName, statsKey)`（:1267）；
+//!   缺表 → `SYSTEM_ERROR` + `String.format("The stats <%s> <%s> not exist", …)`
+//!   （:1268-1272）；命中 → minute/hour/day 三 `StatsSnapshot` 拷 `sum/tps/avgpt`
+//!   进 `BrokerStatsData`（:1275-1300）→ `response.setBody(encode())`（:1301）
+//!   → `SUCCESS` + remark null（:1302-1303）。线字节（fastjson 1.2.83）：
+//!   字段字母序 `statsDay/statsHour/statsMinute`，`BrokerStatsItem` 三字段字母序
+//!   `avgpt/sum/tps`；double 走 `RyuDouble`（整数值带 `.0` 尾巴：0 → `"0.0"`、
+//!   1 → `"1.0"`；NaN/Infinity 写 `null` —— tps/avgpt 除法在快照面已守卫，
+//!   不可达；值域 [1e-3,1e7) 外 Java 走科学计数，本统计域不可达，见编码器注）。
 //!
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
@@ -23,6 +35,9 @@
 //! `response.opaque = cmd.opaque`，此处显式入参不断言）。
 
 use crate::broker::broker2client::{Broker2Client, BrokerClientDeps, CheckSender};
+use crate::broker::processor::with_broker_stats_manager;
+use crate::common::protocol_header::ViewBrokerStatsDataRequestHeader;
+use crate::common::stats::StatsSnapshot;
 use crate::remoting::command::{
     CommandCustomHeader, LanguageCode, RemotingCommand, ResponseCode,
 };
@@ -230,6 +245,148 @@ pub fn handle_get_consumer_status<S: CheckSender>(
         header.client_addr.as_deref(),
         request.opaque,
     )
+}
+
+// ---------------------------------------------------------------------------
+// 315 VIEW_BROKER_STATS_DATA —— 对齐 `AdminBrokerProcessor#ViewBrokerStatsData`
+// ---------------------------------------------------------------------------
+
+/// Java: `BrokerStatsData.encode()`（`RemotingSerializable.encode` → fastjson
+/// 1.2.83 紧凑串）的三项传输快照（对位 `tools::admin::BrokerStatsItem` 三字段
+/// `sum/tps/avgpt`；broker 侧不 import `crate::tools`，独立同形 —— Java 两类
+/// 本就分体：`common.stats.StatsSnapshot` 计算面 vs `protocol.body.BrokerStatsItem`
+/// 传输面，见 [[wave-stats-learnings]] 3）。
+struct TransportStatsItem {
+    /// Java: `sum`（long）。
+    sum: i64,
+    /// Java: `tps`（double）。
+    tps: f64,
+    /// Java: `avgpt`（double）。
+    avgpt: f64,
+}
+
+/// `StatsSnapshot`（4 字段计算面，含 `times`）→ `BrokerStatsItem`（3 字段传输面）
+/// —— Java :1275-1300 行逐项 `it.setSum(ss.getSum()); it.setTps(ss.getTps());
+/// it.setAvgpt(ss.getAvgpt());`（`times` 不出计算面，丢弃）。
+fn transport_item(ss: StatsSnapshot) -> TransportStatsItem {
+    TransportStatsItem {
+        sum: ss.sum,
+        tps: ss.tps,
+        avgpt: ss.avgpt,
+    }
+}
+
+/// fastjson 1.2.83 double 渲染（`SerializeWriter.writeDouble(value, true)` →
+/// `RyuDouble.toString`，`util/RyuDouble.java:74-573`）。
+///
+/// - `NaN`/`Infinity` → fastjson 先判写 `"null"`（`SerializeWriter.writeDouble`
+///   非有限直写 `null`；本编码器 tps/avgpt 除法快照面已守卫，不可达，守卫式落地）；
+/// - `0.0` → `"0.0"`、`-0.0` → `"-0.0"`（`RyuDouble:113-123` bits==0 专判）；
+/// - 十进指数 `exp` ∈ [-3, 7)（值域 [1e-3, 1e7)）→ plain 分支（`:537-545`
+///   "Otherwise follow the Java spec"）：整数值补 `".0"`（`0 → "0.0"`、
+///   `3600 → "3600.0"`），非整数最短往返小数 —— Rust `{:?}` 与之同形
+///   （同为最短往返 + 恒带小数点）；**可达域**：day 桶 span 3600s、sum=1 →
+///   tps ≈ 2.78e-4 恰在域内，plain 分支是主路径而非边角；
+/// - `exp` ∈ 之外 → scientific 分支（`:507-535`）：`d.dddE±x`，单数字尾数
+///   补 `".0"`（`1e7 → "1.0E7"`、`1e-4 → "1.0E-4"`，指数至多三位无前导零）
+///   —— Rust `{:e}` 同为最短数字科学计数，补 `.0`/换 `'E'` 两处对齐。
+fn fmt_f64(v: f64) -> String {
+    if v.is_nan() || v.is_infinite() {
+        return "null".to_string();
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        };
+    }
+    // Rust `{:e}` = 最短往返数字的科学计数 `"d.ddde±x"`，指数与 Ryu `exp`
+    // 同源（十进科学指数）；单数字时无小数点（`"1e7"`）。
+    let sci = format!("{:e}", v);
+    let (mantissa, exp) = sci.split_once('e').expect("f64 {:e} 恒含 e");
+    let exp: i32 = exp.parse().expect("f64 {:e} 指数恒为整数");
+    if (-3..7).contains(&exp) {
+        // plain 值域：Rust `{:?}` 与 Java plain 分支同形。
+        format!("{:?}", v)
+    } else {
+        // scientific 值域：单数字尾数补 `.0`（Java `olength==1` 补 '0'），
+        // 分隔符 'e' → 'E'；指数原样（Rust 与 Java 均无前导零）。
+        let mantissa = if mantissa.contains('.') {
+            mantissa.to_string()
+        } else {
+            format!("{}.0", mantissa)
+        };
+        format!("{}E{}", mantissa, exp)
+    }
+}
+
+/// Java: `ViewBrokerStatsData`（4.9.2 tag `AdminBrokerProcessor.java:1260-1305`）。
+///
+/// - :1262-1263 行：header 解码（`ViewBrokerStatsDataRequestHeader`，common
+///   已建模，`statsName`/`statsKey` 缺 → `Err("statsName is null")` 形）
+///   → 失败 `SYSTEM_ERROR`（decode 抛异常同归）；
+/// - :1267 行：`messageStore.getBrokerStatsManager().getStatsItem(...)`；
+/// - :1268-1272 行：`null == statsItem` → `SYSTEM_ERROR` +
+///   `String.format("The stats <%s> <%s> not exist", statsName, statsKey)`；
+/// - :1275-1300 行：minute/hour/day 三快照拷 `sum/tps/avgpt`；
+/// - :1301-1303 行：`setBody(encode())` + `SUCCESS` + `setRemark(null)`。
+pub fn handle_view_broker_stats_data(request: &RemotingCommand) -> RemotingCommand {
+    let header = match ViewBrokerStatsDataRequestHeader::from_ext_fields(request) {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    let item = with_broker_stats_manager(|m| m.get_stats_item(&header.stats_name, &header.stats_key));
+    let Some(item) = item else {
+        // Java :1268-1272 行。
+        let mut resp =
+            RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        resp.remark = Some(format!(
+            "The stats <{}> <{}> not exist",
+            header.stats_name, header.stats_key
+        ));
+        return resp;
+    };
+    // Java :1275-1300 行：三快照拷 sum/tps/avgpt。
+    let minute = transport_item(item.get_stats_data_in_minute());
+    let hour = transport_item(item.get_stats_data_in_hour());
+    let day = transport_item(item.get_stats_data_in_day());
+    // Java :1301-1303 行：`setBody(brokerStatsData.encode())` + SUCCESS + remark null。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.body = Some(encode_broker_stats_data(minute, hour, day));
+    resp
+}
+
+/// Java: `BrokerStatsData.encode()`（`RemotingSerializable.encode` → fastjson
+/// 1.2.83 紧凑串）。字段字母序 `statsDay/statsHour/statsMinute`（fastjson
+/// 按 ASCII 排序，见仓内 wire 约定）；`BrokerStatsItem` 三字段字母序
+/// `avgpt/sum/tps`；`sum` 为 long 直写，`tps`/`avgpt` 为 double 走
+/// [`fmt_f64`]。空/零值例：`{"statsDay":{"avgpt":0.0,"sum":0,"tps":0.0},...}`。
+fn encode_broker_stats_data(
+    minute: TransportStatsItem,
+    hour: TransportStatsItem,
+    day: TransportStatsItem,
+) -> Vec<u8> {
+    let item = |it: &TransportStatsItem| {
+        format!(
+            "{{\"avgpt\":{},\"sum\":{},\"tps\":{}}}",
+            fmt_f64(it.avgpt),
+            it.sum,
+            fmt_f64(it.tps)
+        )
+    };
+    format!(
+        "{{\"statsDay\":{},\"statsHour\":{},\"statsMinute\":{}}}",
+        item(&day),
+        item(&hour),
+        item(&minute)
+    )
+    .into_bytes()
 }
 
 #[cfg(test)]
@@ -603,5 +760,113 @@ mod tests {
         let resp = handle_reset_offset(&client, &deps, &req);
         assert_eq!(resp.code, RC::SystemError as i32);
         assert_eq!(resp.opaque, 57);
+    }
+
+    // --- 315 VIEW_BROKER_STATS_DATA（AdminBrokerProcessor.java:1260-1305 行） ---
+
+    use crate::store::broker_stats::{GROUP_GET_NUMS, TOPIC_PUT_NUMS};
+
+    /// `ViewBrokerStatsDataRequestHeader` 的 ext 形请求构造器。
+    fn stats_request(stats_name: &str, stats_key: &str, opaque: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::ViewBrokerStatsData);
+        req.set_ext_field("statsName", stats_name);
+        req.set_ext_field("statsKey", stats_key);
+        req.opaque = opaque;
+        req
+    }
+
+    #[test]
+    fn view_stats_missing_item_remarks_not_exist() {
+        let req = stats_request("NO_SUCH_SET", "k", 71);
+        let resp = handle_view_broker_stats_data(&req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 71);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The stats <NO_SUCH_SET> <k> not exist")
+        );
+        assert!(resp.body.is_none());
+    }
+
+    #[test]
+    fn view_stats_header_decode_error_keeps_opaque() {
+        let mut req = RemotingCommand::create_request(RequestCode::ViewBrokerStatsData);
+        req.set_ext_field("statsName", "ONLY_NAME");
+        req.opaque = 72;
+        let resp = handle_view_broker_stats_data(&req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 72);
+        assert_eq!(resp.remark.as_deref(), Some("statsKey is null"));
+    }
+
+    #[test]
+    fn view_stats_wire_shape_and_values() {
+        // 借 processor.rs 串行锁保护全局统计管理器（跨模块写同一静态；
+        // 复位同时换新管理器，测试间互不串数）。
+        let _serial = crate::broker::processor::test_serial_guard_for_test();
+        crate::broker::processor::reset_state_for_cross_module_test();
+        // 播种：TOPIC_PUT_NUMS("SeedT") = 3 条 / 300 字节；GROUP_GET_NUMS
+        // ("SeedT@SeedG") = 2 条 / 20 字节；GROUP_GET_LATENCY("0@SeedT@SeedG") rt。
+        with_broker_stats_manager(|m| {
+            m.inc_topic_put_nums_n("SeedT", 3, 1);
+            m.inc_topic_put_size("SeedT", 300);
+            m.inc_group_get_nums("SeedG", "SeedT", 2);
+            m.inc_group_get_size("SeedG", "SeedT", 20);
+            m.inc_group_get_latency("SeedG", "SeedT", 0, 7);
+        });
+        // 调用方驱动采样（wave-stats 教训：不 tick 则快照 sum 恒 0）。
+        with_broker_stats_manager(|m| m.sampling_tick_all_for_test());
+        // minute 桶 sum：播种 (0,0) 基线后首个 tick 即累计快照，sum = 全量值。
+        let resp = handle_view_broker_stats_data(&stats_request(TOPIC_PUT_NUMS, "SeedT", 73));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 73);
+        assert!(resp.remark.is_none());
+        let wire = String::from_utf8(resp.body.clone().unwrap()).unwrap();
+        // 线形态：字段字母序三桶，item 内 avgpt/sum/tps；double 整值带 .0。
+        assert!(
+            wire.starts_with("{\"statsDay\":{\"avgpt\":"),
+            "unexpected wire: {}",
+            wire
+        );
+        assert!(wire.contains("\"statsDay\":{\"avgpt\":3.0,\"sum\":3,\"tps\":"), "wire={}", wire);
+        assert!(wire.contains("\"statsMinute\":{\"avgpt\":3.0,\"sum\":3,\"tps\":"), "wire={}", wire);
+        // tps：minute span 10s、hour span 600s、day span 3600s → 3/10、3/600、3/3600。
+        let day_tps = 3.0 / 3600.0;
+        assert!(
+            wire.contains(&format!("\"statsDay\":{{\"avgpt\":3.0,\"sum\":3,\"tps\":{}", fmt_f64(day_tps))),
+            "wire={}",
+            wire
+        );
+
+        // GROUP_GET_NUMS 键 topic@group（含 `@` 分隔，直读第二表项）。
+        let resp2 = handle_view_broker_stats_data(&stats_request(GROUP_GET_NUMS, "SeedT@SeedG", 74));
+        assert_eq!(resp2.code, RC::Success as i32);
+        let wire2 = String::from_utf8(resp2.body.unwrap()).unwrap();
+        assert!(
+            wire2.contains("\"statsMinute\":{\"avgpt\":2.0,\"sum\":2,\"tps\":"),
+            "wire2={}",
+            wire2
+        );
+    }
+
+    /// fmt_f64 单元：plain 值域整值 `.0` 尾巴、科学计数域 E 形与单数字补 `.0`、
+    /// 非有限 → `null`、`-0.0`。
+    #[test]
+    fn fmt_f64_matches_fastjson_ryu() {
+        assert_eq!(fmt_f64(0.0), "0.0");
+        assert_eq!(fmt_f64(-0.0), "-0.0");
+        assert_eq!(fmt_f64(25.0), "25.0");
+        assert_eq!(fmt_f64(3600.0), "3600.0");
+        assert_eq!(fmt_f64(0.5), "0.5");
+        assert_eq!(fmt_f64(3.0 / 3600.0), "8.333333333333334E-4");
+        assert_eq!(fmt_f64(1e7), "1.0E7");
+        assert_eq!(fmt_f64(2.5e-4), "2.5E-4");
+        assert_eq!(fmt_f64(1.0 / 0.0), "null");
+        assert_eq!(fmt_f64(-1.0 / 0.0), "null");
+        assert_eq!(fmt_f64(0.0 / 0.0), "null");
+        // plain 边界：1e-3 与 9999999.0 走小数，1e-4/1e7 走科学计数。
+        assert_eq!(fmt_f64(1e-3), "0.001");
+        assert_eq!(fmt_f64(1e-4), "1.0E-4");
+        assert_eq!(fmt_f64(9999999.0), "9999999.0");
     }
 }
