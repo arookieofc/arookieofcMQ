@@ -240,7 +240,10 @@ impl LocalMessageCache {
             if let Some(mut req) = q.pop_front() {
                 drop(q);
                 self.not_full.notify_one();
-                req.set_start_consume_time_millis(now_millis());
+                let now = now_millis();
+                req.set_start_consume_time_millis(now);
+                req.message_ext_mut()
+                    .set_consume_start_timestamp(&now.to_string());
                 let ext = req.message_ext().clone();
                 self.consumed
                     .lock()
@@ -928,6 +931,44 @@ mod tests {
         cache.ack("M_ACK_1");
         assert_eq!(cache.consumed_len(), 0);
         cache.ack("MISSING");
+    }
+
+    #[test]
+    fn d6_cache_poll_stamps_consume_start_timestamp() {
+        // `LocalMessageCache.java:105-118`（`:110-111` 置消费起始戳）：
+        // 命中时同一毫秒串同时落 `startConsumeTimeMillis` 与返回 ext 的
+        // `CONSUME_START_TIME` 属性。
+        let broker = test_broker(1);
+        let pull = running_pull_consumer("G_CACHE_STAMP", &broker);
+        let cache = LocalMessageCache::new(pull, ClientConfig::new());
+        let mq = MessageQueue {
+            topic: "T_CACHE_STAMP".to_string(),
+            broker_name: IN_PROCESS_BROKER_NAME.to_string(),
+            queue_id: 0,
+        };
+        let pq = cache.process_queue_for(&mq);
+        let ext = test_message_ext("T_CACHE_STAMP", "M_STAMP_1", 0, b"stamp");
+        pq.put_message(vec![ext.clone()]);
+        cache.submit_consume_request(ConsumeRequest::new(ext, mq.clone(), Arc::clone(&pq)));
+        let got = cache.poll_with_timeout(1000).expect("polled");
+        let msg_id = got.msg_id.clone();
+        let stamped = got
+            .get_consume_start_timestamp()
+            .cloned()
+            .expect("consume start timestamp stamped");
+        {
+            let consumed = cache.consumed.lock().unwrap();
+            let req = consumed.get(&msg_id).expect("consumed entry");
+            assert_eq!(req.start_consume_time_millis().to_string(), stamped);
+            assert_eq!(
+                req.message_ext()
+                    .get_consume_start_timestamp()
+                    .map(String::as_str),
+                Some(stamped.as_str())
+            );
+        }
+        cache.ack(&msg_id);
+        assert_eq!(cache.consumed_len(), 0);
     }
 
     #[test]

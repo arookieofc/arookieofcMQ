@@ -12,6 +12,8 @@
 //! `ToStringBuilder.reflectionToString`（`BytesMessageImpl.java:92-94`）→ 手写
 //! 字段拼接；`ConsumeRequest` 的 `ProcessQueue` 以 `Arc` 持有（多回调共享）；
 //! `MessageExt/MessageQueue` 复用本树 `common`/`client` 类型（同对象，无转换层）。
+//! `ConsumeRequest::message_ext_mut` 显式建模 Java `getMessageExt`
+//! 返回引用天然可写（`LocalMessageCache.poll` 置消费起始戳需写穿透）。
 
 use std::sync::Arc;
 
@@ -195,6 +197,12 @@ impl ConsumeRequest {
     /// Java: `getMessageExt`。
     pub fn message_ext(&self) -> &MessageExt {
         &self.message_ext
+    }
+
+    /// Java `getMessageExt` 返回引用天然可写 → 此处显式建模可变面
+    /// （`LocalMessageCache.poll:110-111` 置消费起始戳用）。
+    pub fn message_ext_mut(&mut self) -> &mut MessageExt {
+        &mut self.message_ext
     }
 
     /// Java: `getMessageQueue`。
