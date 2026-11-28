@@ -661,6 +661,18 @@ impl BrokerStatsManager {
             .map(|set| set.get_stats_data_in_day(stats_key))
             .unwrap_or_default()
     }
+
+    /// 测试专用：对全部表项驱动一轮采样 tick（`stats_table` 私有，
+    /// 跨模块测试无法直读；无 executor 约定下快照断言必须先驱动采样，
+    /// 见仓内 `common/stats.rs` 调用方驱动约定）。
+    #[cfg(test)]
+    pub fn sampling_tick_all_for_test(&self) {
+        for set in self.stats_table.lock().unwrap().values() {
+            set.sampling_tick_seconds();
+            set.sampling_tick_minutes();
+            set.sampling_tick_hour();
+        }
+    }
 }
 
 /// Java: `BrokerStatsManager.java:197-203` `buildStatsKey`（自由函数，供

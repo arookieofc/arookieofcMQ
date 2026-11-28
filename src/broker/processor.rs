@@ -42,6 +42,7 @@ use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 use crate::store::commit_log::{MessageExtBatch, PutMessageResult, PutMessageStatus};
 use crate::store::default_message_store::{DefaultMessageStore, GetMessageStatus, MessageFilter};
 use crate::store::transaction::{EndTransactionRequestHeader, TransactionalMessageService};
+use crate::store::BrokerStatsManager;
 
 /// broker 的处理器集合持有的共享存储（Java: BrokerController 字段注入 processor）
 pub struct BrokerRequestContext {
@@ -185,6 +186,25 @@ static REPLY_PUSH_HOOK: Mutex<Option<Arc<dyn Fn(RemotingCommand) + Send + Sync>>
 /// 进程启动时注册一次常驻钩子。
 pub fn set_reply_push_hook(hook: Option<Arc<dyn Fn(RemotingCommand) + Send + Sync>>) {
     *REPLY_PUSH_HOOK.lock().unwrap() = hook;
+}
+
+/// broker 统计管理器 —— Java `BrokerController` 持有的
+/// `brokerStatsManager`（BrokerController.java:663-666 行
+/// `new BrokerStatsManager(brokerConfig.getBrokerClusterName())`，
+/// 注入 SendMessageProcessor / PullMessageProcessor / AdminBrokerProcessor
+/// 的 send/pull/view 统计面）。本文件无 BrokerController（见 deviations），
+/// 按仓内 REPLY_PUSH_HOOK 同款 file-level static stand-in：
+/// `Mutex<Option<BrokerStatsManager>>`（None = 未初始化，`with_broker_stats_manager`
+/// 惰性建 `BrokerStatsManager::new(BROKER_CLUSTER_NAME)`；Java 构造即武装）。
+/// 315 `viewBrokerStatsData` 处理器（admin_processor）经 pub 取用器读。
+static BROKER_STATS_MANAGER: Mutex<Option<BrokerStatsManager>> = Mutex::new(None);
+
+/// 取用全局统计管理器（Java `brokerController.getBrokerStatsManager()` 对位）：
+/// `None` 惰性建（Java 构造即武装，首次取用等价时刻）；闭包内完成 inc/读。
+/// pub 供 admin_processor 315 读面（`getStatsItem`）。
+pub fn with_broker_stats_manager<R>(f: impl FnOnce(&mut BrokerStatsManager) -> R) -> R {
+    let mut mgr = BROKER_STATS_MANAGER.lock().unwrap();
+    f(mgr.get_or_insert_with(|| BrokerStatsManager::new(BROKER_CLUSTER_NAME)))
 }
 
 /// broker 角色 —— 对齐 `MessageStoreConfig#brokerRole`
@@ -1244,6 +1264,26 @@ fn send_single_message(
         let msg_id =
             MessageDecoder::create_message_id(&SocketAddr::V4(store_host_v4()), result.wrote_offset);
         apply_put_message_result(&mut response, &result, target.queue_id, &msg_id, result.queue_offset);
+        // Java: handlePutMessageResult sendOK 块统计（:528-536 行）。prepare 路径
+        // `msg` 即改写后 msgInner（topic = RMQ_SYS_TRANS_HALF_TOPIC、queueId = 0，
+        // TransactionalMessageBridge.parseHalfMessageInner 209-210 行），SCHEDULE
+        // 守卫恒 false，恒等块三 inc 落在 half topic 上。此处以 half topic 常量
+        // 建键（Rust `async_prepare_message` 消费 inner，无法回读）。
+        if matches!(
+            result.status,
+            PutMessageStatus::Ok
+                | PutMessageStatus::FlushDiskTimeout
+                | PutMessageStatus::FlushSlaveTimeout
+                | PutMessageStatus::SlaveNotAvailable
+        ) {
+            let half_topic = crate::store::transaction::build_half_topic();
+            let (msg_num, wrote_bytes) = (result.msg_num as i64, result.wrote_bytes as i64);
+            with_broker_stats_manager(|m| {
+                m.inc_topic_put_nums_n(half_topic, msg_num, 1);
+                m.inc_topic_put_size(half_topic, wrote_bytes);
+                m.inc_broker_put_nums_n(msg_num);
+            });
+        }
         fill_mqtrace_commercial(request, &response, Some(result.wrote_bytes), &mut mqtrace);
         return (response, mqtrace);
     }
@@ -1258,6 +1298,31 @@ fn send_single_message(
     let msg_id =
         MessageDecoder::create_message_id(&SocketAddr::V4(store_host_v4()), result.wrote_offset);
     apply_put_message_result(&mut response, &result, target.queue_id, &msg_id, result.queue_offset);
+    // Java: handlePutMessageResult sendOK 块统计（:527-536 行）。`msg` 即落盘后
+    // 的 msgInner：delay 改写后 topic = SCHEDULE_TOPIC_XXXX（CommitLog 897-901 行）
+    // 时 SCHEDULE 守卫块生效，且恒等块三 inc 以改写后 topic 建键。Rust 侧
+    // `put_message(&mut inner)` 同样就地改写（见 deviations），此处读回 post-put
+    // topic/queueId 与 Java `msg.getTopic()/getQueueId()` 语义一致。
+    if matches!(
+        result.status,
+        PutMessageStatus::Ok
+            | PutMessageStatus::FlushDiskTimeout
+            | PutMessageStatus::FlushSlaveTimeout
+            | PutMessageStatus::SlaveNotAvailable
+    ) {
+        let put_topic = inner.message_ext.message.topic.clone();
+        let put_queue_id = inner.message_ext.queue_id;
+        let (msg_num, wrote_bytes) = (result.msg_num as i64, result.wrote_bytes as i64);
+        with_broker_stats_manager(|m| {
+            if put_topic == topic_validator::RMQ_SYS_SCHEDULE_TOPIC {
+                m.inc_queue_put_nums_n(&put_topic, put_queue_id, msg_num, 1);
+                m.inc_queue_put_size(&put_topic, put_queue_id, wrote_bytes);
+            }
+            m.inc_topic_put_nums_n(&put_topic, msg_num, 1);
+            m.inc_topic_put_size(&put_topic, wrote_bytes);
+            m.inc_broker_put_nums_n(msg_num);
+        });
+    }
     fill_mqtrace_commercial(request, &response, Some(result.wrote_bytes), &mut mqtrace);
     (response, mqtrace)
 }
@@ -1433,6 +1498,35 @@ fn consumer_send_msg_back(
         notify_message_arriving(ctx, &new_topic, queue_id);
     }
     if result.status == PutMessageStatus::Ok {
+        // Java: PUT_OK 分支统计（SendMessageProcessor.java:231-241 行）。
+        // backTopic = RETRY_TOPIC 属性（null 时回填已是原 topic，:193-196 行）
+        // 优先，否则 msgExt 当前 topic；SCHEDULE 守卫四 inc 以改写后
+        // msgInner 的 topic/queueId 建键（delay 改写后 = SCHEDULE_TOPIC_XXXX）。
+        let back_topic = msg_ext
+            .message
+            .properties
+            .get(message_const::PROPERTY_RETRY_TOPIC)
+            .cloned()
+            .unwrap_or_else(|| msg_ext.message.topic.clone());
+        with_broker_stats_manager(|m| {
+            if inner.message_ext.message.topic == topic_validator::RMQ_SYS_SCHEDULE_TOPIC {
+                m.inc_topic_put_nums(&inner.message_ext.message.topic);
+                m.inc_topic_put_size(
+                    &inner.message_ext.message.topic,
+                    result.wrote_bytes as i64,
+                );
+                m.inc_queue_put_nums(
+                    &inner.message_ext.message.topic,
+                    inner.message_ext.queue_id,
+                );
+                m.inc_queue_put_size(
+                    &inner.message_ext.message.topic,
+                    inner.message_ext.queue_id,
+                    result.wrote_bytes as i64,
+                );
+            }
+            m.inc_send_back_nums(&group, &back_topic);
+        });
         response.code = ResponseCode::Success as i32;
         response.remark = None;
     } else {
@@ -1589,6 +1683,24 @@ fn send_batch_message(
     let queue_offset = result.queue_offset;
     let wrote = result.wrote_bytes;
     apply_put_message_result(&mut response, &result, queue_id, &msg_id, queue_offset);
+    // Java: 批路径同经 handlePutMessageResult（handlePutMessageResultFuture
+    // :348-356 → sendOK 块 :527-536 行）；`msg` 为 MessageExtBatch，topic 恒
+    // 原样（无 delay/事务改写），SCHEDULE 守卫恒 false。send_ok 判定与
+    // apply_put_message_result 内部一致（Ok/两 FLUSH/SLAVE_NOT_AVAILABLE）。
+    if matches!(
+        result.status,
+        PutMessageStatus::Ok
+            | PutMessageStatus::FlushDiskTimeout
+            | PutMessageStatus::FlushSlaveTimeout
+            | PutMessageStatus::SlaveNotAvailable
+    ) {
+        let (msg_num, wrote_bytes) = (result.msg_num as i64, wrote as i64);
+        with_broker_stats_manager(|m| {
+            m.inc_topic_put_nums_n(&header.topic, msg_num, 1);
+            m.inc_topic_put_size(&header.topic, wrote_bytes);
+            m.inc_broker_put_nums_n(msg_num);
+        });
+    }
     fill_mqtrace_commercial(request, &response, Some(wrote), &mut mqtrace);
     // B1c：新消息到达唤醒长轮询（PullRequestHoldService#notifyMessageArriving）。
     notify_message_arriving(ctx, &header.topic, queue_id);
@@ -1722,6 +1834,8 @@ fn reset_send_state_for_test() {
     TRACE_ON.store(true, Ordering::Relaxed);
     hooks::clear_hooks_for_test();
     *REPLY_PUSH_HOOK.lock().unwrap() = None;
+    // 统计管理器整体换新（Java BrokerController 构造即建；测试间互不串数）。
+    *BROKER_STATS_MANAGER.lock().unwrap() = Some(BrokerStatsManager::new(BROKER_CLUSTER_NAME));
     // 拉取守卫任务新增态（BrokerRole / slave 读开关 / slave 纠偏检查开关）。
     BROKER_ROLE.store(BrokerRole::AsyncMaster as i32, Ordering::Relaxed);
     SLAVE_READ_ENABLE.store(false, Ordering::Relaxed);
@@ -2397,18 +2511,53 @@ fn pull_message_processor_with_suspend(
 
     // Java 371-407 行：SUCCESS + 堆内传输时 response 体为编码后消息；
     // 页缓存零拷贝（FileRegion）std-only 无实现，恒走堆内编码。
-    if resp.code == ResponseCode::Success as i32 && !result.msg_found_list.is_empty() {
-        let mut body = Vec::new();
-        for ext in &result.msg_found_list {
-            let inner = MessageExtBrokerInner {
-                message_ext: ext.clone(),
-                bytes_props: crate::common::message::encode_properties(&ext.message.properties),
-                tags_code: 0,
-                wait_store_msg_ok: true,
-            };
-            body.extend_from_slice(&crate::common::message::MessageDecoder::encode(&inner));
+    // Java 373-385 行：SUCCESS 统计（三 inc 无空列表守卫，FOUND 即计数）；
+    // 堆内传输 beginTimeMills → readGetMessageResult（fall-behind 在其内记录）
+    // → incGroupGetLatency（Java `(int)` 截断语义）。
+    if resp.code == ResponseCode::Success as i32 {
+        let store_timestamp = result
+            .msg_found_list
+            .last()
+            .map(|e| e.store_timestamp)
+            .unwrap_or(0);
+        with_broker_stats_manager(|m| {
+            m.inc_group_get_nums(consumer_group, topic, result.msg_found_list.len() as i64);
+            m.inc_group_get_size(consumer_group, topic, result.buffer_total_size as i64);
+            m.inc_broker_get_nums(result.msg_found_list.len() as i64);
+        });
+        // Java: 堆内传输分支内 `beginTimeMills = now()`（体编码前）。
+        let begin_time_millis = crate::common::message::now_millis();
+        if !result.msg_found_list.is_empty() {
+            let mut body = Vec::new();
+            for ext in &result.msg_found_list {
+                let inner = MessageExtBrokerInner {
+                    message_ext: ext.clone(),
+                    bytes_props: crate::common::message::encode_properties(&ext.message.properties),
+                    tags_code: 0,
+                    wait_store_msg_ok: true,
+                };
+                body.extend_from_slice(&crate::common::message::MessageDecoder::encode(&inner));
+            }
+            resp.body = Some(body);
         }
-        resp.body = Some(body);
+        // Java readGetMessageResult（:492-520 行）：storeTimestamp 逐 buffer 覆盖
+        //（最后一条为准；空列表保持 0）→ recordDiskFallBehindTime 在函数内、
+        // 返回前记录（:517 行）。
+        with_broker_stats_manager(|m| {
+            m.record_disk_fall_behind_time(
+                consumer_group,
+                topic,
+                queue_id,
+                crate::common::message::now_millis() - store_timestamp,
+            );
+            // Java: `(int)(now() - beginTimeMills)` → i32 截断后回 i64。
+            m.inc_group_get_latency(
+                consumer_group,
+                topic,
+                queue_id,
+                ((crate::common::message::now_millis() - begin_time_millis) as i32) as i64,
+            );
+        });
     }
 
     // Java 409-425 行：长轮询挂起（`brokerAllowSuspend && hasSuspendFlag` 且
@@ -2867,10 +3016,20 @@ fn parse_property_string(s: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// 跨模块测试入口（`mod tests` 内私有项的文件级转发）：admin_processor 315
+/// 测试共用全局统计管理器与串行锁 —— `BROKER_STATS_MANAGER` 为进程级静态，
+/// 跨模块写必须持同一把锁（`TEST_SERIAL`）。
+#[cfg(test)]
+pub(crate) use tests::{reset_state_for_cross_module_test, test_serial_guard_for_test};
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::remoting::command::RequestCode;
+    use crate::store::broker_stats::{
+        BROKER_GET_NUMS, BROKER_PUT_NUMS, GROUP_GET_LATENCY, GROUP_GET_NUMS, GROUP_GET_SIZE,
+        QUEUE_PUT_NUMS, SNDBCK_PUT_NUMS, TOPIC_PUT_NUMS,
+    };
     use crate::store::commit_log::MessageStoreConfig;
     use std::path::PathBuf;
 
@@ -2891,6 +3050,20 @@ mod tests {
             .get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 跨模块测试入口：admin_processor 315 测试共用全局统计管理器与串行锁
+    ///（`BROKER_STATS_MANAGER` 为进程级静态，跨模块写必须持同一把锁）。
+    #[cfg(test)]
+    pub(crate) fn test_serial_guard_for_test() -> std::sync::MutexGuard<'static, ()> {
+        test_serial_guard()
+    }
+
+    /// 跨模块测试入口：复位文件级全局发送态（含统计管理器整体换新），
+    /// 语义同 `ctx()` 首行，供无 store 需求的兄弟模块测试复用。
+    #[cfg(test)]
+    pub(crate) fn reset_state_for_cross_module_test() {
+        reset_send_state_for_test();
     }
 
     fn ctx(name: &str) -> (Arc<BrokerRequestContext>, PathBuf) {
@@ -3849,6 +4022,247 @@ mod tests {
             resp2.remark.as_deref(),
             Some("the topic[%RETRY%GT] sending message is forbidden")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 统计读取口（wave-stats 教训：先驱动采样，再读快照；sum = 播种 (0,0)
+    /// 基线后的累计值）。
+    fn stats_data(
+        _stats_name: &str,
+        _stats_key: &str,
+        bucket: impl FnOnce(&BrokerStatsManager) -> crate::common::stats::StatsSnapshot,
+    ) -> crate::common::stats::StatsSnapshot {
+        with_broker_stats_manager(|m| {
+            m.sampling_tick_all_for_test();
+            bucket(m)
+        })
+    }
+
+    /// Java: handlePutMessageResult sendOK 块（:527-536 行）—— 普通 send
+    /// 三 inc 以落盘 topic 建键；delay 改写后落 SCHEDULE topic/queueId=n-1
+    ///（delayLevel2QueueId），queue 守卫块生效。
+    #[test]
+    fn stats_send_plain_and_delayed_lands() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("stats_send");
+        // 普通 send：TopicPutNums("StatsT")=1、TopicPutSize=写字节、BrokerPutNums=1。
+        assert_eq!(
+            send_message_processor(&ctx, &send_request("StatsT", 0, b"plain")).code,
+            ResponseCode::Success as i32
+        );
+        let plain = stats_data(TOPIC_PUT_NUMS, "StatsT", |m| {
+            m.get_stats_data_in_minute(TOPIC_PUT_NUMS, "StatsT")
+        });
+        assert_eq!(plain.sum, 1);
+        assert!(plain.tps > 0.0);
+        assert!((plain.avgpt - 1.0).abs() < 0.001, "avgpt={}", plain.avgpt);
+
+        // delay send：post-put topic = SCHEDULE_TOPIC_XXXX、queueId=1（level 2）。
+        let mut req = send_request("StatsDelayT", 3, b"delayed");
+        req.set_ext_field("properties", "DELAY\u{0001}2");
+        assert_eq!(
+            send_message_processor(&ctx, &req).code,
+            ResponseCode::Success as i32
+        );
+        let sched = stats_data(TOPIC_PUT_NUMS, "SCHEDULE_TOPIC_XXXX", |m| {
+            m.get_stats_data_in_minute(TOPIC_PUT_NUMS, "SCHEDULE_TOPIC_XXXX")
+        });
+        assert_eq!(sched.sum, 1);
+        let q = stats_data(QUEUE_PUT_NUMS, "SCHEDULE_TOPIC_XXXX@1", |m| {
+            m.get_stats_data_in_minute(QUEUE_PUT_NUMS, "SCHEDULE_TOPIC_XXXX@1")
+        });
+        assert_eq!(q.sum, 1);
+        // 原 topic 不计（改写后建键）。
+        let orig = stats_data(TOPIC_PUT_NUMS, "StatsDelayT", |m| {
+            m.get_stats_data_in_minute(TOPIC_PUT_NUMS, "StatsDelayT")
+        });
+        assert_eq!(orig.sum, 0);
+        // BrokerPutNums：普通 1 + delay 1 = 2。
+        let broker_put = stats_data(BROKER_PUT_NUMS, "DefaultCluster", |m| {
+            m.get_stats_data_in_minute(BROKER_PUT_NUMS, "DefaultCluster")
+        });
+        assert_eq!(broker_put.sum, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// prepare 落 half topic（parseHalfMessageInner 先改写再落盘，Java :195-213）：
+    /// 统计以 RMQ_SYS_TRANS_HALF_TOPIC 建键（SCHEDULE 守卫静态 false，恒等块三 inc）。
+    #[test]
+    fn stats_prepare_lands_on_half_topic() {
+        let _serial = test_serial_guard();
+        use crate::common::message::message_sys_flag;
+        let (ctx, dir) = ctx("stats_half");
+        let mut req = send_request("StatsHalfT", 3, b"half");
+        req.set_ext_field("sysFlag", &message_sys_flag::TRANSACTION_PREPARED_TYPE.to_string());
+        req.set_ext_field("properties", "TRAN_MSG\u{1}true");
+        assert_eq!(
+            send_message_processor(&ctx, &req).code,
+            ResponseCode::Success as i32
+        );
+        let t = stats_data(TOPIC_PUT_NUMS, "RMQ_SYS_TRANS_HALF_TOPIC", |m| {
+            m.get_stats_data_in_minute(TOPIC_PUT_NUMS, "RMQ_SYS_TRANS_HALF_TOPIC")
+        });
+        assert_eq!(t.sum, 1);
+        // SCHEDULE 表项未被误计。
+        let sched = stats_data(TOPIC_PUT_NUMS, "SCHEDULE_TOPIC_XXXX", |m| {
+            m.get_stats_data_in_minute(TOPIC_PUT_NUMS, "SCHEDULE_TOPIC_XXXX")
+        });
+        assert_eq!(sched.sum, 0);
+        let broker_put = stats_data(BROKER_PUT_NUMS, "DefaultCluster", |m| {
+            m.get_stats_data_in_minute(BROKER_PUT_NUMS, "DefaultCluster")
+        });
+        assert_eq!(broker_put.sum, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 批量 send 统计（handlePutMessageResultFuture :330-358 同 sendOK 块；
+    /// `msg` 为 MessageExtBatch，topic 恒原样）：topic 键 `header.topic`、
+    /// msgNum=条数。
+    #[test]
+    fn stats_batch_counts_msg_num() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("stats_batch");
+        let mut body = encode_client_batch_item(0, b"s1", "");
+        body.extend_from_slice(&encode_client_batch_item(0, b"s2", ""));
+        body.extend_from_slice(&encode_client_batch_item(0, b"s3", ""));
+        let req = send_request_with_code(RequestCode::SendBatchMessage, "StatsBatchT", 0, &body);
+        assert_eq!(
+            send_message_processor(&ctx, &req).code,
+            ResponseCode::Success as i32
+        );
+        let t = stats_data(TOPIC_PUT_NUMS, "StatsBatchT", |m| {
+            m.get_stats_data_in_minute(TOPIC_PUT_NUMS, "StatsBatchT")
+        });
+        assert_eq!(t.sum, 3);
+        // avgpt = sum/times：3 条 / 1 次 put 调用 = 3.0（Java msgNum/times 语义）。
+        assert!((t.avgpt - 3.0).abs() < 0.001, "avgpt={}", t.avgpt);
+        let broker_put = stats_data(BROKER_PUT_NUMS, "DefaultCluster", |m| {
+            m.get_stats_data_in_minute(BROKER_PUT_NUMS, "DefaultCluster")
+        });
+        assert_eq!(broker_put.sum, 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// sendBack 统计（asyncConsumerSendMsgBack :227-241 行）：PUT_OK + delay 改写
+    /// → SCHEDULE 四 inc（单参）+ `incSendBackNums(group, backTopic)` 键
+    /// `topic@group`（backTopic = RETRY_TOPIC 回填原 topic）。
+    #[test]
+    fn stats_send_back_counts_schedule_and_sndbck() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("stats_back");
+        assert_eq!(
+            send_message_processor(&ctx, &send_request_with_uniq("BackStatsT", 0, b"orig", "ORIG-S1"))
+                .code,
+            ResponseCode::Success as i32
+        );
+        let stored = ctx.message_store.get_message("BackStatsT", 0, 0, 10).expect("store readable in test");
+        let offset = stored.msg_found_list[0].commit_log_offset;
+        assert_eq!(
+            send_message_processor(&ctx, &send_back_request("GB2", offset, 1)).code,
+            ResponseCode::Success as i32
+        );
+        // SCHEDULE 四 inc：改写后 inner topic/queueId 建键。
+        let sched = stats_data(TOPIC_PUT_NUMS, "SCHEDULE_TOPIC_XXXX", |m| {
+            m.get_stats_data_in_minute(TOPIC_PUT_NUMS, "SCHEDULE_TOPIC_XXXX")
+        });
+        assert_eq!(sched.sum, 1);
+        let q = stats_data(QUEUE_PUT_NUMS, "SCHEDULE_TOPIC_XXXX@0", |m| {
+            m.get_stats_data_in_minute(QUEUE_PUT_NUMS, "SCHEDULE_TOPIC_XXXX@0")
+        });
+        assert_eq!(q.sum, 1);
+        // SNDBCK_PUT_NUMS 键 `topic@group`（RETRY_TOPIC 属性回填 backTopic = BackStatsT）。
+        let sndbck = stats_data(SNDBCK_PUT_NUMS, "BackStatsT@GB2", |m| {
+            m.get_stats_data_in_minute(SNDBCK_PUT_NUMS, "BackStatsT@GB2")
+        });
+        assert_eq!(sndbck.sum, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// pull 统计（PullMessageProcessor :371-407 行）：SUCCESS 三 inc 无空列表
+    /// 守卫；latency `(int)` 截断；fall-behind 落 moment set（键 `%d@%s@%s`，
+    /// 经 `moment_stats_item_set_fall_time` 直读）。
+    #[test]
+    fn stats_pull_gets_latency_and_fall_behind() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("stats_pull");
+        assert_eq!(
+            send_message_processor(&ctx, &send_request("PullStatsT", 0, b"p1")).code,
+            ResponseCode::Success as i32
+        );
+        let mut pull = RemotingCommand::create_request(RequestCode::PullMessage);
+        pull.set_ext_field("consumerGroup", "PG_TEST");
+        pull.set_ext_field("topic", "PullStatsT");
+        pull.set_ext_field("queueId", "0");
+        pull.set_ext_field("queueOffset", "0");
+        pull.set_ext_field("maxMsgNums", "10");
+        let resp = pull_message_processor(&ctx, &pull);
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+
+        let g = stats_data(GROUP_GET_NUMS, "PullStatsT@PG_TEST", |m| {
+            m.get_stats_data_in_minute(GROUP_GET_NUMS, "PullStatsT@PG_TEST")
+        });
+        assert_eq!(g.sum, 1);
+        let gs = stats_data(GROUP_GET_SIZE, "PullStatsT@PG_TEST", |m| {
+            m.get_stats_data_in_minute(GROUP_GET_SIZE, "PullStatsT@PG_TEST")
+        });
+        assert!(gs.sum > 0, "buffer_total_size 必须已计");
+        let broker_get = stats_data(BROKER_GET_NUMS, "DefaultCluster", |m| {
+            m.get_stats_data_in_minute(BROKER_GET_NUMS, "DefaultCluster")
+        });
+        assert_eq!(broker_get.sum, 1);
+        // latency：rt 表项 sum = (int) 截断毫秒（同毫秒内两次取时 ≈ 0，容差 5ms）。
+        let lat = stats_data(GROUP_GET_LATENCY, "0@PullStatsT@PG_TEST", |m| {
+            m.get_stats_data_in_minute(GROUP_GET_LATENCY, "0@PullStatsT@PG_TEST")
+        });
+        assert!(lat.sum <= 5, "latency={}", lat.sum);
+        // fall-behind：moment set 直读（record 立即覆盖 set_value，无需采样）。
+        with_broker_stats_manager(|m| {
+            let snap = m
+                .moment_stats_item_set_fall_time()
+                .stats_item_table_snapshot();
+            let v = snap
+                .get("0@PullStatsT@PG_TEST")
+                .expect("fall-behind 项必须存在")
+                .value();
+            // 同毫秒采样 → fall_behind ≈ 0（时间戳微差容差 50ms）。
+            assert!(v <= 50, "fall_behind={}", v);
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// pull 空队列（PULL_NOT_FOUND）：三 inc 不触发（Java :371 行 SUCCESS 域内）。
+    #[test]
+    fn stats_pull_not_found_skips_incs() {
+        let _serial = test_serial_guard();
+        let (ctx, dir) = ctx("stats_pull_empty");
+        register_topic_for_test(TopicConfig {
+            topic_name: "PullEmptyT".to_string(),
+            read_queue_nums: 1,
+            write_queue_nums: 1,
+            perm: perm_name::PERM_READ | perm_name::PERM_WRITE,
+            filter_type: TopicFilterType::SingleTag,
+            sys_flag: 0,
+            order: false,
+        });
+        let mut pull = RemotingCommand::create_request(RequestCode::PullMessage);
+        pull.set_ext_field("consumerGroup", "PG_TEST");
+        pull.set_ext_field("topic", "PullEmptyT");
+        pull.set_ext_field("queueId", "0");
+        pull.set_ext_field("queueOffset", "0");
+        assert_eq!(
+            pull_message_processor(&ctx, &pull).code,
+            ResponseCode::PullNotFound as i32
+        );
+        // 先驱动采样再断言（wave-stats 教训：不 tick 快照 sum 恒 0，属重言式
+        // ——必须让误计的 inc 能把断言推失败）。PULL_NOT_FOUND 不在 SUCCESS
+        // 域内，三 inc 不触发 → 采样后 sum 仍 0；若误计则 sum ≥ 1 必失败。
+        with_broker_stats_manager(|m| {
+            m.sampling_tick_all_for_test();
+            let g = m.get_stats_data_in_minute(GROUP_GET_NUMS, "PullEmptyT@PG_TEST");
+            assert_eq!(g.sum, 0);
+            let b = m.get_stats_data_in_minute(BROKER_GET_NUMS, "DefaultCluster");
+            assert_eq!(b.sum, 0);
+        });
         let _ = std::fs::remove_dir_all(dir);
     }
 
