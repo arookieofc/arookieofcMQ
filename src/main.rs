@@ -23,6 +23,7 @@ use arookieofcMQ::broker::admin_processor::{
     handle_clean_expired_consume_queue, handle_clean_unused_topic, handle_clone_group_offset,
     handle_consume_message_directly, handle_delete_topic, handle_get_all_consumer_offset,
     handle_get_all_delay_offset, handle_get_all_topic_config, handle_get_broker_config,
+    handle_get_broker_runtime_info,
     handle_get_broker_consume_stats, handle_get_consume_stats,
     handle_get_consumer_connection_list, handle_get_consumer_running_info,
     handle_get_consumer_status, handle_get_producer_connection_list,
@@ -545,6 +546,16 @@ fn main() {
         broker.register_processor(
             RequestCode::GetBrokerConfig,
             Arc::new(move |req| handle_get_broker_config(&cfg26, req)),
+        );
+        // Java: AdminBrokerProcessor#getBrokerRuntimeInfo（28）—— store +
+        // brokerConfig（线程池容量/时间戳键源）双依赖。
+        let st28 = ctx.message_store.clone();
+        let rt_cfg = BrokerControllerConfig::default();
+        broker.register_processor(
+            RequestCode::GetBrokerRuntimeInfo,
+            Arc::new(move |req| {
+                handle_get_broker_runtime_info(&st28, &rt_cfg, req)
+            }),
         );
     }
     let br = broker.clone();

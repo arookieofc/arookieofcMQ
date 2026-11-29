@@ -1210,6 +1210,22 @@ impl CommitLog {
         self.begin_time_in_lock.load(Ordering::SeqCst)
     }
 
+    /// Java: `CommitLog#lockTimeMills`（`CommitLog.java:985-997` 行）——
+    /// `beginTimeInLock == 0 → 0`（非临界区）；`diff = now - begin < 0 → 0`；
+    /// 否则 `diff`。28 getBrokerRuntimeInfo 的 `pageCacheLockTimeMills`
+    /// 取数侧（`DefaultMessageStore#lockTimeMills` 转发面）。
+    pub fn lock_time_mills(&self) -> i64 {
+        let begin = self.begin_time_in_lock.load(Ordering::SeqCst);
+        if begin == 0 {
+            return 0;
+        }
+        let diff = crate::common::message::now_millis() - begin;
+        if diff < 0 {
+            return 0;
+        }
+        diff
+    }
+
     /// 测试钩子：置写临界区开始时刻（`is_os_page_cache_busy` 忙路径测试用；
     /// Java 无对应入口，std-only 测试支架；生产路径仅由写临界区置位/清零）。
     #[cfg(test)]
@@ -1865,6 +1881,15 @@ impl CommitLog {
     /// `CleanConsumeQueueService`）的 `minOffset` 取数侧。
     pub fn get_min_offset(&self) -> i64 {
         self.mapped_file_queue.get_min_offset()
+    }
+
+    /// Java: `CommitLog#remainHowManyDataToFlush`
+    ///（`CommitLog.java` → `MappedFileQueue#remainHowManyDataToFlush`
+    /// `MappedFileQueue.java:336-338` 行）—— `getMaxOffset - flushedWhere`。
+    /// 28 getBrokerRuntimeInfo 的 `remainHowManyDataToFlush`
+    ///（`MixAll.humanReadableByteCount(..., false)` 字节量）取数侧。
+    pub fn remain_how_many_data_to_flush(&self) -> i64 {
+        self.get_max_offset() - self.flushed_where()
     }
 
     /// Java: `CommitLog#removeQueueFromTopicQueueTable(topic, queueId)`

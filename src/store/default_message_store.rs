@@ -25,6 +25,7 @@ use super::index_file::IndexService;
 use super::schedule::{
     delay_level_to_queue_id, DeliverOnceOutcome, ScheduleMessageService,
 };
+use super::stats::StoreStatsService;
 use crate::common::message::{message_sys_flag, MessageDecoder, MessageExt, MessageExtBrokerInner};
 
 // ---------------------------------------------------------------------------
@@ -608,6 +609,10 @@ pub struct DefaultMessageStore {
     /// CQ 过期 janitor 的推进水位：`commitLog.getMinOffset()` 未推进时跳过
     /// 全量扫描（DefaultMessageStore.java:1807-1829）。
     last_physical_min_offset: AtomicI64,
+    /// Java: DefaultMessageStore#storeStatsService（93 行
+    /// `this.storeStatsService = new StoreStatsService()`）—— put/get 计数
+    /// 与 28 getBrokerRuntimeInfo 的 base 13 键源。
+    pub store_stats_service: Arc<StoreStatsService>,
 }
 
 // ---------------------------------------------------------------------------
@@ -673,6 +678,8 @@ impl DefaultMessageStore {
             running_flags: RunningFlags::new(),
             store_checkpoint,
             index_service,
+            // Java: DefaultMessageStore.java:93 行 new StoreStatsService()。
+            store_stats_service: Arc::new(StoreStatsService::new()),
         }
     }
 
@@ -689,6 +696,13 @@ impl DefaultMessageStore {
     /// Java: DefaultMessageStore#getIndexService。
     pub fn index_service(&self) -> &Mutex<IndexService> {
         &self.index_service
+    }
+
+    /// Java: DefaultMessageStore#getStoreStatsService
+    ///（DefaultMessageStore.java:353-355 行）—— 28 getBrokerRuntimeInfo 的
+    /// brokerStats 构造源（BrokerStats.java:37-39）。
+    pub fn store_stats_service(&self) -> &Arc<StoreStatsService> {
+        &self.store_stats_service
     }
 
     /// Java: `StorePathConfigHelper#getAbortFile(root)`（StorePathConfigHelper.java:39-40）
@@ -972,7 +986,24 @@ impl DefaultMessageStore {
         if self.check_message(inner) == PutMessageStatus::MessageIllegal {
             return super::commit_log::PutMessageResult::failed(PutMessageStatus::MessageIllegal);
         }
+        // Java: DefaultMessageStore.java:430-448 行 asyncPutMessage 计时形态
+        //（`System.nanoTime` → elapsedTime；此处 us 静态测得，分桶 <10/<50/...
+        // 阈值同源）。Java :442 行 ok 分支 `setPutMessageEntireTimeMax` +
+        // topic 统计（StoreStatsService#recordPutMessage 收敛面，stats.rs:131）。
+        let begin_time_us = crate::common::message::now_micros();
         let result = self.commit_log.put_message(inner);
+        let elapsed_time_us = crate::common::message::now_micros() - begin_time_us;
+        // Java: DefaultMessageStore.java:442-445 行
+        // `putOK ? setPutMessageEntireTimeMax : getPutMessageFailedTimes().increment()`。
+        if result.status == PutMessageStatus::Ok {
+            self.store_stats_service.record_put_message(
+                &inner.message_ext.message.topic,
+                inner.message_ext.message.body.len() as u64,
+                elapsed_time_us,
+            );
+        } else {
+            self.store_stats_service.add_put_failed(1);
+        }
         // Java flush 路径（CommitLog.java:1097/1212 行，
         // GroupCommit/FlushRealTime 取 `mappedFileQueue.getStoreTimestamp()`
         // 置 `physicMsgTimestamp`）：std-only 无后台刷盘线程，put 内联
@@ -1002,6 +1033,15 @@ impl DefaultMessageStore {
             return super::commit_log::PutMessageResult::failed(PutMessageStatus::MessageIllegal);
         }
         let result = self.commit_log.put_messages(batch);
+        // Java: DefaultMessageStore.java:472 行 asyncPutMessages 同款统计
+        //（批路径成功面 `putMessageExecutedTimesTotal` 收敛同一 topic 累加表，
+        // 失败面 :482 行 `putMessageFailedTimes` 累加；批整体成败为判别面）。
+        if result.status == PutMessageStatus::Ok {
+            self.store_stats_service
+                .record_put_message(&batch.topic, 0, 0);
+        } else {
+            self.store_stats_service.add_put_failed(1);
+        }
         // Java 800-803 行映射在 DMS 层的收口：批属性超限预检回
         // PROPERTIES_SIZE_EXCEEDED 时折为 MESSAGE_ILLEGAL（单路径同款映射
         // 已在 `CommitLog#put_message` 预检内完成，此处仅收批量口）。
@@ -1680,6 +1720,93 @@ impl DefaultMessageStore {
     pub fn get_min_offset_in_queue(&self, topic: &str, queue_id: i32) -> i64 {
         let cq = self.find_consume_queue(topic, queue_id);
         cq.lock().unwrap().min_offset_in_queue()
+    }
+
+    /// Java: `DefaultMessageStore#getMaxPhyOffset`
+    ///（`DefaultMessageStore.java:833-835` 行）—— `commitLog.getMaxOffset()`。
+    /// 28 getBrokerRuntimeInfo 的 `commitLogMaxOffset` 取数侧。
+    pub fn get_max_phy_offset(&self) -> i64 {
+        self.commit_log.get_max_offset()
+    }
+
+    /// Java: `DefaultMessageStore#getMinPhyOffset`
+    ///（`DefaultMessageStore.java:838-840` 行）—— `commitLog.getMinOffset()`。
+    /// 28 getBrokerRuntimeInfo 的 `commitLogMinOffset` 取数侧。
+    pub fn get_min_phy_offset(&self) -> i64 {
+        self.commit_log.get_min_offset()
+    }
+
+    /// Java: `DefaultMessageStore#dispatchBehindBytes`
+    ///（`DefaultMessageStore.java:1936-1938` 行 `behind()`）——
+    /// `commitLog.getMaxOffset() - reputFromOffset`。std-only reput 同步
+    /// 分发（dispatch 即刻完成），常态为 0；游标本体读数（同 Java 语义：
+    /// 读 reputFromOffset 当前值）。
+    /// 28 getBrokerRuntimeInfo 的 `dispatchBehindBytes` 取数侧。
+    pub fn dispatch_behind_bytes(&self) -> i64 {
+        self.commit_log.get_max_offset() - *self.reput_from_offset.lock().unwrap()
+    }
+
+    /// Java: `DefaultMessageStore#lockTimeMills`
+    ///（`DefaultMessageStore.java` → `CommitLog#lockTimeMills`
+    /// `CommitLog.java:985-997` 行）—— `beginTimeInLock == 0 → 0`，
+    /// 否则 `now - begin`（diff<0 → 0）。写临界区外的常态为 0。
+    /// 28 getBrokerRuntimeInfo 的 `pageCacheLockTimeMills` 取数侧。
+    pub fn lock_time_mills(&self) -> i64 {
+        let begin = self.commit_log.begin_time_in_lock();
+        if begin == 0 {
+            return 0;
+        }
+        let diff = crate::common::message::now_millis() - begin;
+        if diff < 0 {
+            return 0;
+        }
+        diff
+    }
+
+    /// Java: `DefaultMessageStore#remainTransientStoreBufferNumbs`
+    ///（`DefaultMessageStore.java` → `CommitLog#remainTransientStoreBufferNumbs`
+    /// `CommitLog.java:1003-1014` 行）—— transientStorePool 池余量。
+    /// std-only 无 TransientStorePool（默认 `transientStorePoolEnable=false`
+    /// 池不建），恒 0（偏差已注；Java 默认配置下同样为 0 读数）。
+    pub fn remain_transient_store_buffer_numbs(&self) -> i32 {
+        0
+    }
+
+    /// Java: `DefaultMessageStore#getEarliestMessageTime()`
+    ///（`DefaultMessageStore.java:871-877` 行）—— `pickupStoreTimestamp(
+    /// getMinPhyOffset, maxMessageSize * 2)`（`CommitLog.java:895-907` 行）：
+    /// 首文件读 maxMessageSize 窗内首条消息回 storeTimestamp；取不到 → -1。
+    /// std-only 以 commitlog 首物理位直查等价（无 size 窗口截断差异面）。
+    /// 28 getBrokerRuntimeInfo 的 `earliestMessageTimeStamp` 取数侧。
+    pub fn get_earliest_message_time_no_arg(&self) -> i64 {
+        self.commit_log
+            .get_message(self.commit_log.get_min_offset())
+            .map(|m| m.store_timestamp)
+            .unwrap_or(-1)
+    }
+
+    /// Java: `DefaultMessageStore#getRuntimeInfo()`
+    ///（`DefaultMessageStore.java:799-830` 行）—— base =
+    /// `storeStatsService.getRuntimeInfo()`（13 键，stats.rs:306）+
+    /// `scheduleMessageService.buildRunningStats`（:813-817）+
+    /// `commitLogMinOffset`/`commitLogMaxOffset`（:819-821）。
+    /// 偏差：Java :803-811/:814-816 行 disk-ratio 键（`commitLogDiskRatio_*` /
+    /// `commitLogDiskRatio` / `consumeQueueDiskRatio`）std-only 无磁盘分区
+    /// 占比查询，不落键（28 handler 输出键集面同步收敛，无 wire 面引用）。
+    pub fn runtime_info(&self) -> HashMap<String, String> {
+        let mut result = self.store_stats_service.runtime_info();
+        // Java :813-817 行 scheduleMessageService.buildRunningStats(result)。
+        self.build_schedule_running_stats(&mut result);
+        // Java :819-821 行 commitLogMinOffset / commitLogMaxOffset。
+        result.insert(
+            "commitLogMinOffset".to_string(),
+            self.get_min_phy_offset().to_string(),
+        );
+        result.insert(
+            "commitLogMaxOffset".to_string(),
+            self.get_max_phy_offset().to_string(),
+        );
+        result
     }
 
     /// Java: DefaultMessageStore#shutdown（299-353 行）—— 停各后台服务后

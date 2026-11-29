@@ -375,6 +375,24 @@ pub struct BrokerControllerConfig {
     /// `brokerConfig.brokerPermission`（默认 `PERM_READ | PERM_WRITE = 6`，
     /// `BrokerConfig.java:44`）
     pub broker_permission: i32,
+    /// `brokerConfig.sendThreadPoolQueueCapacity`（默认 10000，
+    /// `BrokerConfig.java:86`）—— 28 getBrokerRuntimeInfo 的
+    /// `sendThreadPoolQueueCapacity` 取数侧。
+    pub send_thread_pool_queue_capacity: i32,
+    /// `brokerConfig.pullThreadPoolQueueCapacity`（默认 100000，
+    /// `BrokerConfig.java:87`）—— `pullThreadPoolQueueCapacity` 取数侧。
+    pub pull_thread_pool_queue_capacity: i32,
+    /// `brokerConfig.queryThreadPoolQueueCapacity`（默认 20000，
+    /// `BrokerConfig.java:89`）—— `queryThreadPoolQueueCapacity` 取数侧。
+    pub query_thread_pool_queue_capacity: i32,
+    /// `brokerConfig.endTransactionPoolQueueCapacity`（默认 100000，
+    /// `BrokerConfig.java:93`）—— `EndTransactionThreadPoolQueueCapacity`
+    /// 取数侧（Java getter `getEndTransactionPoolQueueCapacity` → 属性键
+    /// `endTransactionPoolQueueCapacity`，28 wire 键带 ThreadPool 前缀）。
+    pub end_transaction_pool_queue_capacity: i32,
+    /// `brokerConfig.startAcceptSendRequestTimeStamp`（默认 0L，
+    /// `BrokerConfig.java:128`）—— `startAcceptSendRequestTimeStamp` 取数侧。
+    pub start_accept_send_request_timestamp: i64,
     /// `messageStoreConfig.storePathRootDir`（slave-sync delay 文件根）
     pub store_path_root_dir: PathBuf,
     /// `brokerConfig.rocketmqHome`（filterServer 拉起命令用）
@@ -413,6 +431,11 @@ impl Default for BrokerControllerConfig {
             register_broker_timeout_ms: 6_000,
             filter_server_nums: 0,
             broker_permission: perm_name::PERM_READ | perm_name::PERM_WRITE,
+            send_thread_pool_queue_capacity: 10000,
+            pull_thread_pool_queue_capacity: 100000,
+            query_thread_pool_queue_capacity: 20000,
+            end_transaction_pool_queue_capacity: 100000,
+            start_accept_send_request_timestamp: 0,
             store_path_root_dir: PathBuf::from("broker-store"),
             rocketmq_home: String::new(),
         }
@@ -498,6 +521,33 @@ impl BrokerControllerConfig {
             "brokerPermission".to_string(),
             self.broker_permission.to_string(),
         );
+        // Java: BrokerConfig.java:86/87/89/93/128 —— 线程池队列容量与
+        // startAcceptSendRequestTimeStamp 默认值面（28 prepareRuntimeInfo 的
+        // Capacity 键源）。
+        m.insert(
+            "sendThreadPoolQueueCapacity".to_string(),
+            self.send_thread_pool_queue_capacity.to_string(),
+        );
+        m.insert(
+            "pullThreadPoolQueueCapacity".to_string(),
+            self.pull_thread_pool_queue_capacity.to_string(),
+        );
+        m.insert(
+            "queryThreadPoolQueueCapacity".to_string(),
+            self.query_thread_pool_queue_capacity.to_string(),
+        );
+        m.insert(
+            // Java: Introspector.decapitalize(getEndTransactionPoolQueueCapacity)
+            // → 属性键小写开头 `endTransactionPoolQueueCapacity`（28 wire 键
+            // 才是 `EndTransactionThreadPoolQueueCapacity`，AdminBrokerProcessor
+            // :1425 行手工字符串 —— 两面异形）。
+            "endTransactionPoolQueueCapacity".to_string(),
+            self.end_transaction_pool_queue_capacity.to_string(),
+        );
+        m.insert(
+            "startAcceptSendRequestTimeStamp".to_string(),
+            self.start_accept_send_request_timestamp.to_string(),
+        );
         m.insert(
             "storePathRootDir".to_string(),
             self.store_path_root_dir.to_string_lossy().to_string(),
@@ -582,6 +632,31 @@ impl BrokerControllerConfig {
         if let Some(v) = props.get("brokerPermission") {
             if let Ok(n) = v.parse::<i32>() {
                 self.broker_permission = n;
+            }
+        }
+        if let Some(v) = props.get("sendThreadPoolQueueCapacity") {
+            if let Ok(n) = v.parse::<i32>() {
+                self.send_thread_pool_queue_capacity = n;
+            }
+        }
+        if let Some(v) = props.get("pullThreadPoolQueueCapacity") {
+            if let Ok(n) = v.parse::<i32>() {
+                self.pull_thread_pool_queue_capacity = n;
+            }
+        }
+        if let Some(v) = props.get("queryThreadPoolQueueCapacity") {
+            if let Ok(n) = v.parse::<i32>() {
+                self.query_thread_pool_queue_capacity = n;
+            }
+        }
+        if let Some(v) = props.get("endTransactionPoolQueueCapacity") {
+            if let Ok(n) = v.parse::<i32>() {
+                self.end_transaction_pool_queue_capacity = n;
+            }
+        }
+        if let Some(v) = props.get("startAcceptSendRequestTimeStamp") {
+            if let Ok(n) = v.parse::<i64>() {
+                self.start_accept_send_request_timestamp = n;
             }
         }
         if let Some(v) = props.get("storePathRootDir") {

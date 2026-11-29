@@ -254,6 +254,38 @@
 //!   `dataVersionJson` 恒可产，解码不设防）→ `getAllConfigsFormatString()`
 //!   非空才 setBody（:540-546）→ `responseHeader.setVersion(getDataVersionJson())`
 //!   经 extFields 回写（:554）→ SUCCESS + remark null（:556-557）。
+//! - code 28 → `getBrokerRuntimeInfo`（`AdminBrokerProcessor.java:174-175 行
+//!   case` + `:620-636 行`，4.9.2 tag）：**无请求头解码**、无失败分支 →
+//!   `createResponseCommand(null)`（:622 行）→ `prepareRuntimeInfo()`（:623 行
+//!   ，方法体 :1396-1465）→ `KVTable.setTable`（:625-627 行）→
+//!   `kvTable.encode()` 成 body（:629 行，`{"table":{k:v,...}}` 线形，见
+//!   [`crate::namesrv::kvconfig::encode_kv_table`]）→ SUCCESS +
+//!   `setRemark(null)`（:630-635 行）。prepareRuntimeInfo 键序（base 在前，
+//!   Java LinkedHashMap 迭代序 = 插入序）：
+//!   ① store base 13 键（StoreStatsService.getRuntimeInfo，见
+//!   [`crate::store::stats::StoreStatsService::runtime_info`]）+
+//!   `buildRunningStats`（schedule 表，若 scheduleService 非 null）+
+//!   `commitLogMinOffset/commitLogMaxOffset`（DefaultMessageStore.getRuntimeInfo
+//!   `:799-830 行`）；② brokerVersionDesc = `getVersionDesc(V4_9_2)` =
+//!   `"V4_9_2"`、brokerVersion = `String.valueOf(190)`（MQVersion.ordinal，
+//!   枚举 :41 起 V4_9_2 于 :620 行 = 第 190 位）；③ brokerStats 六键
+//!   （msgPutTotalYesterdayMorning/TodayMorning/TodayNow + msgGetTotal* ×3
+//!   —— BrokerStats 局部 `new BrokerStats(storeStatsService)`，晨间水位
+//!   恒 0、TodayNow = 实时计数）；④ send/pull/queryThreadPoolQueueSize
+//!   （**std-only 偏差**：无线程池执行器 → 恒 `"0"`）+ 三 Capacity 键
+//!   （brokerConfig 直取）；⑤ EndTransactionQueueSize（恒 `"0"` 同偏差）+
+//!   EndTransactionThreadPoolQueueCapacity（:1425 行，getter 是
+//!   getEndTransactionPoolQueueCapacity —— wire 键与属性键异形）；
+//!   ⑥ dispatchBehindBytes +
+//!   pageCacheLockTimeMills；⑦ 三 HeadWaitTimeMills（恒 `"0"` 同偏差）；
+//!   ⑧ earliestMessageTimeStamp（无参 earliest → commitlog 首单元
+//!   storeTimestamp，空 → -1）+ startAcceptSendRequestTimeStamp；
+//!   ⑨ `instanceof DefaultMessageStore` 恒真块：remainTransientStoreBufferNumbs
+//!   （std-only 偏差恒 0）、remainHowManyDataToCommit（transientStorePoolEnable
+//!   默认 false，Java 分支不可达，不装配）、remainHowManyDataToFlush
+//!   （`humanReadableByteCount(max-flushed, false)`，1024 基 K/M/G/T + iB，
+//!   MixAll.java:438-445）；⑩ commitLogDirCapacity（storePathRootDir 存在性
+//!   门控 —— **std-only 偏差不装配**：无磁盘配额查询面）。
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
 //! 本移植按 tag 直转形态落地，行号注均为 4.9.2 tag 行号。
@@ -263,16 +295,19 @@
 //! `response.opaque = cmd.opaque`，此处显式入参不断言）。
 
 use crate::broker::broker2client::{Broker2Client, BrokerClientDeps, CheckSender};
-use crate::broker::controller::BrokerConfiguration;
+use crate::broker::controller::{BrokerConfiguration, BrokerControllerConfig};
 use crate::broker::processor::with_broker_stats_manager;
 use crate::common::protocol_header::GetBrokerConfigResponseHeader;
 use crate::common::protocol_header::ViewBrokerStatsDataRequestHeader;
 use crate::common::stats::StatsSnapshot;
+use crate::namesrv::kvconfig::encode_kv_table;
 use crate::namesrv::processor::string2properties;
 use crate::remoting::command::{
     CommandCustomHeader, LanguageCode, RemotingCommand, RequestCode, ResponseCode,
 };
-use std::collections::BTreeMap;
+use crate::store::default_message_store::DefaultMessageStore;
+use crate::store::BrokerStats;
+use std::collections::{BTreeMap, HashMap};
 
 /// fastjson 字符串转义（同 `client_manager::json_escape` 语义 —— 跨层不导入，
 /// 本文件独立实现，315 波同形约定）。
@@ -2735,6 +2770,193 @@ pub fn handle_get_earliest_msg_storetime(
     let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
     resp.set_ext_field("timestamp", &timestamp.to_string());
     resp
+}
+
+/// Java: `MixAll.humanReadableByteCount(bytes, si=false)`
+///（`common MixAll.java:438-445 行`，4.9.2 tag）—— 1024 基二进制单位：
+/// `< 1024` → `"N B"`；否则 `exp = logₒ(log₂)`、`pre = "KMGTPE".charAt(exp-1)
+/// + "i"`、`"%.1f %sB"` 格式（`1.5 KiB` 形）。Java `(int)` 截断等价 Rust
+/// `as i32`；`bytes / Math.pow(unit, exp)` double 除法。
+pub(crate) fn human_readable_byte_count(bytes: i64, si: bool) -> String {
+    let unit: i64 = if si { 1000 } else { 1024 };
+    if bytes < unit {
+        return format!("{} B", bytes);
+    }
+    // Java: exp = (int) (Math.log(bytes) / Math.log(unit))。
+    let exp = ((bytes as f64).ln() / (unit as f64).ln()) as i32;
+    let pre = format!(
+        "{}i",
+        "KMGTPE".chars().nth((exp - 1) as usize).unwrap_or('?')
+    );
+    format!(
+        "{:.1} {}B",
+        bytes as f64 / (unit as f64).powi(exp),
+        pre
+    )
+}
+
+/// Java: `getBrokerRuntimeInfo`
+///（`AdminBrokerProcessor.java:620-636 行`，4.9.2 tag；分发 `:174-175 行` case）。
+///
+/// - :622 行 `createResponseCommand(null)`（无请求头解码）；
+/// - :623 行 `prepareRuntimeInfo()`（:1396-1465 行）→ :625-627 行
+///   `KVTable.setTable` → :629 行 `kvTable.encode()` 成 body；
+/// - :630-635 行 SUCCESS + `setRemark(null)`。
+///
+/// prepareRuntimeInfo 键序 = Java LinkedHashMap 插入序（base 先入，后继
+/// `kvTable.put` 追加）。std-only 偏差（键恒 `"0"`：send/pull/query
+/// ThreadPoolQueueSize、EndTransactionQueueSize、三 HeadWaitTimeMills ——
+/// 无线程池执行器队列可观测面；commitLogDirCapacity 整键省略：无磁盘
+/// 配额查询面）。
+pub fn handle_get_broker_runtime_info(
+    store: &DefaultMessageStore,
+    config: &BrokerControllerConfig,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :622 行。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    // Java :623-629 行 prepareRuntimeInfo + KVTable.encode 成 body。
+    // KVTable 内值域是 String（fastjson 写 null 例外，本 handler 恒 Some）。
+    let table: HashMap<String, Option<String>> = prepare_runtime_info(store, config)
+        .into_iter()
+        .map(|(k, v)| (k, Some(v)))
+        .collect();
+    resp.body = Some(encode_kv_table(&table));
+    // Java :630-635 行 SUCCESS + setRemark(null)。
+    resp.remark = None;
+    resp
+}
+
+/// Java: `prepareRuntimeInfo`
+///（`AdminBrokerProcessor.java:1396-1465 行`，4.9.2 tag）—— 28 body 的
+/// 全键装配。Java `kvTable` 是 KVTable（内 LinkedHashMap），base
+/// getRuntimeInfo 整表 putAll 先入，后继 put 追加；Rust HashMap 无序，
+/// 线序由 [`encode_kv_table`]\(HashMap 迭代序) 承载（与 namesrv KVTable
+/// 同一编码面，wire 仅 `{"table":{…}}` 包装）。
+fn prepare_runtime_info(
+    store: &DefaultMessageStore,
+    config: &BrokerControllerConfig,
+) -> HashMap<String, String> {
+    // Java :1397 行 base = messageStore.getRuntimeInfo()（DefaultMessageStore
+    // :799-830 行：storeStatsService.getRuntimeInfo() 13 键 + schedule
+    // runningStats + commitLogMinOffset/commitLogMaxOffset）。
+    let mut kv_table = store.runtime_info();
+    // Java :1398-1399 行 brokerVersionDesc = getVersionDesc(CURRENT_VERSION)。
+    // MQVersion.Version.V4_9_2.name() → "V4_9_2"。
+    kv_table.insert(
+        "brokerVersionDesc".to_string(),
+        "V4_9_2".to_string(),
+    );
+    // Java :1400-1401 行 brokerVersion = String.valueOf(CURRENT_VERSION)。
+    // CURRENT_VERSION = Version.V4_9_2.ordinal() = 190（MQVersion.java:21，
+    // 枚举 :41 起，V4_9_2 于 :620 行 = 第 190 位）。
+    kv_table.insert("brokerVersion".to_string(), "190".to_string());
+    // Java :1403-1411 行 brokerStats 六键 —— BrokerStats 局部构造
+    // （`new BrokerStats(messageStore.getStoreStatsService())`，
+    // BrokerStats.java:37-39 行）：晨间水位无 load 恒 0，TodayNow =
+    // 实时计数。
+    let broker_stats = BrokerStats::new(store.store_stats_service().clone());
+    kv_table.insert(
+        "msgPutTotalYesterdayMorning".to_string(),
+        broker_stats.msg_put_total_yesterday_morning().to_string(),
+    );
+    kv_table.insert(
+        "msgGetTotalYesterdayMorning".to_string(),
+        broker_stats.msg_get_total_yesterday_morning().to_string(),
+    );
+    kv_table.insert(
+        "msgPutTotalTodayMorning".to_string(),
+        broker_stats.msg_put_total_today_morning().to_string(),
+    );
+    kv_table.insert(
+        "msgGetTotalTodayMorning".to_string(),
+        broker_stats.msg_get_total_today_morning().to_string(),
+    );
+    kv_table.insert(
+        "msgPutTotalTodayNow".to_string(),
+        broker_stats.msg_put_total_today_now().to_string(),
+    );
+    kv_table.insert(
+        "msgGetTotalTodayNow".to_string(),
+        broker_stats.msg_get_total_today_now().to_string(),
+    );
+    // Java :1413-1420 行 send/pull/queryThreadPoolQueueSize —— executor
+    // 队列实时 `.size()`（std-only 偏差恒 "0"）+ 三 Capacity 键
+    // （:1416/1418/1420 行 brokerConfig 直取）。
+    kv_table.insert("sendThreadPoolQueueSize".to_string(), "0".to_string());
+    kv_table.insert(
+        "sendThreadPoolQueueCapacity".to_string(),
+        config.send_thread_pool_queue_capacity.to_string(),
+    );
+    kv_table.insert("pullThreadPoolQueueSize".to_string(), "0".to_string());
+    kv_table.insert(
+        "pullThreadPoolQueueCapacity".to_string(),
+        config.pull_thread_pool_queue_capacity.to_string(),
+    );
+    kv_table.insert("queryThreadPoolQueueSize".to_string(), "0".to_string());
+    kv_table.insert(
+        "queryThreadPoolQueueCapacity".to_string(),
+        config.query_thread_pool_queue_capacity.to_string(),
+    );
+    // Java :1422-1425 行 EndTransactionQueueSize（恒 "0" 同偏差）+
+    // EndTransactionThreadPoolQueueCapacity（:1425-1426 行；getter 是
+    // getEndTransactionPoolQueueCapacity —— wire 键与属性键异形）。
+    kv_table.insert(
+        "EndTransactionQueueSize".to_string(),
+        "0".to_string(),
+    );
+    kv_table.insert(
+        "EndTransactionThreadPoolQueueCapacity".to_string(),
+        config.end_transaction_pool_queue_capacity.to_string(),
+    );
+    // Java :1425-1428 行 dispatchBehindBytes + pageCacheLockTimeMills。
+    kv_table.insert(
+        "dispatchBehindBytes".to_string(),
+        store.dispatch_behind_bytes().to_string(),
+    );
+    kv_table.insert(
+        "pageCacheLockTimeMills".to_string(),
+        store.lock_time_mills().to_string(),
+    );
+    // Java :1429-1434 行 三 HeadWaitTimeMills（`headSlowTimeMills4Send/
+    // Pull/Query` —— std-only 偏差恒 "0"）。
+    kv_table.insert("sendHeadWaitTimeMills".to_string(), "0".to_string());
+    kv_table.insert("pullHeadWaitTimeMills".to_string(), "0".to_string());
+    kv_table.insert("queryHeadWaitTimeMills".to_string(), "0".to_string());
+    // Java :1435-1437 行 earliestMessageTimeStamp（无参 earliest，commitlog
+    // 首单元 storeTimestamp，空 → -1）+ startAcceptSendRequestTimeStamp。
+    kv_table.insert(
+        "earliestMessageTimeStamp".to_string(),
+        store
+            .get_earliest_message_time_no_arg()
+            .to_string(),
+    );
+    kv_table.insert(
+        "startAcceptSendRequestTimeStamp".to_string(),
+        config.start_accept_send_request_timestamp.to_string(),
+    );
+    // Java :1438-1459 行 `instanceof DefaultMessageStore` 块（Rust 静态
+    // 类型恒真）：
+    // - :1440-1441 行 remainTransientStoreBufferNumbs（std-only 偏差恒 0：
+    //   无 TransientStorePool 建模）；
+    // - :1442-1450 行 remainHowManyDataToCommit（transientStorePoolEnable
+    //   默认 false 门控，Java 不可达分支，不装配）；
+    // - :1451-1455 行 remainHowManyDataToFlush（humanReadableByteCount
+    //   1024 基）。
+    kv_table.insert(
+        "remainTransientStoreBufferNumbs".to_string(),
+        store.remain_transient_store_buffer_numbs().to_string(),
+    );
+    kv_table.insert(
+        "remainHowManyDataToFlush".to_string(),
+        human_readable_byte_count(
+            store.commit_log.remain_how_many_data_to_flush(),
+            false,
+        ),
+    );
+    // Java :1461-1464 行 commitLogDirCapacity（storePathRootDir `.exists()`
+    // 门控）—— std-only 偏差整键省略：无磁盘 total/usable 空间查询面。
+    kv_table
 }
 
 // ---------------------------------------------------------------------------
@@ -6556,6 +6778,197 @@ mod tests {
             "version extField 回写 dataVersionJson"
         );
         assert!(expect_version.contains("\"counter\":"), "wire={}", expect_version);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // --- 28 GET_BROKER_RUNTIME_INFO（AdminBrokerProcessor.java:620-636 行） ---
+
+    /// 28 依赖：store + 默认 BrokerControllerConfig（线程池容量键源）。
+    fn runtime_info_deps(
+        tag: &str,
+    ) -> (
+        crate::store::default_message_store::DefaultMessageStore,
+        crate::broker::controller::BrokerControllerConfig,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin528_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        (
+            store,
+            crate::broker::controller::BrokerControllerConfig::default(),
+            dir,
+        )
+    }
+
+    /// Java MixAll.humanReadableByteCount 1024 基黄金面：bytes < 1024 →
+    /// `"N B"`；1024 → `"1.0 KiB"`；1536 → `"1.5 KiB"`；1048576 → `"1.0 MiB"`
+    /// （MixAll.java:438-445 行语义）。
+    #[test]
+    fn human_readable_byte_count_binary_units() {
+        assert_eq!(human_readable_byte_count(0, false), "0 B");
+        assert_eq!(human_readable_byte_count(1023, false), "1023 B");
+        assert_eq!(human_readable_byte_count(1024, false), "1.0 KiB");
+        assert_eq!(human_readable_byte_count(1536, false), "1.5 KiB");
+        assert_eq!(human_readable_byte_count(1048576, false), "1.0 MiB");
+    }
+
+    /// 28 全链路：无请求头解码 → prepareRuntimeInfo 全键 → KVTable body
+    /// round-trip（decode_kv_table 对称解码）；键覆盖 brokerVersionDesc/
+    /// brokerVersion/Capacity 三键/phy offset 两键/queueSize 恒 "0" 偏差面
+    /// /remainHowManyDataToFlush humanReadable 形态（Java :622-635 行 +
+    /// :1396-1465 行）。
+    #[test]
+    fn get_broker_runtime_info_kv_table_body_roundtrip() {
+        let (store, config, dir) = runtime_info_deps("r28_full");
+        // 播种一条消息：commitLogMaxOffset > 0、putMessageTimesTotal 进
+        // putMessageEntireTimeMax 面（TodayNow 键实时）。
+        put_one_message(&store, "RuntimeT", 0, b"hello-28");
+        let req = admin_request(RequestCode::GetBrokerRuntimeInfo, &[], 686);
+        let resp = handle_get_broker_runtime_info(&store, &config, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 686);
+        assert_eq!(resp.remark, None, "Java :635 行 setRemark(null)");
+        let body_bytes = resp.body.clone().expect("28 恒出 body");
+        let table = crate::namesrv::kvconfig::decode_kv_table(&body_bytes)
+            .expect("KVTable body 对称解码");
+        // Java :1398-1401 行版本双键（MQVersion ordinal 190）。
+        assert_eq!(
+            table.get("brokerVersionDesc").and_then(|v| v.as_deref()),
+            Some("V4_9_2")
+        );
+        assert_eq!(
+            table.get("brokerVersion").and_then(|v| v.as_deref()),
+            Some("190")
+        );
+        // Java :1416/1418/1420/1424 行 Capacity 四键 = BrokerConfig 默认值。
+        assert_eq!(
+            table.get("sendThreadPoolQueueCapacity").and_then(|v| v.as_deref()),
+            Some("10000")
+        );
+        assert_eq!(
+            table.get("pullThreadPoolQueueCapacity").and_then(|v| v.as_deref()),
+            Some("100000")
+        );
+        assert_eq!(
+            table.get("queryThreadPoolQueueCapacity").and_then(|v| v.as_deref()),
+            Some("20000")
+        );
+        assert_eq!(
+            table.get("EndTransactionThreadPoolQueueCapacity").and_then(|v| v.as_deref()),
+            Some("100000")
+        );
+        // Java :1413-1419/1422 行 queueSize 执行器面 —— std-only 偏差恒 "0"。
+        assert_eq!(
+            table.get("sendThreadPoolQueueSize").and_then(|v| v.as_deref()),
+            Some("0")
+        );
+        assert_eq!(
+            table.get("pullThreadPoolQueueSize").and_then(|v| v.as_deref()),
+            Some("0")
+        );
+        assert_eq!(
+            table.get("queryThreadPoolQueueSize").and_then(|v| v.as_deref()),
+            Some("0")
+        );
+        assert_eq!(
+            table.get("EndTransactionQueueSize").and_then(|v| v.as_deref()),
+            Some("0")
+        );
+        // 三 HeadWaitTimeMills 偏差恒 "0"（Java :1429-1434 行）。
+        assert_eq!(
+            table.get("sendHeadWaitTimeMills").and_then(|v| v.as_deref()),
+            Some("0")
+        );
+        // Java :1437 行 startAcceptSendRequestTimeStamp（BrokerConfig.java:128
+        // 默认 0）。
+        assert_eq!(
+            table
+                .get("startAcceptSendRequestTimeStamp")
+                .and_then(|v| v.as_deref()),
+            Some("0")
+        );
+        // Java DefaultMessageStore :820-823 行 phy offset 两键：播一条消息
+        // 后 max > 0、min 恒 0。
+        let max_offset = table
+            .get("commitLogMaxOffset")
+            .and_then(|v| v.as_ref().and_then(|s| s.parse::<i64>().ok()))
+            .expect("commitLogMaxOffset 在表");
+        assert!(max_offset > 0, "播种后 max > 0，实际 {}", max_offset);
+        assert_eq!(
+            table.get("commitLogMinOffset").and_then(|v| v.as_ref().and_then(|s| s.parse::<i64>().ok())),
+            Some(0)
+        );
+        // msgPutTotalTodayNow = 实时 put 计数（BrokerStats.java:805-808 行）
+        // —— 播种 1 条后 ≥ 1。
+        let put_now = table
+            .get("msgPutTotalTodayNow")
+            .and_then(|v| v.as_ref().and_then(|s| s.parse::<i64>().ok()))
+            .expect("msgPutTotalTodayNow 在表");
+        assert!(put_now >= 1, "播种后 TodayNow ≥ 1，实际 {}", put_now);
+        // 晨间水位三键恒 "0"（BrokerStats 局部构造无 load）。
+        assert_eq!(
+            table
+                .get("msgPutTotalYesterdayMorning")
+                .and_then(|v| v.as_deref()),
+            Some("0")
+        );
+        // Java :1451-1455 行 remainHowManyDataToFlush：humanReadable 形态
+        // （数字 B 或 `N.N XiB`）。
+        let flush = table
+            .get("remainHowManyDataToFlush")
+            .and_then(|v| v.as_deref())
+            .expect("remainHowManyDataToFlush 在表");
+        assert!(
+            flush.ends_with(" B") || flush.contains("iB"),
+            "humanReadableByteCount 形态，实际 {}",
+            flush
+        );
+        // Java :1425-1428 行 dispatchBehindBytes + pageCacheLockTimeMills。
+        assert!(table.get("dispatchBehindBytes").is_some());
+        assert!(table.get("pageCacheLockTimeMills").is_some());
+        assert!(table.get("earliestMessageTimeStamp").is_some());
+        // store base 13 键透传（runtime_info 整表 putAll）。
+        assert!(table.get("bootTimestamp").is_some());
+        assert!(table.get("putMessageTimesTotal").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 28 空库面：无消息时 earliestMessageTimeStamp = -1（commitlog 首单元
+    /// 查空）且 commitLogMaxOffset = 0 —— body 仍恒出（Java 无失败分支）。
+    #[test]
+    fn get_broker_runtime_info_empty_store_still_emits_body() {
+        let (store, config, dir) = runtime_info_deps("r28_empty");
+        let req = admin_request(RequestCode::GetBrokerRuntimeInfo, &[], 687);
+        let resp = handle_get_broker_runtime_info(&store, &config, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        let table = crate::namesrv::kvconfig::decode_kv_table(&resp.body.unwrap())
+            .expect("KVTable body 对称解码");
+        assert_eq!(
+            table
+                .get("earliestMessageTimeStamp")
+                .and_then(|v| v.as_ref().and_then(|s| s.parse::<i64>().ok())),
+            Some(-1),
+            "空 commitlog earliest → -1"
+        );
+        assert_eq!(
+            table
+                .get("commitLogMaxOffset")
+                .and_then(|v| v.as_ref().and_then(|s| s.parse::<i64>().ok())),
+            Some(0)
+        );
+        assert_eq!(
+            table.get("remainTransientStoreBufferNumbs").and_then(|v| v.as_deref()),
+            Some("0"),
+            "std-only 偏差恒 0"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
