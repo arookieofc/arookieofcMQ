@@ -20,7 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arookieofcMQ::broker::admin_processor::{
-    handle_get_consumer_status, handle_reset_offset, handle_view_broker_stats_data,
+    handle_get_broker_consume_stats, handle_get_consumer_status, handle_reset_offset,
+    handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::client_manager::{
@@ -256,6 +257,25 @@ fn main() {
         broker.register_processor(
             RequestCode::ViewBrokerStatsData,
             Arc::new(move |req| handle_view_broker_stats_data(req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :222-223 行）317 →
+        // fetchAllConsumeStatsInBroker：订阅组表遍历 × whichTopicByConsumer，
+        // OffsetWrapper 逐队列统计 encode 成 body。状态源取 client_ctx
+        //（心跳/位点写入的活表 —— Java 侧 BrokerController 各 manager 本即
+        // 同一实例），存储/名字面另注入。
+        let st317 = ctx.message_store.clone();
+        let cc317 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::GetBrokerConsumeStats,
+            Arc::new(move |req| {
+                handle_get_broker_consume_stats(
+                    &cc317,
+                    &st317,
+                    "broker-a",
+                    "127.0.0.1:10911",
+                    req,
+                )
+            }),
         );
     }
     let br = broker.clone();
