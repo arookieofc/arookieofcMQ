@@ -211,6 +211,33 @@
 //!   [`handle_consume_message_directly`] 注）→
 //!   `callConsumer(CONSUME_MESSAGE_DIRECTLY, request, group, clientId)`
 //!   （:1215-1216 行）。
+//! - code 29 → `searchOffsetByTimestamp`
+//!   （`AdminBrokerProcessor.java:164-165 行 case` + `:558-573 行`，4.9.2 tag）：
+//!   `SearchOffsetRequestHeader` 解码（:562-563 行，`@CFNotNull topic/queueId/
+//!   timestamp`）→ `getOffsetInQueueByTime(topic, queueId, timestamp)`（:565-566
+//!   行）→ `responseHeader.setOffset(offset)`（:568 行）→ SUCCESS +
+//!   remark null（:570-571 行）。解码失败 → `RemotingCommandException` 上抛，
+//!   netty 层 `catch (Throwable)` → SYSTEM_ERROR + exceptionSimpleDesc
+//!   （`NettyRemotingAbstract.java:235-243`）—— 仓内惯例 decode Err →
+//!   SYSTEM_ERROR + remark 直落，同归宿。
+//! - code 30 → `getMaxOffset`
+//!   （`AdminBrokerProcessor.java:166-167 行 case` + `:575-589 行`，4.9.2 tag）：
+//!   `GetMaxOffsetRequestHeader` 解码（:579-580 行）→
+//!   `getMaxOffsetInQueue(topic, queueId)`（:582 行，CQ null → 0 —— Java
+//!   `findConsumeQueue` :1197-1223 行 getOrCreate 恒建，null 分支防御性死
+//!   代码）→ setOffset（:584 行）→ SUCCESS + remark null（:586-588 行）。
+//! - code 31 → `getMinOffset`
+//!   （`AdminBrokerProcessor.java:168-169 行 case` + `:591-604 行`，4.9.2 tag）：
+//!   `GetMinOffsetRequestHeader` 解码（:595-596 行）→
+//!   `getMinOffsetInQueue(topic, queueId)`（:598 行，CQ null → -1 同防御性
+//!   死代码；真空队列走 CQ 内 `getMinLogicOffset/UNIT_SIZE` 恒 0）→
+//!   setOffset（:600 行）→ SUCCESS + remark null（:602-603 行）。
+//! - code 32 → `getEarliestMsgStoretime`
+//!   （`AdminBrokerProcessor.java:170-171 行 case` + `:606-620 行`，4.9.2 tag）：
+//!   `GetEarliestMsgStoretimeRequestHeader` 解码（:610-611 行）→
+//!   `getEarliestMessageTime(topic, queueId)`（:613-614 行，首单元 storeTime，
+//!   空 CQ → -1）→ `responseHeader.setTimestamp(timestamp)`（:616 行）→
+//!   SUCCESS + remark null（:617-619 行）。
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
 //! 本移植按 tag 直转形态落地，行号注均为 4.9.2 tag 行号。
@@ -2433,6 +2460,155 @@ pub fn handle_consume_message_directly<S: CheckSender>(
         header.client_id.as_deref().unwrap_or(""),
         &request,
     )
+}
+
+// ---------------------------------------------------------------------------
+// 29 SEARCH_OFFSET_BY_TIMESTAMP / 30 GET_MAX_OFFSET / 31 GET_MIN_OFFSET /
+// 32 GET_EARLIEST_MSG_STORETIME（AdminBrokerProcessor.java:558-620，4.9.2 tag；
+// 分发 case :164-171 行）
+// ---------------------------------------------------------------------------
+
+/// Java: `searchOffsetByTimestamp`
+///（`AdminBrokerProcessor.java:558-573`，4.9.2 tag；分发 `:164-165 行` case）。
+///
+/// - :562-563 行：`SearchOffsetRequestHeader` 解码（`@CFNotNull topic/queueId/
+///   timestamp`，`checkFields()` 空）→ 失败 `RemotingCommandException` 上抛，
+///   netty 层 `catch (Throwable)` → `SYSTEM_ERROR` + exceptionSimpleDesc
+///   （`NettyRemotingAbstract.java:235-243` 行）—— 仓内 decode Err →
+///   SYSTEM_ERROR + remark 直落同归宿（315/317/321 惯例）；
+/// - :565-566 行：`getOffsetInQueueByTime(topic, queueId, timestamp)`（store
+///   侧二分：CQ 无文件/单元回读落空 → 0；命中/邻位投影见
+///   `DefaultMessageStore::get_offset_in_queue_by_time` 注）；
+/// - :568 行：`responseHeader.setOffset(offset)` —— 响应自定义头经
+///   extFields 线格式（client 侧 `SearchOffsetResponseHeader::from_ext_fields`
+///   读 `"offset"` 键，query_processor.rs:310 行同款发射形）；
+/// - :570-571 行：SUCCESS + `setRemark(null)`。
+pub fn handle_search_offset_by_timestamp(
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :562-563 行 header 解码。
+    let header =
+        match crate::common::protocol_header::SearchOffsetRequestHeader::from_ext_fields(request)
+        {
+            Ok(h) => h,
+            Err(e) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some(e);
+                return resp;
+            }
+        };
+    // Java :565-566 行 store 二分查位点。
+    let offset = store.get_offset_in_queue_by_time(&header.topic, header.queue_id, header.timestamp);
+    // Java :568 行 setOffset（响应头 extFields 发射）+ :570-571 行 SUCCESS +
+    // setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.set_ext_field("offset", &offset.to_string());
+    resp
+}
+
+/// Java: `getMaxOffset`
+///（`AdminBrokerProcessor.java:575-589`，4.9.2 tag；分发 `:166-167 行` case）。
+///
+/// - :579-580 行：`GetMaxOffsetRequestHeader` 解码（`@CFNotNull topic/queueId`）；
+/// - :582 行：`getMaxOffsetInQueue(topic, queueId)` —— Java `findConsumeQueue`
+///   （`DefaultMessageStore.java:1197-1223` 行）getOrCreate 恒建空队列，
+///   `logic == null → return 0`（:704 行）为防御性死代码；空 CQ
+///   `getMaxOffsetInQueue()` = `mappedFileQueue.getMaxOffset() / UNIT_SIZE` = 0；
+/// - :584 行：setOffset（extFields `"offset"`）；
+/// - :586-588 行：SUCCESS + `setRemark(null)`。
+pub fn handle_get_max_offset(
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :579-580 行 header 解码。
+    let header =
+        match crate::common::protocol_header::GetMaxOffsetRequestHeader::from_ext_fields(request) {
+            Ok(h) => h,
+            Err(e) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some(e);
+                return resp;
+            }
+        };
+    // Java :582 行 store 查最大位点。
+    let offset = store.get_max_offset_in_queue(&header.topic, header.queue_id);
+    // Java :584 行 setOffset + :586-588 行 SUCCESS + setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.set_ext_field("offset", &offset.to_string());
+    resp
+}
+
+/// Java: `getMinOffset`
+///（`AdminBrokerProcessor.java:591-604`，4.9.2 tag；分发 `:168-169 行` case）。
+///
+/// - :595-596 行：`GetMinOffsetRequestHeader` 解码（`@CFNotNull topic/queueId`）；
+/// - :598 行：`getMinOffsetInQueue(topic, queueId)` —— `logic == null →
+///   return -1`（:713 行）同防御性死代码；空 CQ 走
+///   `getMinLogicOffset() / UNIT_SIZE`（`ConsumeQueue.java:375-377` 行，
+///   无删除路径恒 0）—— 即**空队列回 0 非 -1**；
+/// - :600 行：setOffset（extFields `"offset"`）；
+/// - :602-603 行：SUCCESS + `setRemark(null)`。
+pub fn handle_get_min_offset(
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :595-596 行 header 解码。
+    let header =
+        match crate::common::protocol_header::GetMinOffsetRequestHeader::from_ext_fields(request) {
+            Ok(h) => h,
+            Err(e) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some(e);
+                return resp;
+            }
+        };
+    // Java :598 行 store 查最小位点。
+    let offset = store.get_min_offset_in_queue(&header.topic, header.queue_id);
+    // Java :600 行 setOffset + :602-603 行 SUCCESS + setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.set_ext_field("offset", &offset.to_string());
+    resp
+}
+
+/// Java: `getEarliestMsgStoretime`
+///（`AdminBrokerProcessor.java:606-620`，4.9.2 tag；分发 `:170-171 行` case）。
+///
+/// - :610-611 行：`GetEarliestMsgStoretimeRequestHeader` 解码
+///   （`@CFNotNull topic/queueId`）；
+/// - :613-614 行：`getEarliestMessageTime(topic, queueId)` —— 首单元
+///   `minLogicOffset / CQ_STORE_UNIT_SIZE` → `getIndexBuffer` → 物理 offset
+///   回读 CommitLog storeTimestamp（`DefaultMessageStore.java:843-853` 行）；
+///   空 CQ `getIndexBuffer` null → -1（`getStoreTime` :855-868 行 null 分支）；
+/// - :616 行：`responseHeader.setTimestamp(timestamp)` —— extFields
+///   `"timestamp"`（client 侧 `GetEarliestMsgStoretimeResponseHeader`
+///   读键同源）；
+/// - :617-619 行：SUCCESS + `setRemark(null)`。
+pub fn handle_get_earliest_msg_storetime(
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :610-611 行 header 解码。
+    let header = match crate::common::protocol_header::GetEarliestMsgStoretimeRequestHeader::from_ext_fields(
+        request,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :613-614 行 store 查最早存储时间。
+    let timestamp = store.get_earliest_message_time(&header.topic, header.queue_id);
+    // Java :616 行 setTimestamp + :617-619 行 SUCCESS + setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.set_ext_field("timestamp", &timestamp.to_string());
+    resp
 }
 
 #[cfg(test)]
@@ -5185,6 +5361,301 @@ mod tests {
         assert_eq!(resp.opaque, 640);
         assert_eq!(resp.remark.as_deref(), Some("consumerGroup is null"));
         drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // --- 29/30/31/32 位点/时间查询四兄弟（AdminBrokerProcessor.java:558-620 行） ---
+
+    /// 329 装配：真 store（put + dispatch 建 CQ），无 ctx（四处理器纯存储面）。
+    fn offset_deps(
+        tag: &str,
+    ) -> (
+        crate::store::default_message_store::DefaultMessageStore,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin329_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        (store, dir)
+    }
+
+    /// Java :565-566 行二分查位点：3 条消息后，timestamp=0（全 storeTime > 0
+    /// → left_value 缺 → right 投影首单元）→ 0；远 future（全 storeTime <
+    /// ts → right_value 缺 → left 投影末单元）→ max-1；再经
+    /// `SearchOffsetResponseHeader::from_ext_fields` 客户端读法 round-trip
+    /// （wire 断言 extFields `"offset"` 键）。
+    #[test]
+    fn search_offset_happy_path_probes_and_roundtrip() {
+        let (store, dir) = offset_deps("r29_happy");
+        for i in 0..3 {
+            put_one_message(&store, "T29", 0, format!("m{}", i).as_bytes());
+        }
+        // timestamp=0 → 单元 0（首条）。
+        let req = admin_request(
+            RequestCode::SearchOffsetByTimestamp,
+            &[("topic", "T29"), ("queueId", "0"), ("timestamp", "0")],
+            641,
+        );
+        let resp = handle_search_offset_by_timestamp(&store, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 641);
+        assert_eq!(resp.remark, None);
+        let h = crate::common::protocol_header::SearchOffsetResponseHeader::from_ext_fields(&resp)
+            .unwrap();
+        assert_eq!(h.offset, 0);
+        // 远 future → 末单元（max-1 = 2）。
+        let req = admin_request(
+            RequestCode::SearchOffsetByTimestamp,
+            &[
+                ("topic", "T29"),
+                ("queueId", "0"),
+                ("timestamp", "4000000000000"),
+            ],
+            642,
+        );
+        let resp = handle_search_offset_by_timestamp(&store, &req);
+        let h = crate::common::protocol_header::SearchOffsetResponseHeader::from_ext_fields(&resp)
+            .unwrap();
+        assert_eq!(h.offset, 2);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :565-566 行精确命中面：单条消息的 storeTimestamp（经 32 同源
+    /// 路径读出）作 timestamp → 二分 target 命中单元 0 —— 29/32 两路
+    /// store 语义交叉一致性（非同式重言：二分 vs 直读索引单元）。
+    #[test]
+    fn search_offset_hits_exact_store_time() {
+        let (store, dir) = offset_deps("r29_exact");
+        put_one_message(&store, "T29X", 0, b"only");
+        let ts = store.get_earliest_message_time("T29X", 0);
+        assert!(ts > 0);
+        let req = admin_request(
+            RequestCode::SearchOffsetByTimestamp,
+            &[("topic", "T29X"), ("queueId", "0"), ("timestamp", &ts.to_string())],
+            643,
+        );
+        let resp = handle_search_offset_by_timestamp(&store, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        let h = crate::common::protocol_header::SearchOffsetResponseHeader::from_ext_fields(&resp)
+            .unwrap();
+        assert_eq!(h.offset, 0);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 空 CQ（findConsumeQueue getOrCreate 恒建、无单元）：Java
+    /// `max <= min → return 0`（ConsumeQueue.java:157-160 行 low/high 初形）
+    /// → byTime 0、max 0、min `getMinLogicOffset/UNIT_SIZE` 0、earliest
+    /// `getIndexBuffer` null → -1 —— 31 的 -1 分支（DMS :713 行）对空队列
+    /// 不可达（getOrCreate 恒建，null 仅防御性）。
+    #[test]
+    fn offset_quartet_empty_queue_semantics() {
+        let (store, dir) = offset_deps("r293132_empty");
+        let req = admin_request(
+            RequestCode::SearchOffsetByTimestamp,
+            &[("topic", "NoQ"), ("queueId", "5"), ("timestamp", "0")],
+            644,
+        );
+        let resp = handle_search_offset_by_timestamp(&store, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 644);
+        let h = crate::common::protocol_header::SearchOffsetResponseHeader::from_ext_fields(&resp)
+            .unwrap();
+        assert_eq!(h.offset, 0);
+
+        let req = admin_request(
+            RequestCode::GetMaxOffset,
+            &[("topic", "NoQ"), ("queueId", "5")],
+            645,
+        );
+        let resp = handle_get_max_offset(&store, &req);
+        let h = crate::common::protocol_header::GetMaxOffsetResponseHeader::from_ext_fields(&resp)
+            .unwrap();
+        assert_eq!(h.offset, 0);
+
+        let req = admin_request(
+            RequestCode::GetMinOffset,
+            &[("topic", "NoQ"), ("queueId", "5")],
+            646,
+        );
+        let resp = handle_get_min_offset(&store, &req);
+        let h = crate::common::protocol_header::GetMinOffsetResponseHeader::from_ext_fields(&resp)
+            .unwrap();
+        assert_eq!(h.offset, 0, "空 CQ getMinLogicOffset/UNIT_SIZE 恒 0，非 DMS :713 行防御 -1");
+
+        let req = admin_request(
+            RequestCode::GetEarliestMsgStoretime,
+            &[("topic", "NoQ"), ("queueId", "5")],
+            647,
+        );
+        let resp = handle_get_earliest_msg_storetime(&store, &req);
+        let h =
+            crate::common::protocol_header::GetEarliestMsgStoretimeResponseHeader::from_ext_fields(
+                &resp,
+            )
+            .unwrap();
+        assert_eq!(h.timestamp, -1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :562-563 行解码失败面：缺 topic/缺 timestamp/坏 queueId →
+    /// SYSTEM_ERROR + remark（req_str/req_i64 错误串）+ opaque 配对。
+    #[test]
+    fn search_offset_header_decode_errors() {
+        let (store, dir) = offset_deps("r29_hdr");
+        // 缺 topic。
+        let req = admin_request(
+            RequestCode::SearchOffsetByTimestamp,
+            &[("queueId", "0"), ("timestamp", "0")],
+            648,
+        );
+        let resp = handle_search_offset_by_timestamp(&store, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 648);
+        assert_eq!(resp.remark.as_deref(), Some("topic is null"));
+        // 缺 timestamp。
+        let req = admin_request(
+            RequestCode::SearchOffsetByTimestamp,
+            &[("topic", "T"), ("queueId", "0")],
+            649,
+        );
+        let resp = handle_search_offset_by_timestamp(&store, &req);
+        assert_eq!(resp.remark.as_deref(), Some("timestamp is null"));
+        // 坏 queueId（Java @CFNotNull Integer 解析抛错 → 同归宿）。
+        let req = admin_request(
+            RequestCode::SearchOffsetByTimestamp,
+            &[("topic", "T"), ("queueId", "x"), ("timestamp", "0")],
+            650,
+        );
+        let resp = handle_search_offset_by_timestamp(&store, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 650);
+        assert_eq!(resp.remark.as_deref(), Some("queueId format wrong"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :579-580/:582 行：1 条消息 → max 1（单元数）；30 解码失败三形
+    /// （缺 topic/缺 queueId/坏 queueId）。
+    #[test]
+    fn get_max_offset_happy_and_decode_errors() {
+        let (store, dir) = offset_deps("r30");
+        put_one_message(&store, "T30", 2, b"one");
+        let req = admin_request(RequestCode::GetMaxOffset, &[("topic", "T30"), ("queueId", "2")], 651);
+        let resp = handle_get_max_offset(&store, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 651);
+        assert_eq!(resp.remark, None);
+        let h = crate::common::protocol_header::GetMaxOffsetResponseHeader::from_ext_fields(&resp)
+            .unwrap();
+        assert_eq!(h.offset, 1);
+        // 缺 topic / 缺 queueId / 坏 queueId。
+        let req = admin_request(RequestCode::GetMaxOffset, &[("queueId", "0")], 652);
+        let resp = handle_get_max_offset(&store, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("topic is null"));
+        let req = admin_request(RequestCode::GetMaxOffset, &[("topic", "T")], 653);
+        let resp = handle_get_max_offset(&store, &req);
+        assert_eq!(resp.remark.as_deref(), Some("queueId is null"));
+        let req = admin_request(RequestCode::GetMaxOffset, &[("topic", "T"), ("queueId", "1.5")], 654);
+        let resp = handle_get_max_offset(&store, &req);
+        assert_eq!(resp.remark.as_deref(), Some("queueId format wrong"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :595-596/:598 行：put 后 min 0（无删除路径
+    /// `getMinLogicOffset` 恒 0）；31 解码失败三形同 30。
+    #[test]
+    fn get_min_offset_happy_and_decode_errors() {
+        let (store, dir) = offset_deps("r31");
+        put_one_message(&store, "T31", 0, b"one");
+        let req = admin_request(RequestCode::GetMinOffset, &[("topic", "T31"), ("queueId", "0")], 655);
+        let resp = handle_get_min_offset(&store, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 655);
+        let h = crate::common::protocol_header::GetMinOffsetResponseHeader::from_ext_fields(&resp)
+            .unwrap();
+        assert_eq!(h.offset, 0);
+        let req = admin_request(RequestCode::GetMinOffset, &[("queueId", "0")], 656);
+        let resp = handle_get_min_offset(&store, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("topic is null"));
+        let req = admin_request(RequestCode::GetMinOffset, &[("topic", "T")], 657);
+        let resp = handle_get_min_offset(&store, &req);
+        assert_eq!(resp.remark.as_deref(), Some("queueId is null"));
+        let req = admin_request(RequestCode::GetMinOffset, &[("topic", "T"), ("queueId", "zz")], 658);
+        let resp = handle_get_min_offset(&store, &req);
+        assert_eq!(resp.remark.as_deref(), Some("queueId format wrong"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :610-611/:613-614 行：put 后 earliest = 首单元 storeTime（>0，
+    /// 与 `get_message_store_timestamp(topic,q,0)` 同源同值）；空 → -1；
+    /// 32 解码失败三形。
+    #[test]
+    fn get_earliest_msg_storetime_happy_and_decode_errors() {
+        let (store, dir) = offset_deps("r32");
+        put_one_message(&store, "T32", 0, b"one");
+        let req = admin_request(
+            RequestCode::GetEarliestMsgStoretime,
+            &[("topic", "T32"), ("queueId", "0")],
+            659,
+        );
+        let resp = handle_get_earliest_msg_storetime(&store, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 659);
+        assert_eq!(resp.remark, None);
+        let h =
+            crate::common::protocol_header::GetEarliestMsgStoretimeResponseHeader::from_ext_fields(
+                &resp,
+            )
+            .unwrap();
+        assert!(h.timestamp > 0);
+        assert_eq!(
+            h.timestamp,
+            store.get_message_store_timestamp("T32", 0, 0),
+            "首单元 storeTime 与直读索引单元同源"
+        );
+        // 空队列 → -1（getIndexBuffer null）。
+        let req = admin_request(
+            RequestCode::GetEarliestMsgStoretime,
+            &[("topic", "T32E"), ("queueId", "0")],
+            660,
+        );
+        let resp = handle_get_earliest_msg_storetime(&store, &req);
+        let h =
+            crate::common::protocol_header::GetEarliestMsgStoretimeResponseHeader::from_ext_fields(
+                &resp,
+            )
+            .unwrap();
+        assert_eq!(h.timestamp, -1);
+        // 缺 topic / 缺 queueId / 坏 queueId。
+        let req = admin_request(RequestCode::GetEarliestMsgStoretime, &[("queueId", "0")], 661);
+        let resp = handle_get_earliest_msg_storetime(&store, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("topic is null"));
+        let req = admin_request(RequestCode::GetEarliestMsgStoretime, &[("topic", "T")], 662);
+        let resp = handle_get_earliest_msg_storetime(&store, &req);
+        assert_eq!(resp.remark.as_deref(), Some("queueId is null"));
+        let req = admin_request(
+            RequestCode::GetEarliestMsgStoretime,
+            &[("topic", "T"), ("queueId", "q")],
+            663,
+        );
+        let resp = handle_get_earliest_msg_storetime(&store, &req);
+        assert_eq!(resp.remark.as_deref(), Some("queueId format wrong"));
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
