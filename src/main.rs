@@ -25,8 +25,10 @@ use arookieofcMQ::broker::admin_processor::{
     handle_get_broker_consume_stats, handle_get_consume_stats, handle_get_consumer_connection_list,
     handle_get_consumer_running_info, handle_get_consumer_status,
     handle_get_producer_connection_list, handle_get_system_topic_list_from_broker,
+    handle_get_earliest_msg_storetime, handle_get_max_offset, handle_get_min_offset,
     handle_query_consume_queue, handle_query_consume_time_span, handle_query_correction_offset,
-    handle_query_topic_consume_by_who, handle_reset_offset, handle_view_broker_stats_data,
+    handle_query_topic_consume_by_who, handle_reset_offset, handle_search_offset_by_timestamp,
+    handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::client_manager::{
@@ -412,6 +414,31 @@ fn main() {
             Arc::new(move |req| {
                 handle_consume_message_directly(&ac309, &cc309, &st309, "broker-a", req)
             }),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :164-171 行）29/30/31/32 →
+        // searchOffsetByTimestamp / getMaxOffset / getMinOffset /
+        // getEarliestMsgStoretime：四码同形 —— 请求头解码 → 一次 store 查询 →
+        // 响应头字段经 extFields 回写（"offset"/"timestamp"）→ SUCCESS +
+        // remark null。纯存储注入（client_ctx 不参与）。
+        let st29 = ctx.message_store.clone();
+        broker.register_processor(
+            RequestCode::SearchOffsetByTimestamp,
+            Arc::new(move |req| handle_search_offset_by_timestamp(&st29, req)),
+        );
+        let st30 = ctx.message_store.clone();
+        broker.register_processor(
+            RequestCode::GetMaxOffset,
+            Arc::new(move |req| handle_get_max_offset(&st30, req)),
+        );
+        let st31 = ctx.message_store.clone();
+        broker.register_processor(
+            RequestCode::GetMinOffset,
+            Arc::new(move |req| handle_get_min_offset(&st31, req)),
+        );
+        let st32 = ctx.message_store.clone();
+        broker.register_processor(
+            RequestCode::GetEarliestMsgStoretime,
+            Arc::new(move |req| handle_get_earliest_msg_storetime(&st32, req)),
         );
     }
     let br = broker.clone();
