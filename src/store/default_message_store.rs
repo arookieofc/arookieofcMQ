@@ -1502,6 +1502,27 @@ impl DefaultMessageStore {
         })
     }
 
+    /// Java: DefaultMessageStore#getEarliestMessageTime(topic, queueId)
+    ///（843-854 行）—— `findConsumeQueue` → `minLogicOffset /
+    /// CQ_STORE_UNIT_SIZE` 取首单元索引 → `getIndexBuffer` → 单元物理偏移
+    /// 回读 CommitLog 的 `storeTimestamp`（Java 经 `getStoreTime`（:856-867 行）
+    /// → `pickupStoreTimestamp`；仓内等价路径 `get_message(phy).store_timestamp`，
+    /// 同 `get_message_store_timestamp` 的闭包约定）；null/异常 → `-1`。
+    /// 空队列（无索引文件）`getIndexBuffer` null 同 `-1`。
+    pub fn get_earliest_message_time(&self, topic: &str, queue_id: i32) -> i64 {
+        let cq = self.find_consume_queue(topic, queue_id);
+        // Java :847 行 minLogicOffset / CQ_STORE_UNIT_SIZE —— 仓内等价
+        // `min_offset_in_queue()`（字节→单元换算同式）。两段顺序加锁
+        //（321 教训：同对象不嵌套持锁）。
+        let start_index = cq.lock().unwrap().min_offset_in_queue();
+        cq.lock()
+            .unwrap()
+            .get_index_buffer(start_index)
+            .and_then(|(phy, _size, _tags)| self.commit_log.get_message(phy))
+            .map(|m| m.store_timestamp)
+            .unwrap_or(-1)
+    }
+
     /// Java: DefaultMessageStore#getMessageStoreTimeStamp(topic, queueId,
     /// consumeQueueOffset)（878-885 行）—— `findConsumeQueue` → `getIndexBuffer`
     /// → 单元物理偏移回读 CommitLog 的 `storeTimestamp`（Java 经
