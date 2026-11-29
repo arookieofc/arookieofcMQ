@@ -399,11 +399,36 @@ impl ConsumerManager {
     /// 组订阅表命中该 topic 即“有订阅”（`SubscriptionData` 本体是过滤语义；
     /// 此处仅存续判定，供 `ConsumerOffsetManager#scanUnsubscribedTopic`）。
     pub fn has_subscription(&self, group: &str, topic: &str) -> bool {
+        self.find_subscription_data(group, topic).is_some()
+    }
+
+    /// Java: `ConsumerManager#findSubscriptionData(group, topic)`
+    ///（ConsumerManager.java:55-62 行）—— `consumerTable` 命中组 → 组的
+    /// `subscriptionTable` 取该 topic；组缺席或 topic 未订阅 → `None`
+    ///（Java 返回 null）。`SubscriptionData` 本体是过滤语义载体，此处存
+    /// `(subString, subVersion)` 精简形态（见字段注），返回该二元组。
+    pub fn find_subscription_data(
+        &self,
+        group: &str,
+        topic: &str,
+    ) -> Option<(String, i64)> {
         self.subscriptions
             .lock()
             .unwrap()
             .get(group)
-            .is_some_and(|topics| topics.contains_key(topic))
+            .and_then(|topics| topics.get(topic).cloned())
+    }
+
+    /// Java: `ConsumerManager#findSubscriptionDataCount(group)`
+    ///（ConsumerManager.java:68-75 行）—— 组的 `subscriptionTable.size()`；
+    /// 组缺席 → `0`（Java `consumerTable.get(group)` 为 null 不取 size）。
+    pub fn find_subscription_data_count(&self, group: &str) -> usize {
+        self.subscriptions
+            .lock()
+            .unwrap()
+            .get(group)
+            .map(|topics| topics.len())
+            .unwrap_or(0)
     }
 }
 

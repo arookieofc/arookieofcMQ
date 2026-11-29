@@ -1502,6 +1502,28 @@ impl DefaultMessageStore {
         })
     }
 
+    /// Java: DefaultMessageStore#getMessageStoreTimeStamp(topic, queueId,
+    /// consumeQueueOffset)（878-885 行）—— `findConsumeQueue` → `getIndexBuffer`
+    /// → 单元物理偏移回读 CommitLog 的 `storeTimestamp`（Java 经
+    /// `ConsumeQueue#getStoreTime` → `CommitLog#pickupStoreTimestamp`；
+    /// 仓内既有等价路径 `get_message(phy).store_timestamp`，同
+    /// `get_offset_in_queue_by_time` 的闭包约定）；null/异常 → `-1`
+    ///（Java getStoreTime 的 fallback）。
+    pub fn get_message_store_timestamp(
+        &self,
+        topic: &str,
+        queue_id: i32,
+        consume_queue_offset: i64,
+    ) -> i64 {
+        let cq = self.find_consume_queue(topic, queue_id);
+        cq.lock()
+            .unwrap()
+            .get_index_buffer(consume_queue_offset)
+            .and_then(|(phy, _size, _tags)| self.commit_log.get_message(phy))
+            .map(|m| m.store_timestamp)
+            .unwrap_or(-1)
+    }
+
     /// Java: getMaxOffsetInQueue(topic, queueId)
     pub fn get_max_offset_in_queue(&self, topic: &str, queue_id: i32) -> i64 {
         let cq = self.find_consume_queue(topic, queue_id);
