@@ -343,6 +343,19 @@ impl ScheduleMessageService {
         format!("{{\"offsetTable\":{{{}}}}}", body)
     }
 
+    /// 测试辅助：直写延迟位点表（Java 侧 offsetTable 由投递线程推进；
+    /// 45 getAllDelayOffset 测试构造非空表用）。
+    #[cfg(test)]
+    pub fn offset_table_insert_for_test(&mut self, level: i32, offset: i64) {
+        self.offset_table.insert(level, offset);
+    }
+
+    /// 测试辅助：读延迟位点（decode round-trip 断言用）。
+    #[cfg(test)]
+    pub fn delay_offset_for_test(&self, level: i32) -> Option<i64> {
+        self.offset_table.get(&level).copied()
+    }
+
     /// Java: `ScheduleMessageService#decode`（215-220 行）——
     /// `DelayOffsetSerializeWrapper.fromJson` 后 `offsetTable.putAll`（合并，非替换）。
     /// 空白串 → 无操作 true（Java: fromJson 得 null → 保留原表）；

@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arookieofcMQ::broker::admin_processor::{
-    handle_get_broker_consume_stats, handle_get_consume_stats,
-    handle_get_consumer_connection_list, handle_get_consumer_status,
+    handle_get_all_consumer_offset, handle_get_all_delay_offset, handle_get_broker_consume_stats,
+    handle_get_consume_stats, handle_get_consumer_connection_list, handle_get_consumer_status,
     handle_get_producer_connection_list, handle_query_consume_queue, handle_reset_offset,
     handle_view_broker_stats_data,
 };
@@ -317,6 +317,21 @@ fn main() {
         broker.register_processor(
             RequestCode::GetConsumeStats,
             Arc::new(move |req| handle_get_consume_stats(&cc208, &st208, "broker-a", req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :192-195 行）43/45 →
+        // getAllConsumerOffset / getAllDelayOffset：无请求头，encode 非空
+        // setBody + SUCCESS；空 → SYSTEM_ERROR + No … in this broker。
+        // 43 状态源 client_ctx（offset manager 活实例）；45 存储注入
+        //（schedule_message_service 归 DMS 持有）。
+        let cc43 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::GetAllConsumerOffset,
+            Arc::new(move |req| handle_get_all_consumer_offset(&cc43, req)),
+        );
+        let st45 = ctx.message_store.clone();
+        broker.register_processor(
+            RequestCode::GetAllDelayOffset,
+            Arc::new(move |req| handle_get_all_delay_offset(&st45, req)),
         );
     }
     let br = broker.clone();
