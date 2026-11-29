@@ -285,16 +285,30 @@ impl FilterServerManager {
         self.started.load(Ordering::SeqCst)
     }
 
-    /// Java: `registerFilterServer(channel, filterServerAddr)` ——
-    /// 登记/刷新（channel-less 以 addr 为键；`lastUpdateTimestamp = now`）。
-    pub fn register_filter_server(&self, addr: &str) {
-        self.table.lock().unwrap().insert(
-            addr.to_string(),
-            FilterServerInfo {
-                addr: addr.to_string(),
-                last_update_millis: now_millis(),
-            },
-        );
+    /// Java: `registerFilterServer(channel, filterServerAddr)`
+    ///（FilterServerManager.java:101-112 行）：命中 → **只续时戳**不覆写
+    ///（:104 行 setLastUpdateTimestamp）；缺失 → 新建 + put（:106-109 行）
+    /// + 打 `Receive a New Filter Server` 日志（:110 行）—— channel-less
+    /// 以 addr 为表键；日志行 → 返回 `bool`（true = miss/新建）供调用方
+    /// 记录，见 deviations。
+    pub fn register_filter_server(&self, addr: &str) -> bool {
+        let mut table = self.table.lock().unwrap();
+        match table.get_mut(addr) {
+            Some(info) => {
+                info.last_update_millis = now_millis();
+                false
+            }
+            None => {
+                table.insert(
+                    addr.to_string(),
+                    FilterServerInfo {
+                        addr: addr.to_string(),
+                        last_update_millis: now_millis(),
+                    },
+                );
+                true
+            }
+        }
     }
 
     /// Java: `scanNotActiveChannel()`（114-127 行：`FILTER_SERVER_MAX_IDLE_TIME_MILLS`
@@ -321,6 +335,14 @@ impl FilterServerManager {
     pub fn creation_shortfall(&self, filter_server_nums: i32) -> usize {
         let live = self.table.lock().unwrap().len() as i32;
         (filter_server_nums - live).max(0) as usize
+    }
+
+    /// 测试清点面（仅 cfg(test) 可见）：全部表键 addr（条目数/键名断言）。
+    #[cfg(test)]
+    pub fn test_only_scan_all(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.table.lock().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
     }
 
     /// Java: `buildStartCommand()`（76-95 行）纯拼装半段 ——
@@ -1173,7 +1195,8 @@ mod tests {
         assert!(!f.is_started());
         f.start();
         assert!(f.is_started());
-        f.register_filter_server("10.0.0.1:5678");
+        assert!(f.register_filter_server("10.0.0.1:5678"), "miss → true（新建）");
+        assert!(!f.register_filter_server("10.0.0.1:5678"), "hit → false（只续时戳）");
         assert_eq!(f.creation_shortfall(2), 1);
         assert_eq!(f.creation_shortfall(0), 0);
         // 新注册未过期 → 不摘除。
