@@ -31,8 +31,11 @@ use arookieofcMQ::broker::admin_processor::{
     handle_get_max_offset, handle_get_min_offset, handle_query_consume_queue,
     handle_query_consume_time_span, handle_query_correction_offset,
     handle_query_topic_consume_by_who, handle_lock_batch_mq, handle_reset_offset,
-    handle_search_offset_by_timestamp, handle_unlock_batch_mq,
-    handle_update_and_create_topic, handle_update_broker_config, handle_view_broker_stats_data,
+    handle_search_offset_by_timestamp,
+    handle_delete_subscription_group, handle_get_all_subscription_group,
+    handle_unlock_batch_mq,
+    handle_update_and_create_subscription_group, handle_update_and_create_topic,
+    handle_update_broker_config, handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::controller::{BrokerConfiguration, BrokerControllerConfig};
@@ -499,6 +502,27 @@ fn main() {
         broker.register_processor(
             RequestCode::GetAllTopicConfig,
             Arc::new(move |req| handle_get_all_topic_config(&cc21, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :178-183 行）200/201/207
+        // → updateAndCreateSubscriptionGroup / getAllSubscriptionGroup /
+        // deleteSubscriptionGroup：200 body 解码（NPE face 直落；config 非
+        // null 才 updateSubscriptionGroupConfig）；201 encode() 整包回 body；
+        // 207 deleteSubscriptionGroupConfig + removeOffset 门 +
+        // autoDeleteUnusedStats 门。状态源 client_ctx（订阅组活实例）。
+        let cc200 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::UpdateAndCreateSubscriptionGroup,
+            Arc::new(move |req| handle_update_and_create_subscription_group(&cc200, req)),
+        );
+        let cc201 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::GetAllSubscriptionGroupConfig,
+            Arc::new(move |req| handle_get_all_subscription_group(&cc201, req)),
+        );
+        let cc207 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::DeleteSubscriptionGroup,
+            Arc::new(move |req| handle_delete_subscription_group(&cc207, req)),
         );
         // Java: AdminBrokerProcessor 分发（4.9.2 tag :160-163 行）25/26 →
         // updateBrokerConfig / getBrokerConfig：25 body 解析 Properties 后
