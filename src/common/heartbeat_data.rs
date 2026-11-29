@@ -74,7 +74,8 @@ pub enum ConsumeType {
 
 impl ConsumeType {
     /// Java `Enum#name()` 在 fastjson 枚举序列化中的取值。
-    fn as_str(&self) -> &'static str {
+    /// `pub(crate)`：322 getConsumerConnectionList 编码器按枚举名上线。
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             ConsumeType::ConsumeActively => "CONSUME_ACTIVELY",
             ConsumeType::ConsumePassively => "CONSUME_PASSIVELY",
@@ -102,7 +103,8 @@ pub enum MessageModel {
 
 impl MessageModel {
     /// Java `Enum#name()` 在 fastjson 枚举序列化中的取值。
-    fn as_str(&self) -> &'static str {
+    /// `pub(crate)`：322 getConsumerConnectionList 编码器按枚举名上线。
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             MessageModel::Broadcasting => "BROADCASTING",
             MessageModel::Clustering => "CLUSTERING",
@@ -138,7 +140,8 @@ pub enum ConsumeFromWhere {
 
 impl ConsumeFromWhere {
     /// Java `Enum#name()` 在 fastjson 枚举序列化中的取值。
-    fn as_str(&self) -> &'static str {
+    /// `pub(crate)`：322 getConsumerConnectionList 编码器按枚举名上线。
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             ConsumeFromWhere::ConsumeFromLastOffset => "CONSUME_FROM_LAST_OFFSET",
             ConsumeFromWhere::ConsumeFromLastOffsetAndFromMinWhenBootFirst => {

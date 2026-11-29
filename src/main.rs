@@ -20,8 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arookieofcMQ::broker::admin_processor::{
-    handle_get_broker_consume_stats, handle_get_consumer_status, handle_query_consume_queue,
-    handle_reset_offset, handle_view_broker_stats_data,
+    handle_get_broker_consume_stats, handle_get_consumer_connection_list,
+    handle_get_consumer_status, handle_query_consume_queue, handle_reset_offset,
+    handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::client_manager::{
@@ -286,6 +287,15 @@ fn main() {
         broker.register_processor(
             RequestCode::QueryConsumeQueue,
             Arc::new(move |req| handle_query_consume_queue(&st321, &cc321, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :186-187 行）322 →
+        // getConsumerConnectionList：组在线 → 连接列表 + 组级三元 + 订阅表整表
+        // encode 成 body；离线 → CONSUMER_NOT_ONLINE。状态源取 client_ctx
+        //（consumerManager 活实例），无存储依赖。
+        let cc322 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::GetConsumerConnectionList,
+            Arc::new(move |req| handle_get_consumer_connection_list(&cc322, req)),
         );
     }
     let br = broker.clone();

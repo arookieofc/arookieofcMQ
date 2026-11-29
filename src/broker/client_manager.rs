@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::common::data_version::DataVersion;
-use crate::common::heartbeat_data::HeartbeatData;
+use crate::common::heartbeat_data::{ConsumeFromWhere, ConsumeType, HeartbeatData, MessageModel};
 use crate::common::{mix_all, perm_name, topic_validator};
-use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
+use crate::remoting::command::{LanguageCode, RemotingCommand, RequestCode, ResponseCode};
 
 // ---------------------------------------------------------------------------
 // MixAll 系统组本地定义 —— 对齐 `org.apache.rocketmq.common.MixAll`
@@ -63,20 +63,40 @@ pub const PRODUCER_CHANNEL_EXPIRED_TIMEOUT_MILLIS: i64 = 1000 * 120;
 // 会话数据 —— 对齐 org.apache.rocketmq.broker.client.*
 // ---------------------------------------------------------------------------
 
-/// Java: ClientChannelInfo（channel 简化为 clientId + 最近心跳）
+/// Java: ClientChannelInfo（channel 简化为 clientId + 最近心跳）。
+/// `language/version` 对齐 Java 4-arg 构造器（`ClientChannelInfo.java:17-22`）：
+/// 心跳注册链路自 `RemotingCommand` 协议头取 `request.getLanguage()/
+/// request.getVersion()`（`ClientManageProcessor.java:78-82 行`）。
+/// Java `ClientChannelInfo(Channel)` 单参构造 → `(channel, null, null, 0)`；
+/// Rust 无该构造调用面，language 以 `None` 起（= Java null）。
 #[derive(Debug, Clone)]
 pub struct ClientChannelInfo {
     /// Java: clientId（IP@instanceName@randomUUID 的生产端格式）
     pub client_id: String,
+    /// Java: language（心跳 RemotingCommand 协议头；Java 可 null）
+    pub language: Option<LanguageCode>,
+    /// Java: version（心跳 RemotingCommand 协议版本号；Java int）
+    pub version: i32,
     /// Java: channel 最近活跃时间（System.currentTimeMillis）
     pub last_update_timestamp: i64,
 }
 
-/// Java: ConsumerGroupInfo —— group → 在线消费者集合
+/// Java: ConsumerGroupInfo —— group → 在线消费者集合。
+/// 组级三元 `consume_type/message_model/consume_from_where` 对齐
+/// `ConsumerGroupInfo.java:26-28` 的三个 volatile 字段：`updateChannel`
+/// （:100-134 行）**无条件覆写**（`this.consumeType = consumeType; …` 先于
+/// channel 判定）；subscriptionTable 本体存于 `ConsumerManager.subscriptions`
+///（见字段注），此处不重复持有。
 #[derive(Debug, Default)]
 pub struct ConsumerGroupInfo {
     /// Java: clientChannelInfoTable: channelId → ClientChannelInfo
     pub channel_info_table: Mutex<HashMap<String, ClientChannelInfo>>,
+    /// Java: consumeType（volatile，updateChannel 无条件覆写）；None = Java null
+    pub consume_type: Option<ConsumeType>,
+    /// Java: messageModel（volatile，同上）；None = Java null
+    pub message_model: Option<MessageModel>,
+    /// Java: consumeFromWhere（volatile，同上）；None = Java null
+    pub consume_from_where: Option<ConsumeFromWhere>,
 }
 
 impl ConsumerGroupInfo {
@@ -125,6 +145,8 @@ impl ConsumerManager {
             let is_new = !channels.contains_key(client_id);
             channels.insert(client_id.to_string(), ClientChannelInfo {
                 client_id: client_id.to_string(),
+                language: None,
+                version: 0,
                 last_update_timestamp: now_millis(),
             });
             is_new
@@ -134,9 +156,10 @@ impl ConsumerManager {
 
     /// Java: `ConsumerManager#registerConsumer(group, clientChannelInfo, consumeType,
     /// messageModel, consumeFromWhere, subList, isNotifyConsumerIdsChangedEnable)`
-    /// 的 changed 计算（r1||r2），`consumeType/messageModel/consumeFromWhere` 的
-    /// 分组存储在本文件范围外（仅 rebalance 消费模式相关），只取 changed 语义：
-    /// - r1：`ConsumerGroupInfo#updateChannel` —— 新 channel（本表无此 clientId）→ true，
+    /// 的 changed 计算（r1||r2）：
+    /// - r1：`ConsumerGroupInfo#updateChannel`（`ConsumerGroupInfo.java:100-134`）——
+    ///   组级三元 `consumeType/messageModel/consumeFromWhere` **无条件覆写**
+    ///   （:101-103，先于 channel 判定）；新 channel（本表无此 clientId）→ true，
     ///   存量 channel 仅刷新 `lastUpdateTimestamp` → false；
     /// - r2：`ConsumerGroupInfo#updateSubscription` —— 新增 topic → true；
     ///   存量 topic 被本次心跳遗漏 → 删除 + true；
@@ -145,22 +168,38 @@ impl ConsumerManager {
     ///   同 topic 且版本不更大 → 保留旧值。
     ///
     /// `channel_addr` 为 "" 时保留地址表旧值（见字段注）；`sub_table` 为
-    /// topic → (subString, subVersion)。
+    /// topic → (subString, subVersion)；`language/version` 取心跳 RemotingCommand
+    /// 协议头（`ClientManageProcessor.java:78-82`：`new ClientChannelInfo(channel,
+    /// clientId, request.getLanguage(), request.getVersion())`），存量通道同样刷新
+    /// （Java `updateChannel` 对 infoOld 也刷 lastUpdateTimestamp，language/version
+    /// 随重构造更新——Netty 通道复用，协议头随最新心跳）。
+    #[allow(clippy::too_many_arguments)]
     pub fn register_consumer_with_subscription(
         &self,
         group: &str,
         client_id: &str,
         channel_addr: &str,
+        language: Option<LanguageCode>,
+        version: i32,
+        consume_type: Option<ConsumeType>,
+        message_model: Option<MessageModel>,
+        consume_from_where: Option<ConsumeFromWhere>,
         sub_table: &HashMap<String, (String, i64)>,
     ) -> bool {
-        // r1 —— 对齐 updateChannel：新 client → true，存量仅刷新时间戳
+        // r1 —— 对齐 updateChannel：三元无条件覆写 + 新 client → true，
+        // 存量仅刷新时间戳（与 language/version 一并随最新心跳刷新）
         let r1 = {
             let mut table = self.consumer_table.lock().unwrap();
             let info = table.entry(group.to_string()).or_default();
+            info.consume_type = consume_type;
+            info.message_model = message_model;
+            info.consume_from_where = consume_from_where;
             let mut channels = info.channel_info_table.lock().unwrap();
             let is_new = !channels.contains_key(client_id);
             channels.insert(client_id.to_string(), ClientChannelInfo {
                 client_id: client_id.to_string(),
+                language,
+                version,
                 last_update_timestamp: now_millis(),
             });
             is_new
@@ -243,8 +282,27 @@ impl ConsumerManager {
     /// Java: getConsumerGroupInfo
     pub fn get_consumer_group_info(&self, group: &str) -> Option<ConsumerGroupInfoSnapshot> {
         let table = self.consumer_table.lock().unwrap();
-        table.get(group).map(|info| ConsumerGroupInfoSnapshot {
-            client_ids: info.get_all_client_id(),
+        let addrs = self.channel_addrs.lock().unwrap();
+        table.get(group).map(|info| {
+            let connections = info
+                .channel_info_table
+                .lock()
+                .unwrap()
+                .values()
+                .map(|c| ConsumerConnectionSnapshot {
+                    client_id: c.client_id.clone(),
+                    language: c.language,
+                    version: c.version,
+                    client_addr: addrs.get(&c.client_id).cloned(),
+                })
+                .collect();
+            ConsumerGroupInfoSnapshot {
+                client_ids: info.get_all_client_id(),
+                consume_type: info.consume_type,
+                message_model: info.message_model,
+                consume_from_where: info.consume_from_where,
+                connections,
+            }
         })
     }
 
@@ -430,11 +488,47 @@ impl ConsumerManager {
             .map(|topics| topics.len())
             .unwrap_or(0)
     }
+
+    /// Java: `ConsumerGroupInfo#getSubscriptionTable()`（`ConsumerGroupInfo.java:54-56`）
+    /// —— 组订阅表全量（322 `getConsumerConnectionList` 的
+    /// `bodydata.getSubscriptionTable().putAll(...)` 整表拷贝源）。
+    /// 组缺席 → 空表（Java 该路径仅在 `consumerGroupInfo != null` 后取，
+    /// 存量组的表可空；组缺席时 322 已先行 offline 直返，不可达）。
+    pub fn find_subscription_table(&self, group: &str) -> HashMap<String, (String, i64)> {
+        self.subscriptions
+            .lock()
+            .unwrap()
+            .get(group)
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
-/// ConsumerGroupInfo 的只读快照（避免跨锁借用）
+/// ConsumerGroupInfo 的只读快照（避免跨锁借用）。
+/// `client_ids` 供 getConsumerListByGroup（Java getAllClientId）；
+/// 其余字段供 322 getConsumerConnectionList（Java 直接读 ConsumerGroupInfo）。
 pub struct ConsumerGroupInfoSnapshot {
     pub client_ids: Vec<String>,
+    /// Java: getConsumeType（组级三元，updateChannel 无条件覆写；None = Java null）
+    pub consume_type: Option<ConsumeType>,
+    pub message_model: Option<MessageModel>,
+    pub consume_from_where: Option<ConsumeFromWhere>,
+    /// Java: channelInfoTable 逐通道 + `RemotingHelper.parseChannelRemoteAddr`
+    /// （322 Connection 投影；HashMap 值序无序）。language None = Java null。
+    pub connections: Vec<ConsumerConnectionSnapshot>,
+}
+
+/// Java: 322 `Connection` 投影条目（`ClientChannelInfo` 的 clientId/language/
+/// version + `parseChannelRemoteAddr(channel)` 的 clientAddr）。
+pub struct ConsumerConnectionSnapshot {
+    pub client_id: String,
+    /// Java: `ClientChannelInfo.language`（心跳协议头；None = Java null）
+    pub language: Option<LanguageCode>,
+    /// Java: `ClientChannelInfo.version`（int）
+    pub version: i32,
+    /// channel_addrs 命中 → Some(addr)；缺失 → None（编码器按 "" 上线 ——
+    /// Java `parseChannelRemoteAddr` null channel 回落 ""，恒非 null 恒写线）。
+    pub client_addr: Option<String>,
 }
 
 /// Java: `ProducerManager` 的通道条目（`ClientChannelInfo` 的 std-only 形态）。
@@ -2533,6 +2627,11 @@ fn heart_beat_with_body(
             group,
             client_id,
             channel_addr,
+            Some(request.language),
+            request.version as i32,
+            consumer.consume_type,
+            consumer.message_model,
+            consumer.consume_from_where,
             &subscriptions,
         );
         // Java 114-118 行：changed 才 `handle(CHANGE)`（且受门控）；
