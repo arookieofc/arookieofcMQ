@@ -20,10 +20,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arookieofcMQ::broker::admin_processor::{
-    handle_get_all_consumer_offset, handle_get_all_delay_offset, handle_get_broker_consume_stats,
-    handle_get_consume_stats, handle_get_consumer_connection_list, handle_get_consumer_status,
-    handle_get_producer_connection_list, handle_query_consume_queue, handle_query_consume_time_span,
-    handle_query_topic_consume_by_who, handle_reset_offset, handle_view_broker_stats_data,
+    handle_clean_expired_consume_queue, handle_clean_unused_topic, handle_get_all_consumer_offset,
+    handle_get_all_delay_offset, handle_get_broker_consume_stats, handle_get_consume_stats,
+    handle_get_consumer_connection_list, handle_get_consumer_status,
+    handle_get_producer_connection_list, handle_get_system_topic_list_from_broker,
+    handle_query_consume_queue, handle_query_consume_time_span, handle_query_topic_consume_by_who,
+    handle_reset_offset, handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::client_manager::{
@@ -349,6 +351,25 @@ fn main() {
             Arc::new(move |req| {
                 handle_query_consume_time_span(&cc303, &st303, "broker-a", req)
             }),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :206-211 行）305/306/316
+        // → getSystemTopicListFromBroker / cleanExpiredConsumeQueue /
+        // cleanUnusedTopic：三码均无请求头解码、无失败分支。305 无状态
+        //（系统 topic 静态集）；306/316 存储注入（clean 方法归 DMS）。
+        broker.register_processor(
+            RequestCode::GetSystemTopicListFromBroker,
+            Arc::new(move |req| handle_get_system_topic_list_from_broker(req)),
+        );
+        let st306 = ctx.message_store.clone();
+        broker.register_processor(
+            RequestCode::CleanExpiredConsumeQueue,
+            Arc::new(move |req| handle_clean_expired_consume_queue(&st306, req)),
+        );
+        let st316 = ctx.message_store.clone();
+        let cc316 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::CleanUnusedTopic,
+            Arc::new(move |req| handle_clean_unused_topic(&cc316, &st316, req)),
         );
     }
     let br = broker.clone();

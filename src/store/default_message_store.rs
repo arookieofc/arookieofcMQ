@@ -1551,6 +1551,111 @@ impl DefaultMessageStore {
         cq.lock().unwrap().max_offset_in_queue()
     }
 
+    /// Java: `DefaultMessageStore#cleanUnusedTopic(Set<String> topics)`
+    ///（:1012-1041 行，316 处理器直调）—— 遍历 consumeQueueTable：
+    /// 不在 `topics` 且非 `RMQ_SYS_SCHEDULE_TOPIC` 且非
+    /// `RMQ_SYS_TRANS_OP_HALF_TOPIC` 的 topic 整体销毁（逐队列
+    /// `cq.destroy()` + `commitLog.removeQueueFromTopicQueueTable`）→
+    /// 表项移除；`brokerConfig.isAutoDeleteUnusedStats()` 时
+    /// `brokerStatsManager.onTopicDeleted(topic)`（Java 默认 false）。
+    /// 返回 0（Java 同款恒 0）。
+    ///
+    /// 偏差：std-only 无 BrokerConfig 可变开关，`autoDeleteUnusedStats`
+    /// 按 Java 默认 **false** 固化 —— onTopicDeleted 不挂接（分支形态
+    /// 以注释保留）；`cq.destroy()` 内 `consumeQueueExt.destroy()`
+    /// 无对等实现（ext 未移植，C3 波）。
+    pub fn clean_unused_topic(&self, topics: &std::collections::HashSet<String>) -> i32 {
+        let mut table = self.consume_queue_table.lock().unwrap();
+        let destroyed: Vec<(String, Vec<i32>)> = table
+            .iter()
+            .filter(|(topic, _)| {
+                !topics.contains(*topic)
+                    && topic.as_str() != crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC
+                    && topic.as_str() != crate::common::topic_validator::RMQ_SYS_TRANS_OP_HALF_TOPIC
+            })
+            .map(|(topic, queues)| (topic.clone(), queues.keys().copied().collect()))
+            .collect();
+        for (topic, queue_ids) in destroyed {
+            for queue_id in queue_ids {
+                let cq = table
+                    .get(&topic)
+                    .and_then(|queues| queues.get(&queue_id))
+                    .cloned();
+                if let Some(cq) = cq {
+                    // Java :1021 行 destroy；:1027 行 commitlog 表键移除。
+                    cq.lock().unwrap().destroy();
+                    self.commit_log
+                        .remove_queue_from_topic_queue_table(&topic, queue_id);
+                }
+            }
+            // Java :1035-1038 行 autoDeleteUnusedStats（默认 false）→
+            // brokerStatsManager.onTopicDeleted(topic)；std-only 开关
+            // 固化 false，分支不执行（形态保留注释）。
+            table.remove(&topic);
+        }
+        0
+    }
+
+    /// Java: `DefaultMessageStore#cleanExpiredConsumerQueue()`
+    ///（:1043-1091 行，306 处理器直调）——
+    /// `minCommitLogOffset = commitLog.getMinOffset()` → 遍历
+    /// consumeQueueTable（跳过 `RMQ_SYS_SCHEDULE_TOPIC` 整 topic）：
+    /// 逐队列 `getLastOffset()` —— -1（CQ 刚建/无合法单元）→ warn 保留；
+    /// `< minCommitLogOffset` → `commitLog.removeQueueFromTopicQueueTable`
+    /// + `cq.destroy()` + 队列项移除；队列表空 → 整 topic 表项移除。
+    ///
+    /// 偏差：`log.warn/info` 观测行 eprintln 形态保留关键三条
+    ///（"maybe ConsumeQueue was created just now" / 队列销毁 / topic 销毁）；
+    /// std-only 无 commitlog 文件删除入口，`getMinOffset()` 恒为首文件
+    /// 起点 —— 该路径在既有存储形态下通常不动任何队列（同
+    /// `clean_expired_consume_queue_files` 的延期注释），但 Java 形态
+    /// 本身以 CQ 记录的 commitlog 尾（getLastOffset）为判据独立成立。
+    pub fn clean_expired_consumer_queue(&self) {
+        let min_commit_log_offset = self.commit_log.get_min_offset();
+        let mut table = self.consume_queue_table.lock().unwrap();
+        let empty_topics: Vec<String> = {
+            let mut out = Vec::new();
+            for (topic, queues) in table.iter_mut() {
+                if topic.as_str() == crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC {
+                    continue;
+                }
+                let mut destroyed: Vec<i32> = Vec::new();
+                for (queue_id, cq) in queues.iter() {
+                    let max_cl_offset_in_consume_queue = cq.lock().unwrap().get_last_offset();
+                    if max_cl_offset_in_consume_queue == -1 {
+                        eprintln!(
+                            "maybe ConsumeQueue was created just now. topic={} queueId={} maxPhysicOffset={} minLogicOffset={}.",
+                            topic,
+                            queue_id,
+                            cq.lock().unwrap().max_physic_offset(),
+                            cq.lock().unwrap().min_offset_in_queue()
+                        );
+                    } else if max_cl_offset_in_consume_queue < min_commit_log_offset {
+                        eprintln!(
+                            "cleanExpiredConsumerQueue: {} {} consumer queue destroyed, minCommitLogOffset: {} maxCLOffsetInConsumeQueue: {}",
+                            topic, queue_id, min_commit_log_offset, max_cl_offset_in_consume_queue
+                        );
+                        self.commit_log
+                            .remove_queue_from_topic_queue_table(topic, *queue_id);
+                        cq.lock().unwrap().destroy();
+                        destroyed.push(*queue_id);
+                    }
+                }
+                for queue_id in destroyed {
+                    queues.remove(&queue_id);
+                }
+                if queues.is_empty() {
+                    eprintln!("cleanExpiredConsumerQueue: {},topic destroyed", topic);
+                    out.push(topic.clone());
+                }
+            }
+            out
+        };
+        for topic in empty_topics {
+            table.remove(&topic);
+        }
+    }
+
     /// Java: `DefaultMessageStore#getConsumeQueue(topic, queueId)`
     ///（`DefaultMessageStore.java:1535-1541` 行）—— **纯查不建**：
     /// `consumeQueueTable.get(topic)` 为 null（该 topic 从未有队列）→ null，
