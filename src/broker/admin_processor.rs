@@ -306,6 +306,22 @@
 //!   （RebalanceLockManager.java:192-232 行；**纯 clientId 相等判归属**
 //!   :201 行，不查过期）→ **无 body**、SUCCESS + remark null
 //!   （:665-666 行）。
+//! - code 200 → `updateAndCreateSubscriptionGroup`
+//!   (`AdminBrokerProcessor.java:178-179 行 case` + `:670-684 行`，4.9.2
+//!   tag)：body 解码（缺失 → NPE face 直落同 41/42；字面 "null" →
+//!   `config != null` 护栏优雅跳过仍 SUCCESS）→
+//!   `updateSubscriptionGroupConfig`（put + nextVersion + persist，
+//!   SubscriptionGroupManager.java:99-110 行）→ SUCCESS + remark null。
+//! - code 201 → `getAllSubscriptionGroup`（`:180-181 行 case` +
+//!   `:686-711 行`）：`encode()` 整包回 body；空 content 分支
+//!   SYSTEM_ERROR + "No subscription group in this broker"（Rust 构造即
+//!   播 7 系统组 + encode 恒含 dataVersion，防御性死代码同 21）。
+//! - code 207 → `deleteSubscriptionGroup`（`:182-183 行 case` +
+//!   `:713-733 行`）：header 解码 → `deleteSubscriptionGroupConfig`
+//!   （SubscriptionGroupManager.java:181-190 行，命中才 nextVersion +
+//!   persist）→ removeOffset 门 → `removeOffset(group)` →
+//!   autoDeleteUnusedStats 门（Java 默认 false；Rust 恒调等价可观察面）
+//!   → SUCCESS + remark null。
 //!
 //! 响应约定（同仓 `processor.rs` 处理器惯例）：响应恒以请求 `opaque` 配对
 //! （`RemotingCommand::create_response(code, request.opaque)`；net 层再统一
@@ -3376,6 +3392,169 @@ pub fn handle_unlock_batch_mq(
     // Java :660-663 行 unlockBatch。
     manager.unlock_batch(&group, &mqs, &client_id);
     // Java :665-666 行 SUCCESS + setRemark(null)，无 body。
+    resp.remark = None;
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// 200 UPDATE_AND_CREATE_SUBSCRIPTIONGROUP —— 对齐
+//     `AdminBrokerProcessor#updateAndCreateSubscriptionGroup`
+// 201 GET_ALL_SUBSCRIPTIONGROUP_CONFIG —— 对齐
+//     `AdminBrokerProcessor#getAllSubscriptionGroup`
+// 207 DELETE_SUBSCRIPTIONGROUP —— 对齐
+//     `AdminBrokerProcessor#deleteSubscriptionGroup`
+// ---------------------------------------------------------------------------
+
+/// Java: `updateAndCreateSubscriptionGroup(ctx, request)`
+///（`AdminBrokerProcessor.java:670-684`，4.9.2 tag；分发 `:178-179 行` case）。
+///
+/// - :672 行：`createResponseCommand(null)`；
+/// - :674 行：called-by 日志（`parseChannelRemoteAddr` 无 Rust 对应物，
+///   填 `unknown`，17/215 行同款先例）；
+/// - :676-679 行：`SubscriptionGroupConfig.decode(request.getBody(), …)` →
+///   `if (config != null) …updateSubscriptionGroupConfig(config)`。face
+///   分解（fastjson `parseObject(String, Class)` 语义）：
+///   body 缺失 → `RemotingSerializable.decode`（RemotingSerializable.java:37-38
+///   行）`new String(data)` 抛 NPE → SYSTEM_ERROR + remark 恰
+///   `java.lang.NullPointerException`（同 41/42 直落形）；字面 `"null"`/
+///   空串 → fastjson `parseObject` 得 null → `config != null` 不成立 →
+///   **优雅跳过更新仍 SUCCESS**（护栏面，与 41 异）；垃圾 JSON →
+///   `JSONException` 运行时异常外抛 → SYSTEM_ERROR + decode Err remark
+///   同归宿（41/42 decode Err 惯例）；
+/// - :681-682 行：SUCCESS + `setRemark(null)`。
+///
+/// OUR DEVIATION：Java netty 外层 catch 的系统错误在 Rust 侧经显式分支
+/// 直落同码（329/41 惯例）；null-parse 判定取 trim 后空串/字面 "null"
+/// （fastjson 空串守卫 + 字面 null 解析，trim 为 std-only 简化）。
+pub fn handle_update_and_create_subscription_group(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :672 行。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    // Java :674 行 called-by 日志。
+    eprintln!("updateAndCreateSubscriptionGroup called by unknown");
+    // Java :676 行 body 解码。缺失 → NPE face 直落（41/42 同惯例）。
+    let body = match request.body.as_deref() {
+        Some(b) => b,
+        None => {
+            let mut err =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            err.remark = Some("java.lang.NullPointerException".to_string());
+            return err;
+        }
+    };
+    // Java :676 行 fastjson parseObject（new String(data, UTF8) lossy 对位）。
+    let body_str = String::from_utf8_lossy(body);
+    let trimmed = body_str.trim();
+    // Java :677 行 `if (config != null)` 护栏：字面 "null"/空串 → null
+    // → 优雅跳过更新仍 SUCCESS。
+    if trimmed.is_empty() || trimmed == "null" {
+        resp.remark = None;
+        return resp;
+    }
+    // 垃圾 JSON → decode Err → SYSTEM_ERROR 直落（41/42 惯例）。
+    let config = match crate::broker::client_manager::SubscriptionGroupConfig::decode_json(
+        &body_str,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            let mut err =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            err.remark = Some(e);
+            return err;
+        }
+    };
+    // Java :678 行 updateSubscriptionGroupConfig（put + nextVersion +
+    // persist，SubscriptionGroupManager.java:99-110 行）。
+    ctx.subscription_group_manager
+        .update_subscription_group_config(config);
+    // Java :681-682 行 SUCCESS + setRemark(null)。
+    resp.remark = None;
+    resp
+}
+
+/// Java: `getAllSubscriptionGroup(ctx, request)`
+///（`AdminBrokerProcessor.java:686-711`，4.9.2 tag；分发 `:180-181 行` case）。
+///
+/// - :688 行：`createResponseCommand(null)`；
+/// - :689 行：`getSubscriptionGroupManager().encode()`
+///   （SubscriptionGroupManager.java:138-141/161-163 行）；
+/// - :690-699 行：content 非空 → body 字节化；`UnsupportedEncodingException`
+///   分支在 std-only UTF-8 无失败面，分支不存在；
+/// - :700-705 行：content 空 → SYSTEM_ERROR + "No subscription group in
+///   this broker"（Rust `SubscriptionGroupManager` 构造即播 7 系统组且
+///   encode 恒含 dataVersion 键，本分支**防御性死代码**，语义照抄保留
+///   —— 与 21 空 wrapper 死分支同判）；
+/// - :707-708 行：SUCCESS + `setRemark(null)`。
+pub fn handle_get_all_subscription_group(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :688 行。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    // Java :689 行 encode()（恒非空 —— 见上注死分支判）。
+    let content = ctx.subscription_group_manager.encode();
+    if content.is_empty() {
+        // Java :700-705 行空分支（防御性死代码，语义照抄保留）。
+        eprintln!("No subscription group in this broker, client:unknown");
+        let mut err = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        err.remark = Some("No subscription group in this broker".to_string());
+        return err;
+    }
+    // Java :692 行 body 字节化（UTF-8 无失败面）。
+    resp.body = Some(content.into_bytes());
+    // Java :707-708 行 SUCCESS + setRemark(null)。
+    resp.remark = None;
+    resp
+}
+
+/// Java: `deleteSubscriptionGroup(ctx, request)`
+///（`AdminBrokerProcessor.java:713-733`，4.9.2 tag；分发 `:182-183 行` case）。
+///
+/// - :715 行：`createResponseCommand(null)`；
+/// - :716-717 行：`DeleteSubscriptionGroupRequestHeader` 解码（失败 →
+///   netty 层 catch 同码 SYSTEM_ERROR，同 17/215 直落形）；
+/// - :719 行：called-by 日志（填 unknown 同 17 先例）；
+/// - :721 行：`deleteSubscriptionGroupConfig(groupName)`（命中才
+///   nextVersion + persist，SubscriptionGroupManager.java:181-190 行）；
+/// - :723-725 行：`if (requestHeader.isRemoveOffset())
+///   consumerOffsetManager.removeOffset(groupName)`（ConsumerOffsetManager
+///   .java:235-249 行，contains 预筛 + 精确删）；
+/// - :727-729 行：`if (brokerConfig.isAutoDeleteUnusedStats())
+///   statsManager.onGroupDeleted(groupName)` —— Java 默认 false → 死分支；
+///   Rust 经 `with_broker_stats_manager` 直落同面（215 行同款注）；
+/// - :730-731 行：SUCCESS + `setRemark(null)`。
+pub fn handle_delete_subscription_group(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :715-717 行 header 解码。
+    let header = match crate::common::protocol_header::DeleteSubscriptionGroupRequestHeader::from_ext_fields(
+        request,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :719 行 called-by 日志。
+    eprintln!("deleteSubscriptionGroup called by unknown. group={}", header.group_name);
+    // Java :721 行 deleteSubscriptionGroupConfig。
+    ctx.subscription_group_manager
+        .delete_subscription_group_config(&header.group_name);
+    // Java :723-725 行 removeOffset 门。
+    if header.remove_offset {
+        ctx.consumer_offset_manager.remove_offset(&header.group_name);
+    }
+    // Java :727-729 行 autoDeleteUnusedStats 门（Java 默认 false；Rust 恒调
+    // 等价可观察面，215 行同款注）。
+    with_broker_stats_manager(|m| m.on_group_deleted(&header.group_name));
+    // Java :730-731 行 SUCCESS + setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
     resp.remark = None;
     resp
 }
@@ -7656,5 +7835,300 @@ mod tests {
                 ("broker-b".to_string(), 1, "T".to_string()),
             ]
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 200/201/207 subscription group 三兄弟
+    // -----------------------------------------------------------------------
+
+    fn sgc_json(group: &str) -> String {
+        crate::broker::client_manager::SubscriptionGroupConfig::new(group).encode_json()
+    }
+
+    /// Java :670-684 行 updateAndCreateSubscriptionGroup 快乐路径：body
+    /// 单条目建档（8 字段 wire 形）→ 配置表在档 + dataVersion counter
+    /// 自增；Java :681-682 行 SUCCESS + setRemark(null)。复用
+    /// decode_json round-trip 校线形。
+    #[test]
+    fn update_and_create_subscription_group_creates_entry() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let before = ctx.subscription_group_manager.data_version().counter();
+        let mut req = admin_request(
+            RequestCode::UpdateAndCreateSubscriptionGroup,
+            &[],
+            700,
+        );
+        req.body = Some(sgc_json("G1").into_bytes());
+        let resp = handle_update_and_create_subscription_group(&ctx, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 700);
+        assert_eq!(resp.remark, None, ":682 行 setRemark(null)");
+        let snap = ctx.subscription_group_manager.subscription_group_table_snapshot();
+        assert!(snap.contains_key("G1"), "建档在档");
+        assert_eq!(
+            ctx.subscription_group_manager.data_version().counter(),
+            before + 1,
+            ":107 行 nextVersion"
+        );
+        // wire round-trip：encode() wrapper 内嵌单条目形与入参 encode_json 一致。
+        let wire = ctx.subscription_group_manager.encode();
+        assert!(wire.contains(&sgc_json("G1")), "wrapper 内嵌 8 字段条目形");
+    }
+
+    /// Java :676-679 行 `if (config != null)` 护栏：字面 "null" body →
+    /// fastjson parseObject 得 null → 优雅跳过更新仍 SUCCESS（与 41
+    /// body-None NPE face 相异的护栏面）；dataVersion 零推进。
+    #[test]
+    fn update_and_create_subscription_group_null_body_graceful_skip() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let before = ctx.subscription_group_manager.data_version().counter();
+        let mut req = admin_request(
+            RequestCode::UpdateAndCreateSubscriptionGroup,
+            &[],
+            701,
+        );
+        req.body = Some(b"null".to_vec());
+        let resp = handle_update_and_create_subscription_group(&ctx, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.remark, None);
+        let snap = ctx.subscription_group_manager.subscription_group_table_snapshot();
+        assert!(!snap.contains_key("G2"), "护栏跳过不建档");
+        assert_eq!(
+            ctx.subscription_group_manager.data_version().counter(),
+            before,
+            "护栏跳过不推版本"
+        );
+    }
+
+    /// body 缺失 → NPE face 直落（RemotingSerializable.decode :37-38 行
+    /// `new String(data)` NPE → netty 外层 catch；同 41/42 惯例）；垃圾
+    /// JSON → decode Err → SYSTEM_ERROR + remark；且两失败路径零建档。
+    #[test]
+    fn update_and_create_subscription_group_fail_faces() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        // body None → NPE face。
+        let req = admin_request(
+            RequestCode::UpdateAndCreateSubscriptionGroup,
+            &[],
+            702,
+        );
+        let resp = handle_update_and_create_subscription_group(&ctx, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("java.lang.NullPointerException"));
+        // 垃圾 JSON → decode Err。
+        let mut req = admin_request(
+            RequestCode::UpdateAndCreateSubscriptionGroup,
+            &[],
+            703,
+        );
+        req.body = Some(b"{not-json".to_vec());
+        let resp = handle_update_and_create_subscription_group(&ctx, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert!(resp.remark.is_some(), "decode Err remark 直落");
+        // 失败路径零建档（7 系统组种子不受扰）。
+        let snap = ctx.subscription_group_manager.subscription_group_table_snapshot();
+        assert!(!snap.contains_key("G3"), "失败路径零建档");
+    }
+
+    /// Java :686-711 行 getAllSubscriptionGroup：encode() 整包回 body
+    /// （`subscriptionGroupTable` + `dataVersion` 双键 + 构造播的 7 系统
+    /// 组）+ SUCCESS + remark null；空 content 分支为防御性死代码（同 21
+    /// 判据），不设测试（无入口构造空表）。
+    #[test]
+    fn get_all_subscription_group_returns_wrapper_body() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let req = admin_request(RequestCode::GetAllSubscriptionGroupConfig, &[], 704);
+        let resp = handle_get_all_subscription_group(&ctx, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 704);
+        assert_eq!(resp.remark, None);
+        let body = resp.body.expect("201 恒有 body");
+        let s = std::str::from_utf8(&body).unwrap();
+        assert!(s.starts_with("{\"subscriptionGroupTable\":{"));
+        assert!(s.contains("\"dataVersion\":{"), "wrapper 双键");
+        // 构造即播 7 系统组（init 51-97 行）。
+        assert!(s.contains(&sgc_json("TOOLS_CONSUMER")));
+    }
+
+    /// 200 → 201 全链：建档后 201 body 可被 decode_json round-trip 消费
+    /// 且字段保真（8 字段全对上）。
+    #[test]
+    fn subscription_group_update_then_get_all_roundtrip() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let mut cfg = crate::broker::client_manager::SubscriptionGroupConfig::new("G4");
+        cfg.retry_queue_nums = 3;
+        cfg.consume_broadcast_enable = true;
+        let mut req = admin_request(
+            RequestCode::UpdateAndCreateSubscriptionGroup,
+            &[],
+            705,
+        );
+        req.body = Some(cfg.encode_json().into_bytes());
+        let resp = handle_update_and_create_subscription_group(&ctx, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        let req2 = admin_request(RequestCode::GetAllSubscriptionGroupConfig, &[], 706);
+        let resp2 = handle_get_all_subscription_group(&ctx, &req2);
+        let body2 = resp2.body.unwrap();
+        let s = std::str::from_utf8(&body2).unwrap();
+        // wire 条目形在 wrapper 中保真（8 字段全对上）。
+        let entry = cfg.encode_json();
+        assert!(
+            s.contains(&format!("\"G4\":{}", entry)),
+            "201 wire 含全字段条目"
+        );
+        let back = crate::broker::client_manager::SubscriptionGroupConfig::decode_json(&entry)
+            .unwrap();
+        assert_eq!(back.retry_queue_nums, 3);
+        assert!(back.consume_broadcast_enable);
+        assert_eq!(back.group_name, "G4");
+    }
+
+    /// Java :713-733 行 deleteSubscriptionGroup 快乐路径：命中 → 摘除 +
+    /// nextVersion；removeOffset=true → ConsumerOffsetManager 清该组全部
+    /// 位点（`:723-725 行` 门）；autoDeleteUnusedStats 门恒调（表内无该组
+    /// 条目无操作，215 行同款）→ SUCCESS + remark null。
+    #[test]
+    fn delete_subscription_group_hit_with_remove_offset() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        ctx.subscription_group_manager
+            .update_subscription_group_config(crate::broker::client_manager::SubscriptionGroupConfig::new("G5"));
+        ctx.consumer_offset_manager.commit_offset("1.2.3.4", "G5", "T5", 0, 42);
+        ctx.consumer_offset_manager.commit_offset("1.2.3.4", "G5", "T5", 1, 43);
+        ctx.consumer_offset_manager.commit_offset("1.2.3.4", "OTHER", "T5", 0, 44);
+        let before = ctx.subscription_group_manager.data_version().counter();
+        let req = admin_request(
+            RequestCode::DeleteSubscriptionGroup,
+            &[("groupName", "G5"), ("removeOffset", "true")],
+            707,
+        );
+        let resp = handle_delete_subscription_group(&ctx, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 707);
+        assert_eq!(resp.remark, None, ":731 行 setRemark(null)");
+        let snap = ctx.subscription_group_manager.subscription_group_table_snapshot();
+        assert!(!snap.contains_key("G5"), "命中摘除");
+        assert_eq!(
+            ctx.subscription_group_manager.data_version().counter(),
+            before + 1,
+            ":185 行 nextVersion"
+        );
+        // removeOffset 门：该组位点全清（整 key 摘除 → 缺键回 -1），他组不受累。
+        assert_eq!(
+            ctx.consumer_offset_manager.query_offset("G5", "T5", 0),
+            -1,
+            "G5 位点已清（缺键回 -1，Java queryOffset 语义）"
+        );
+        assert_eq!(
+            ctx.consumer_offset_manager.query_offset("OTHER", "T5", 0),
+            44,
+            "他组位点保留"
+        );
+    }
+
+    /// Java :723-725 行 removeOffset=false（缺省）→ 位点保留；:721 行
+    /// 未命中组 → warn 不推版本（:187-188 行）仍 SUCCESS。
+    #[test]
+    fn delete_subscription_group_miss_keeps_offsets() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        ctx.consumer_offset_manager.commit_offset("1.2.3.4", "G6", "T6", 0, 7);
+        let before = ctx.subscription_group_manager.data_version().counter();
+        // removeOffset 缺省 false：位点保留。
+        let req = admin_request(RequestCode::DeleteSubscriptionGroup, &[("groupName", "G6")], 708);
+        let resp = handle_delete_subscription_group(&ctx, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(ctx.consumer_offset_manager.query_offset("G6", "T6", 0), 7, "缺省不清位点");
+        // 未命中组：不推版本（warn 分支）。
+        let req2 = admin_request(
+            RequestCode::DeleteSubscriptionGroup,
+            &[("groupName", "NOPE"), ("removeOffset", "true")],
+            709,
+        );
+        let resp2 = handle_delete_subscription_group(&ctx, &req2);
+        assert_eq!(resp2.code, RC::Success as i32);
+        assert_eq!(
+            ctx.subscription_group_manager.data_version().counter(),
+            before,
+            "未命中不推版本"
+        );
+    }
+
+    /// Java :716-717 行 header 解码失败（@CFNotNull groupName 缺失）→
+    /// SYSTEM_ERROR 直落；且零副作用（组表/位点不动）。
+    #[test]
+    fn delete_subscription_group_header_fail_face() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        ctx.subscription_group_manager
+            .update_subscription_group_config(crate::broker::client_manager::SubscriptionGroupConfig::new("G7"));
+        let before = ctx.subscription_group_manager.data_version().counter();
+        let req = admin_request(RequestCode::DeleteSubscriptionGroup, &[("removeOffset", "true")], 710);
+        let resp = handle_delete_subscription_group(&ctx, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert!(resp.remark.is_some(), "header Err remark 直落");
+        assert_eq!(
+            ctx.subscription_group_manager.data_version().counter(),
+            before,
+            "header 失败零副作用"
+        );
+        assert!(
+            ctx.subscription_group_manager
+                .subscription_group_table_snapshot()
+                .contains_key("G7"),
+            "组不被误删"
+        );
+    }
+
+    /// Java :727-729 行 autoDeleteUnusedStats 门：播种 GROUP_GET_NUMS/
+    /// GROUP_GET_SIZE 组后缀条目 → 删除后该组条目消失、他组保留（Rust
+    /// 恒调等价可观察面，215 stats 清账测试同款）；借 processor.rs 串行锁
+    /// 保护全局统计管理器。
+    #[test]
+    fn delete_subscription_group_clears_stats_entries() {
+        let _serial = crate::broker::processor::test_serial_guard_for_test();
+        crate::broker::processor::reset_state_for_cross_module_test();
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        crate::broker::processor::with_broker_stats_manager(|m| {
+            m.inc_group_get_nums("G8", "T8", 5);
+            m.inc_group_get_size("G8", "T8", 50);
+            m.inc_group_get_nums("KEEP", "T8", 6);
+        });
+        let req = admin_request(
+            RequestCode::DeleteSubscriptionGroup,
+            &[("groupName", "G8")],
+            711,
+        );
+        let resp = handle_delete_subscription_group(&ctx, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        let gone = crate::broker::processor::with_broker_stats_manager(|m| {
+            (
+                m.get_stats_item(crate::store::broker_stats::GROUP_GET_NUMS, "T8@G8")
+                    .is_some(),
+                m.get_stats_item(crate::store::broker_stats::GROUP_GET_NUMS, "T8@KEEP")
+                    .is_some(),
+            )
+        });
+        assert!(!gone.0, "G8 条目须被清");
+        assert!(gone.1, "KEEP 条目须保留");
+    }
+
+    /// 207 → 201 全链：删除后 encode() wrapper 不再含该组。
+    #[test]
+    fn subscription_group_delete_then_get_all_absent() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        ctx.subscription_group_manager
+            .update_subscription_group_config(crate::broker::client_manager::SubscriptionGroupConfig::new("G9"));
+        let del = admin_request(
+            RequestCode::DeleteSubscriptionGroup,
+            &[("groupName", "G9")],
+            712,
+        );
+        assert_eq!(
+            handle_delete_subscription_group(&ctx, &del).code,
+            RC::Success as i32
+        );
+        let get = admin_request(RequestCode::GetAllSubscriptionGroupConfig, &[], 713);
+        let body = handle_get_all_subscription_group(&ctx, &get).body.unwrap();
+        let s = std::str::from_utf8(&body).unwrap();
+        assert!(!s.contains("\"G9\":"), "删除后 201 wrapper 不含该组");
+        assert!(s.contains(&sgc_json("TOOLS_CONSUMER")), "系统组种子保留");
     }
 }
