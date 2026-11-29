@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arookieofcMQ::broker::admin_processor::{
-    handle_get_broker_consume_stats, handle_get_consumer_status, handle_reset_offset,
-    handle_view_broker_stats_data,
+    handle_get_broker_consume_stats, handle_get_consumer_status, handle_query_consume_queue,
+    handle_reset_offset, handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::client_manager::{
@@ -276,6 +276,16 @@ fn main() {
                     req,
                 )
             }),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :224-225 行）321 →
+        // queryConsumeQueue：CQ 索引单元投影（physicOffset/physicSize/tagsCode
+        // 逐 20 字节读）+ 组订阅回显 encode 成 body。状态源取 client_ctx
+        //（订阅表活实例），存储注入同 317。
+        let st321 = ctx.message_store.clone();
+        let cc321 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::QueryConsumeQueue,
+            Arc::new(move |req| handle_query_consume_queue(&st321, &cc321, req)),
         );
     }
     let br = broker.clone();

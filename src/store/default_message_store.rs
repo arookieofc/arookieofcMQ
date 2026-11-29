@@ -1530,6 +1530,25 @@ impl DefaultMessageStore {
         cq.lock().unwrap().max_offset_in_queue()
     }
 
+    /// Java: `DefaultMessageStore#getConsumeQueue(topic, queueId)`
+    ///（`DefaultMessageStore.java:1535-1541` 行）—— **纯查不建**：
+    /// `consumeQueueTable.get(topic)` 为 null（该 topic 从未有队列）→ null，
+    /// 否则 `map.get(queueId)`（缺该队列 → null）。与
+    /// [`Self::find_consume_queue`]（get-or-create，dispatch/写路径用）不同，
+    /// 321 `queryConsumeQueue` 依赖本面做 "not exist" 判定。
+    pub fn get_consume_queue(
+        &self,
+        topic: &str,
+        queue_id: i32,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::store::consume_queue::ConsumeQueue>>>
+    {
+        self.consume_queue_table
+            .lock()
+            .unwrap()
+            .get(topic)
+            .and_then(|map| map.get(&queue_id).cloned())
+    }
+
     /// Java: getMinOffsetInQueue(topic, queueId) —— ConsumerManageProcessor
     /// 的 queryConsumerOffset 分支依赖（首启 offset=0 判定）
     pub fn get_min_offset_in_queue(&self, topic: &str, queue_id: i32) -> i64 {

@@ -35,6 +35,11 @@ use crate::common::message::{get_i32, get_i64, put_i32, put_i64};
 /// （i64 物理偏移 + i32 消息大小 + i64 TagsCode 哈希，大端）。
 pub const UNIT_SIZE: usize = 20;
 
+/// Java: `ConsumeQueueExt.MAX_ADDR`（`ConsumeQueueExt.java:55`，
+/// `Integer.MIN_VALUE - 1L` = -2147483649）—— ext 地址判定阈值；
+/// `isExtAddr(tagsCode)` = `tagsCode <= MAX_ADDR`（:98-99 行）。
+pub const EXT_ADDR_MAX: i64 = i32::MIN as i64 - 1;
+
 /// Java: org.apache.rocketmq.store.ConsumeQueue
 ///
 /// 每个 (topic, queueId) 一个实例（Java: DefaultMessageStore#consumeQueueTable
@@ -217,6 +222,68 @@ impl ConsumeQueue {
         } else {
             None
         }
+    }
+
+    /// Java: ConsumeQueue#getIndexBuffer(startIndex) 返回的
+    /// `SelectMappedBufferResult`（`MappedFile.java:407-421` 单参形态）——
+    /// 从 startIndex 起到该文件读边界（`getReadPosition()`）的**连续 buffer**，
+    /// size = readPosition − pos。321 `queryConsumeQueue` 以
+    /// `count * CQ_STORE_UNIT_SIZE` 截读多个单元（Java 循环以 buffer 实际
+    /// size 封顶）。
+    ///
+    /// Rust 投影：返回该文件内自 pos 起可读的**全部单元**（对齐单参
+    /// selectMappedBuffer 的 `readPosition - pos` 读边界；写态上界
+    /// wrotePosition、load 后零写态按盘上合法单元判），逐单元
+    /// `(COMMITLOG_OFFSET, SIZE, TAGSCODE)`。起始判定同
+    /// [`Self::get_index_buffer`]（`startIndex >= 0` + min_logic_offset 门 +
+    /// 起始文件定位；定位不到 → None，Java 同回 null）。
+    pub fn get_index_buffer_slice(&self, start_index: i64) -> Vec<(i64, i32, i64)> {
+        if start_index < 0 {
+            return Vec::new();
+        }
+        let byte_offset = start_index * UNIT_SIZE as i64;
+        // Java 497 行：`offset >= getMinLogicOffset()` —— 已删除区间不可读。
+        if byte_offset < self.min_logic_offset.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let files = self.mapped_file_queue.get_files();
+        let Some(f) = files.iter().find(|f| {
+            byte_offset >= f.file_from_offset
+                && byte_offset < f.file_from_offset + f.file_size() as i64
+        }) else {
+            return Vec::new();
+        };
+        let pos = (byte_offset - f.file_from_offset) as usize;
+        // Java: selectMappedBuffer(pos) 单参形态 `pos < readPosition && pos >= 0`
+        // —— pos 越过读边界（文件内无已写单元）回 null（此处空 Vec）。
+        let read_end = if f.wrote_position() > 0 {
+            f.wrote_position()
+        } else {
+            // load 后零写态：读边界按盘上满文件计（合法单元由下方判据过滤）。
+            f.file_size()
+        };
+        if pos >= read_end {
+            return Vec::new();
+        }
+        let mut units = Vec::new();
+        let mut cur = pos;
+        while cur + UNIT_SIZE <= read_end {
+            let Ok(unit) = f.read_bytes(cur, UNIT_SIZE) else {
+                break;
+            };
+            let phys_offset = get_i64(&unit, 0);
+            let phys_size = get_i32(&unit, 8);
+            let tags_code = get_i64(&unit, 12);
+            if phys_offset < 0 || phys_size <= 0 {
+                // 未写区域（全 0）或脏单元：Java recover 判据同款，到此为止
+                //（selectMappedBuffer 的 buffer 只含已写内容，越界读为 0 填充，
+                // 而循环侧由 count 截断；此处取"合法前缀"最贴近读边界语义）。
+                break;
+            }
+            units.push((phys_offset, phys_size, tags_code));
+            cur += UNIT_SIZE;
+        }
+        units
     }
 
     /// Java: ConsumeQueue#getMaxOffsetInQueue() —— 已写入的索引单元数。
