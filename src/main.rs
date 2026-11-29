@@ -21,14 +21,15 @@ use std::time::Duration;
 
 use arookieofcMQ::broker::admin_processor::{
     handle_clean_expired_consume_queue, handle_clean_unused_topic, handle_clone_group_offset,
-    handle_consume_message_directly, handle_get_all_consumer_offset, handle_get_all_delay_offset,
-    handle_get_broker_consume_stats, handle_get_consume_stats, handle_get_consumer_connection_list,
-    handle_get_consumer_running_info, handle_get_consumer_status,
-    handle_get_producer_connection_list, handle_get_system_topic_list_from_broker,
-    handle_get_earliest_msg_storetime, handle_get_max_offset, handle_get_min_offset,
-    handle_query_consume_queue, handle_query_consume_time_span, handle_query_correction_offset,
+    handle_consume_message_directly, handle_delete_topic, handle_get_all_consumer_offset,
+    handle_get_all_delay_offset, handle_get_all_topic_config, handle_get_broker_consume_stats,
+    handle_get_consume_stats, handle_get_consumer_connection_list, handle_get_consumer_running_info,
+    handle_get_consumer_status, handle_get_producer_connection_list,
+    handle_get_system_topic_list_from_broker, handle_get_earliest_msg_storetime,
+    handle_get_max_offset, handle_get_min_offset, handle_query_consume_queue,
+    handle_query_consume_time_span, handle_query_correction_offset,
     handle_query_topic_consume_by_who, handle_reset_offset, handle_search_offset_by_timestamp,
-    handle_view_broker_stats_data,
+    handle_update_and_create_topic, handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::client_manager::{
@@ -439,6 +440,45 @@ fn main() {
         broker.register_processor(
             RequestCode::GetEarliestMsgStoretime,
             Arc::new(move |req| handle_get_earliest_msg_storetime(&st32, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :154-159 行）17/215/21 →
+        // updateAndCreateTopic / deleteTopicInBroker / getAllTopicConfig：
+        // 17 双门校验后 updateTopicConfig + registerIncrementBrokerData（宿主
+        // 回调注入——Java 由 BrokerController 注册，默认 READ|WRITE 权限下
+        // 重建分支不可达，直接单条 registerBrokerAll）；215 双门后
+        // deleteTopicConfig + cleanUnusedTopic + stats 清账；21 encode() 整包
+        // topic 配置回 body。状态源 client_ctx（topic 配置活实例）。
+        let cc17 = client_ctx.clone();
+        let outer17 = BrokerOuterAPI::new(vec!["127.0.0.1:9876".to_string()]);
+        broker.register_processor(
+            RequestCode::UpdateAndCreateTopic,
+            Arc::new(move |req| {
+                handle_update_and_create_topic(&cc17, &|cfg: &arookieofcMQ::broker::client_manager::TopicConfig,
+                                                            dv: &arookieofcMQ::common::data_version::DataVersion| {
+                    // Java: registerIncrementBrokerData（BrokerController.java:913-930
+                    // 行）—— 权限重建门（默认 READ|WRITE 下不可达）+ 单条注册。
+                    let _ = outer17.register_broker_all(
+                        "DefaultCluster",
+                        "127.0.0.1:10911",
+                        "broker-a",
+                        0,
+                        "",
+                        &[(cfg.topic_name.clone(), cfg.read_queue_nums, cfg.write_queue_nums)],
+                        dv,
+                    );
+                }, req)
+            }),
+        );
+        let cc215 = client_ctx.clone();
+        let st215 = ctx.message_store.clone();
+        broker.register_processor(
+            RequestCode::DeleteTopicInBroker,
+            Arc::new(move |req| handle_delete_topic(&cc215, &st215, req)),
+        );
+        let cc21 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::GetAllTopicConfig,
+            Arc::new(move |req| handle_get_all_topic_config(&cc21, req)),
         );
     }
     let br = broker.clone();
