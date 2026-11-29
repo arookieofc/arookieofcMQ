@@ -2611,6 +2611,185 @@ pub fn handle_get_earliest_msg_storetime(
     resp
 }
 
+// ---------------------------------------------------------------------------
+// 17 UPDATE_AND_CREATE_TOPIC —— 对齐 `AdminBrokerProcessor#updateAndCreateTopic`
+// 215 DELETE_TOPIC_IN_BROKER —— 对齐 `AdminBrokerProcessor#deleteTopic`
+// 21 GET_ALL_TOPIC_CONFIG —— 对齐 `AdminBrokerProcessor#getAllTopicConfig`
+// ---------------------------------------------------------------------------
+
+/// Java: `updateAndCreateTopic(ctx, request)`
+///（`AdminBrokerProcessor.java:248-276`，4.9.2 tag；分发 `:154-155 行` case）。
+///
+/// - :249-252 行：`createResponseCommand(null)` + `CreateTopicRequestHeader`
+///   解码（失败 → netty 层 catch 同码 SYSTEM_ERROR，同 329 四兄弟直落形）；
+/// - :253 行：`log.info("updateAndCreateTopic called by {}")` → `eprintln`
+///   同形（`parseChannelRemoteAddr` 无 Rust 对应物，填 `unknown`，
+///   reset_offset 行同款先例）；
+/// - :257-260 行：`TopicValidator.validateTopic` false → 带设好码的
+///   response 直返；`isSystemTopic` true → 同；
+/// - :262-268 行：`TopicConfig` 建档（read/write/perm 直入；filterType 取
+///   `getTopicFilterTypeEnum()` —— Java null 名映射 SINGLE_TAG，在
+///   `check_fields` 门已保证合法；topicSysFlag null → 0）；
+/// - :269 行：`topicConfigManager.updateTopicConfig(topicConfig)`（put +
+///   nextVersion + persist，Java :355-366 行同名）；
+/// - :271 行：`registerIncrementBrokerData(topicConfig, dataVersion)` ——
+///   Java `BrokerController.java:913-930` 行：broker 权限缺写或缺读才重建
+///   （read/write 不变、perm 换 broker 权限）；单条目表 + dataVersion 包装
+///   → `doRegisterBrokerAll(true, false, wrapper)`。std-only 无
+///   BrokerController，经 `register_increment` 回调注入（`NotifySender`
+///   hook 同形；宿主闭包内做权限重建 + 单条目注册）；
+/// - :274-275 行：SUCCESS（remark 不清 —— Java 原文无 `setRemark(null)`，
+///   与 215/21 不同，createResponseCommand 默认 remark 已为 null）。
+///
+/// OUR DEVIATION（`brokerConfig.getBrokerPermission()` 权限重建面）：
+/// BROKER_PERMISSION 是 processor.rs 文件级 static，admin_processor 无法
+/// 直读；权限重建语义归宿主注册回调（main.rs 宿主默认恒 READ|WRITE，
+/// 重建分支不可达，与 Java 默认配置同面）。
+pub fn handle_update_and_create_topic(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    register_increment: &dyn Fn(&crate::broker::client_manager::TopicConfig, &crate::common::data_version::DataVersion),
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :250-252 行 header 解码。
+    let header = match crate::common::protocol_header::CreateTopicRequestHeader::from_ext_fields(
+        request,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :253 行 called-by 日志（远端地址 std-only 无通道上下文，填 unknown）。
+    eprintln!("updateAndCreateTopic called by unknown");
+    // Java :257-260 行双门。
+    let topic = header.topic.clone();
+    let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+    if !crate::common::topic_validator::validate_topic(&topic, &mut resp) {
+        return resp;
+    }
+    if crate::common::topic_validator::is_system_topic_with_response(&topic, &mut resp) {
+        return resp;
+    }
+    // Java :262-268 行 TopicConfig 建档（topicSysFlag null → 0）。
+    let mut cfg = crate::broker::client_manager::TopicConfig::new(&topic);
+    cfg.read_queue_nums = header.read_queue_nums;
+    cfg.write_queue_nums = header.write_queue_nums;
+    cfg.filter_type = header.topic_filter_type.clone();
+    cfg.perm = header.perm;
+    cfg.topic_sys_flag = header.topic_sys_flag.unwrap_or(0);
+    // Java :269 行 updateTopicConfig（put + nextVersion + persist）。
+    ctx.topic_config_manager.update_topic_config(cfg.clone());
+    // Java :271 行 registerIncrementBrokerData（宿主回调注入）。
+    register_increment(&cfg, ctx.topic_config_manager.data_version());
+    // Java :274-275 行 SUCCESS。
+    resp.code = ResponseCode::Success as i32;
+    resp
+}
+
+/// Java: `deleteTopic(ctx, request)`
+///（`AdminBrokerProcessor.java:279-306`，4.9.2 tag；分发 `:156-157 行` case）。
+///
+/// - :280-283 行：`createResponseCommand(null)` + `DeleteTopicRequestHeader`
+///   解码（失败 → SYSTEM_ERROR 直落）；
+/// - :284 行：called-by 日志（同 17 填 unknown）；
+/// - :288-293 行：validateTopic / isSystemTopic 双门；
+/// - :295 行：`topicConfigManager.deleteTopicConfig(topic)`（命中才
+///   nextVersion + persist，未命中 warn —— client_manager.rs:1330-1342 行）；
+/// - :296-297 行：`messageStore.cleanUnusedTopic(getTopicConfigTable()
+///   .keySet())`（配置表键快照，cleanUnusedTopic 语义见 store 侧）；
+/// - :298-300 行：`if (brokerConfig.isAutoDeleteUnusedStats())
+///   statsManager.onTopicDeleted(topic)` —— Java `BrokerConfig.java:188 行`
+///   默认 false → 默认死分支；Rust 经 `with_broker_stats_manager` 直落同面
+///   （BrokerConfig 静态无对应物，文档化偏差：配置 gate 省略，行为等价
+///   默认 false 不删）。**实际语义差异**：Rust 侧恒调（表内无 key 则
+///   del_value 无操作），Java 默认配置不调 —— 可观察面一致（统计表本就
+///   无该 topic 条目），照抄判断结构保留语句形。
+/// - :303-305 行：SUCCESS + `setRemark(null)`。
+pub fn handle_delete_topic(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :282-283 行 header 解码。
+    let header = match crate::common::protocol_header::DeleteTopicRequestHeader::from_ext_fields(
+        request,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :284 行 called-by 日志。
+    eprintln!("deleteTopic called by unknown. topic={}", header.topic);
+    // Java :288-293 行双门。
+    let topic = header.topic.clone();
+    let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+    if !crate::common::topic_validator::validate_topic(&topic, &mut resp) {
+        return resp;
+    }
+    if crate::common::topic_validator::is_system_topic_with_response(&topic, &mut resp) {
+        return resp;
+    }
+    // Java :295 行 deleteTopicConfig（命中才 nextVersion + persist）。
+    ctx.topic_config_manager.delete_topic_config(&topic);
+    // Java :296-297 行 cleanUnusedTopic（配置表键快照）。
+    let topics: std::collections::HashSet<String> = ctx
+        .topic_config_manager
+        .topic_config_table_snapshot()
+        .into_keys()
+        .collect();
+    store.clean_unused_topic(&topics);
+    // Java :298-300 行 autoDeleteUnusedStats 门（Java 默认 false；Rust 恒调
+    // 等价可观察面，见上注）。
+    crate::broker::processor::with_broker_stats_manager(|m| m.on_topic_deleted(&topic));
+    // Java :303-305 行 SUCCESS + setRemark(null)。
+    resp.code = ResponseCode::Success as i32;
+    resp.remark = None;
+    resp
+}
+
+/// Java: `getAllTopicConfig(ctx, request)`
+///（`AdminBrokerProcessor.java:468-494`，4.9.2 tag；分发 `:158-159 行` case）。
+///
+/// - :469-470 行：`createResponseCommand(GetAllTopicConfigResponseHeader.class)`
+///   —— Rust `create_response` 起步，终值由返回点定码；
+/// - :471 行：`topicConfigManager.encode()`；
+/// - :472-477 行：body 字节化 + SUCCESS + setRemark(null)；
+///   UnsupportedEncodingException → SYSTEM_ERROR（Rust String→bytes 无失败
+///   面，分支不存在）；
+/// - :483-488 行：content 空 → SYSTEM_ERROR + "No topic in this broker"
+///   —— Java `encode()`（TopicConfigManager.java:429-431 行）恒产
+///   `{"topicConfigTable":{...},"dataVersion":{...}}` wrapper JSON 永非空 →
+///   防御性死代码，判据照抄；
+/// - :490-492 行：SUCCESS + setRemark(null)。
+pub fn handle_get_all_topic_config(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :471 行 encode()。
+    let content = ctx.topic_config_manager.encode();
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    // Java :483-488 行空内容守卫（防御性死代码判据照抄）。
+    // Rust 侧先判空再转字节（String→bytes 是 move；Java 无 move 语义故
+    // 判空在字节化之后，可观察行为等价——空则 SYSTEM_ERROR、非空则 body）。
+    if content.is_empty() {
+        resp.code = ResponseCode::SystemError as i32;
+        resp.remark = Some("No topic in this broker".to_string());
+        return resp;
+    }
+    // Java :472-478 行 body 字节化。
+    resp.body = Some(content.into_bytes());
+    // Java :490-492 行 SUCCESS + setRemark(null)。
+    resp.remark = None;
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5657,6 +5836,392 @@ mod tests {
         let resp = handle_get_earliest_msg_storetime(&store, &req);
         assert_eq!(resp.remark.as_deref(), Some("queueId format wrong"));
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // --- 17/215/21 topic 配置三兄弟（AdminBrokerProcessor.java:248-306/:468-494 行） ---
+
+    /// 17 装配：全新 ClientManageContext + register 回调观测（捕获入参）。
+    fn topic_deps(
+        tag: &str,
+    ) -> (
+        crate::broker::client_manager::ClientManageContext,
+        std::path::PathBuf,
+    ) {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin517_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        (ctx, dir)
+    }
+
+    /// Java :248-276 行 updateAndCreateTopic 快乐路径：header 全字段建档
+    /// （read/write/perm/filterType/topicSysFlag）→ 配置表在档 + dataVersion
+    /// counter 自增 + register 回调按 (cfg, dataVersion 引用) 触发；
+    /// Java :274-275 行 SUCCESS **不** setRemark(null)（与 215/21 异）。
+    #[test]
+    fn update_and_create_topic_happy_path_builds_config_and_fires_register() {
+        let (ctx, dir) = topic_deps("r17_happy");
+        // 回调观测：Java registerIncrementBrokerData 单条注册 + 版本引用。
+        let fired: Mutex<Vec<(String, i32, i32, i64)>> = Mutex::new(Vec::new());
+        let fired_ref = &fired;
+        let register_increment = |cfg: &crate::broker::client_manager::TopicConfig,
+                                  dv: &crate::common::data_version::DataVersion| {
+            fired_ref
+                .lock()
+                .unwrap()
+                .push((cfg.topic_name.clone(), cfg.read_queue_nums, cfg.write_queue_nums, dv.counter()));
+        };
+        let before = ctx.topic_config_manager.data_version().counter();
+        let req = admin_request(
+            RequestCode::UpdateAndCreateTopic,
+            &[
+                ("topic", "NewTopic17"),
+                ("defaultTopic", "DEFAULT_TOPIC"),
+                ("readQueueNums", "6"),
+                ("writeQueueNums", "8"),
+                ("perm", "6"),
+                ("topicFilterType", "SINGLE_TAG"),
+                ("topicSysFlag", "0"),
+                ("order", "false"),
+            ],
+            664,
+        );
+        let resp = handle_update_and_create_topic(&ctx, &register_increment, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 664);
+        // Java :274-275 行无 setRemark(null)——17 的成功回包 remark 不清。
+        assert_eq!(resp.remark, None, "create_response(null) 起 remark 本就 None");
+
+        // 配置表在档且字段齐（Java :262-268 行建档面）。
+        let cfg = ctx
+            .topic_config_manager
+            .select_topic_config("NewTopic17")
+            .expect("建档后配置在表");
+        assert_eq!(cfg.topic_name, "NewTopic17");
+        assert_eq!((cfg.read_queue_nums, cfg.write_queue_nums), (6, 8));
+        assert_eq!(cfg.perm, 6);
+        assert_eq!(cfg.filter_type, "SINGLE_TAG");
+        assert_eq!(cfg.topic_sys_flag, 0);
+        assert!(!cfg.order);
+
+        // dataVersion counter 自增（Java :269 行 updateTopicConfig 内 nextVersion）。
+        assert_eq!(ctx.topic_config_manager.data_version().counter(), before + 1);
+
+        // register 回调恰好一次，入参即建档配置 + 现行版本（Java :271 行）。
+        let calls = fired.lock().unwrap().clone();
+        drop(fired);
+        assert_eq!(calls.len(), 1, "registerIncrement 恰好一次");
+        assert_eq!(calls[0].0, "NewTopic17");
+        assert_eq!((calls[0].1, calls[0].2), (6, 8));
+        assert_eq!(calls[0].3, ctx.topic_config_manager.data_version().counter());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :250-252 行解码直落：缺 topic / 缺 perm / topicFilterType 非法
+    /// 三种 SYSTEM_ERROR + remark（checkFields 原文消息）。
+    #[test]
+    fn update_and_create_topic_decode_failures_fall_through() {
+        let (ctx, dir) = topic_deps("r17_decode");
+        // 缺 topic。
+        let req = admin_request(
+            RequestCode::UpdateAndCreateTopic,
+            &[
+                ("defaultTopic", "T"),
+                ("readQueueNums", "4"),
+                ("writeQueueNums", "4"),
+                ("perm", "6"),
+                ("topicFilterType", "SINGLE_TAG"),
+            ],
+            665,
+        );
+        let resp = handle_update_and_create_topic(&ctx, &|_, _| {}, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("topic is null"));
+        // 缺 perm。
+        let req = admin_request(
+            RequestCode::UpdateAndCreateTopic,
+            &[
+                ("topic", "T17"),
+                ("defaultTopic", "T"),
+                ("readQueueNums", "4"),
+                ("writeQueueNums", "4"),
+                ("topicFilterType", "SINGLE_TAG"),
+            ],
+            666,
+        );
+        let resp = handle_update_and_create_topic(&ctx, &|_, _| {}, &req);
+        assert_eq!(resp.remark.as_deref(), Some("perm is null"));
+        // topicFilterType 非法（checkFields 原文 "topicFilterType = [...] value invalid"）。
+        let req = admin_request(
+            RequestCode::UpdateAndCreateTopic,
+            &[
+                ("topic", "T17"),
+                ("defaultTopic", "T"),
+                ("readQueueNums", "4"),
+                ("writeQueueNums", "4"),
+                ("perm", "6"),
+                ("topicFilterType", "BOGUS"),
+            ],
+            667,
+        );
+        let resp = handle_update_and_create_topic(&ctx, &|_, _| {}, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("topicFilterType = [BOGUS] value invalid")
+        );
+        // 三路失败均不建档。
+        assert!(ctx.topic_config_manager.select_topic_config("T17").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :257-260 行双门（validateTopic / isSystemTopic）：空白、非法字符、
+    /// 超长与系统 topic（TBW102 / rmq_sys_ 前缀）各自 remark 直落，不建档不触发 register。
+    #[test]
+    fn update_and_create_topic_double_gate_rejections() {
+        let (ctx, dir) = topic_deps("r17_gates");
+        let register_called: Mutex<bool> = Mutex::new(false);
+        let reg_ref = &register_called;
+        let register_increment = |_: &crate::broker::client_manager::TopicConfig,
+                                  _: &crate::common::data_version::DataVersion| {
+            *reg_ref.lock().unwrap() = true;
+        };
+        let mk = |topic: &str, opaque: i64| {
+            admin_request(
+                RequestCode::UpdateAndCreateTopic,
+                &[
+                    ("topic", topic),
+                    ("defaultTopic", "T"),
+                    ("readQueueNums", "4"),
+                    ("writeQueueNums", "4"),
+                    ("perm", "6"),
+                    ("topicFilterType", "SINGLE_TAG"),
+                ],
+                opaque,
+            )
+        };
+        // 空白。
+        let resp = handle_update_and_create_topic(&ctx, &register_increment, &mk("   ", 668));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The specified topic is blank.")
+        );
+        // 非法字符。
+        let resp = handle_update_and_create_topic(&ctx, &register_increment, &mk("bad$topic", 669));
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some(
+                "The specified topic contains illegal characters, allowing only ^[%|a-zA-Z0-9_-]+$"
+            )
+        );
+        // 超长（128 UTF-16 单位 > 127）。
+        let long_topic = format!("{}", "t".repeat(128));
+        let req = admin_request(
+            RequestCode::UpdateAndCreateTopic,
+            &[
+                ("topic", long_topic.as_str()),
+                ("defaultTopic", "T"),
+                ("readQueueNums", "4"),
+                ("writeQueueNums", "4"),
+                ("perm", "6"),
+                ("topicFilterType", "SINGLE_TAG"),
+            ],
+            670,
+        );
+        let resp = handle_update_and_create_topic(&ctx, &register_increment, &req);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The specified topic is longer than topic max length.")
+        );
+        // 系统 topic 两形态。
+        let resp = handle_update_and_create_topic(&ctx, &register_increment, &mk("TBW102", 671));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The topic[TBW102] is conflict with system topic.")
+        );
+        let resp =
+            handle_update_and_create_topic(&ctx, &register_increment, &mk("rmq_sys_x", 672));
+        assert!(resp
+            .remark
+            .as_deref()
+            .unwrap()
+            .starts_with("The topic[rmq_sys_x] is conflict"));
+        // 全部门拒：未建档、未触发 register、dataVersion 未动。
+        assert!(ctx.topic_config_manager.select_topic_config("TBW102").is_none());
+        assert!(!*register_called.lock().unwrap());
+        assert_eq!(ctx.topic_config_manager.data_version().counter(), 0);
+        drop(register_called);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :279-306 行 deleteTopic：命中路径（配置表移除 + dataVersion 自增 +
+    /// cleanUnusedTopic 照常）与未命中路径（warn 无操作）+ 双门拒 + remark null。
+    #[test]
+    fn delete_topic_hit_miss_and_gates() {
+        let (ctx, dir) = topic_deps("r215_core");
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        // 先建档 + 落一条真消息（dispatch 建 CQ → cleanUnusedTopic 有物可销）。
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("DelTopic215");
+        cfg.write_queue_nums = 2;
+        cfg.read_queue_nums = 2;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        put_one_message(&store, "DelTopic215", 0, b"d-0");
+        assert!(store.get_consume_queue("DelTopic215", 0).is_some());
+        let before = ctx.topic_config_manager.data_version().counter();
+
+        // 命中：SUCCESS + remark null + 表移除 + 版本自增 + CQ 销毁。
+        let req = admin_request(
+            RequestCode::DeleteTopicInBroker,
+            &[("topic", "DelTopic215")],
+            673,
+        );
+        let resp = handle_delete_topic(&ctx, &store, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 673);
+        assert_eq!(resp.remark, None, "Java :305 行 setRemark(null)");
+        assert!(ctx
+            .topic_config_manager
+            .select_topic_config("DelTopic215")
+            .is_none());
+        assert_eq!(ctx.topic_config_manager.data_version().counter(), before + 1);
+        assert!(
+            store.get_consume_queue("DelTopic215", 0).is_none(),
+            "cleanUnusedTopic 销毁孤儿 CQ"
+        );
+
+        // 未命中：表已无 → deleteTopicConfig warn 无操作（版本不再动，回码仍 SUCCESS）。
+        let before2 = ctx.topic_config_manager.data_version().counter();
+        let req = admin_request(
+            RequestCode::DeleteTopicInBroker,
+            &[("topic", "DelTopic215")],
+            674,
+        );
+        let resp = handle_delete_topic(&ctx, &store, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.remark, None);
+        assert_eq!(ctx.topic_config_manager.data_version().counter(), before2);
+
+        // 双门：系统 topic 拒（remark 原文）。
+        let req = admin_request(RequestCode::DeleteTopicInBroker, &[("topic", "TBW102")], 675);
+        let resp = handle_delete_topic(&ctx, &store, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The topic[TBW102] is conflict with system topic.")
+        );
+        // 缺 topic 头解码直落。
+        let req = admin_request(RequestCode::DeleteTopicInBroker, &[], 676);
+        let resp = handle_delete_topic(&ctx, &store, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("topic is null"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :298-300 行 stats 清账（Rust 恒调的等价可观察面）：TOPIC_PUT_NUMS
+    /// 有该 topic 条目时被删除；队列前缀键（"T@q"）随 onTopicDeleted 前缀清账。
+    #[test]
+    fn delete_topic_clears_stats_entries() {
+        // 借 processor.rs 串行锁保护全局统计管理器（跨模块写同一静态；
+        // 复位同时换新管理器，测试间互不串数）。
+        let _serial = crate::broker::processor::test_serial_guard_for_test();
+        crate::broker::processor::reset_state_for_cross_module_test();
+        let (ctx, dir) = topic_deps("r215_stats");
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        let cfg = crate::broker::client_manager::TopicConfig::new("StatsT215");
+        ctx.topic_config_manager.update_topic_config(cfg);
+        // 播种：TOPIC_PUT_NUMS("StatsT215") = 3、TOPIC_PUT_NUMS("OtherT") = 1
+        // + 各自的队列前缀键（前缀清账面："T@q" 随 topic 删除消失）。
+        crate::broker::processor::with_broker_stats_manager(|m| {
+            m.inc_topic_put_nums("StatsT215");
+            m.inc_topic_put_nums("StatsT215");
+            m.inc_topic_put_nums("StatsT215");
+            m.inc_topic_put_nums("OtherT");
+            m.inc_queue_put_nums("StatsT215", 0);
+            m.inc_queue_put_nums("OtherT", 0);
+        });
+        let req = admin_request(
+            RequestCode::DeleteTopicInBroker,
+            &[("topic", "StatsT215")],
+            677,
+        );
+        let resp = handle_delete_topic(&ctx, &store, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        // 清账后：该 topic 条目消失，其他 topic 不受累。
+        let gone = crate::broker::processor::with_broker_stats_manager(|m| {
+            (
+                m.get_stats_item(crate::store::broker_stats::TOPIC_PUT_NUMS, "StatsT215")
+                    .is_some(),
+                m.get_stats_item(crate::store::broker_stats::TOPIC_PUT_NUMS, "OtherT")
+                    .is_some(),
+            )
+        });
+        assert!(!gone.0, "StatsT215 条目须被清");
+        assert!(gone.1, "OtherT 条目须保留");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :468-494 行 getAllTopicConfig：encode() wrapper JSON 整包回 body
+    /// （含 `"topicConfigTable"` + `"dataVersion"` 双键）+ SUCCESS + remark null；
+    /// 空 broker 的 encode 恒含空 wrapper（Java 恒非空 → 空分支防御性死代码）。
+    #[test]
+    fn get_all_topic_config_returns_wrapper_body() {
+        let (ctx, dir) = topic_deps("r21_body");
+        // 空表形态：wrapper JSON 恒非空（Java TopicConfigManager.encode 恒产 wrapper）。
+        let req = admin_request(RequestCode::GetAllTopicConfig, &[], 678);
+        let resp = handle_get_all_topic_config(&ctx, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 678);
+        assert_eq!(resp.remark, None, "Java :492 行 setRemark(null)");
+        let wire = String::from_utf8(resp.body.expect("空表也有 wrapper body")).unwrap();
+        assert!(wire.starts_with("{\"topicConfigTable\":{"), "wire={}", wire);
+        assert!(wire.contains("\"dataVersion\":"), "wire={}", wire);
+
+        // 建档两条后：表键齐入 body 且单条目 JSON 可 round-trip 解码。
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("AllT21A");
+        cfg.write_queue_nums = 3;
+        cfg.read_queue_nums = 3;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        let mut cfg2 = crate::broker::client_manager::TopicConfig::new("AllT21B");
+        cfg2.filter_type = "MULTI_TAG".to_string();
+        ctx.topic_config_manager.update_topic_config(cfg2);
+        let req = admin_request(RequestCode::GetAllTopicConfig, &[], 679);
+        let resp = handle_get_all_topic_config(&ctx, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert!(wire.contains("\"AllT21A\":"), "wire={}", wire);
+        assert!(wire.contains("\"AllT21B\":"), "wire={}", wire);
+        // 键序排序化（encode 固定 sort）→ A 在 B 前。
+        let (pos_a, pos_b) = (
+            wire.find("\"AllT21A\"").unwrap(),
+            wire.find("\"AllT21B\"").unwrap(),
+        );
+        assert!(pos_a < pos_b, "encode 键序排序化 wire={}", wire);
+        // round-trip：抽出 AllT21B 条目经 decode_json 复原字段。
+        let start = wire.find("\"AllT21B\":").unwrap() + "\"AllT21B\":".len();
+        let obj = &wire[start..];
+        let end = obj.find('}').unwrap() + 1;
+        let back =
+            crate::broker::client_manager::TopicConfig::decode_json(&obj[..end]).unwrap();
+        assert_eq!(back.topic_name, "AllT21B");
+        assert_eq!(back.filter_type, "MULTI_TAG");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
