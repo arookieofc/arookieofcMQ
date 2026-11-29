@@ -1867,6 +1867,22 @@ impl CommitLog {
         self.mapped_file_queue.get_min_offset()
     }
 
+    /// Java: `CommitLog#removeQueueFromTopicQueueTable(topic, queueId)`
+    ///（:972-979 行）—— `topicQueueTable.remove("topic-queueId")`。
+    /// Java 键是逐队列字符串 `topic-queueId`；Rust 表形为
+    /// `topic → Vec<i64>`（Map 选型冻结，见 D2 波教训），**槽位清零**等价
+    /// 键删除：cleanUnusedTopic/cleanExpiredConsumerQueue（316/306）销毁
+    /// 队列后调用，后续同队列再写时 entry 槽位从 0 重新起算（Java 同态：
+    /// 键被删后 put 重建默认 0）。
+    pub fn remove_queue_from_topic_queue_table(&self, topic: &str, queue_id: i32) {
+        let mut table = self.topic_queue_table.lock().unwrap();
+        if let Some(offsets) = table.get_mut(topic) {
+            if let Some(slot) = offsets.get_mut(queue_id.max(0) as usize) {
+                *slot = 0;
+            }
+        }
+    }
+
     /// Java: ReputMessageService 扫描用的文件列表入口
     /// （Java 版经 commitLog.getMappedFileQueue() 暴露，此处对齐该访问器）
     pub fn get_mapped_files(&self) -> Vec<std::sync::Arc<super::mapped_file::MappedFile>> {

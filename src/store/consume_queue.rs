@@ -294,6 +294,45 @@ impl ConsumeQueue {
         self.mapped_file_queue.get_max_offset() / UNIT_SIZE as i64
     }
 
+    /// Java: ConsumeQueue#getLastOffset()（:294-310 行）—— 末文件自
+    /// `wrotePosition - CQ_STORE_UNIT_SIZE`（箝 0）起**回退扫描**，
+    /// 首个合法单元（`offset >= 0 && size > 0`）的 `offset + size` 即
+    /// lastOffset；无文件 / 无合法单元 → -1。cleanExpiredConsumerQueue
+    ///（306）以此判定"CQ 记录的 commitlog 尾是否早于 commitlog 下界"
+    ///（早于 → 整队列销毁）。
+    ///
+    /// Rust 投影：末文件定位（`get_files().last()`）+ 自末单元向前逐单元
+    /// 校验合法判据（同 Java `recover` 判据），跳过未写区域（全 0）与脏单元
+    /// 直至命中首个合法单元。Java 原文是**从 wrotePosition 向前顺序读**
+    ///（`byteBuffer.position(position)` 后正序循环），Rust 版 wrotePosition
+    /// 两形态（写态 >0 可信 / load 后 ==0 盘上为事实）：写态自
+    /// `wrotePosition - UNIT_SIZE` 起扫（与 Java 起点同款，O(1) 命中末单元）；
+    /// load 后 wrotePosition==0 则自文件尾全量回退（max_physic_offset 同款）——
+    /// 命中的单元即 wrotePosition 前最后一个合法单元。
+    pub fn get_last_offset(&self) -> i64 {
+        let files = self.mapped_file_queue.get_files();
+        let Some(last) = files.last() else {
+            return -1;
+        };
+        let wrote = last.wrote_position();
+        let start = if wrote > 0 { wrote } else { last.file_size() };
+        let mut pos = start.saturating_sub(UNIT_SIZE);
+        loop {
+            let Ok(unit) = last.read_bytes(pos, UNIT_SIZE) else {
+                return -1;
+            };
+            let offset_py = get_i64(&unit, 0);
+            let size_py = get_i32(&unit, 8);
+            if offset_py >= 0 && size_py > 0 {
+                return offset_py + size_py as i64;
+            }
+            if pos == 0 {
+                return -1;
+            }
+            pos = pos.saturating_sub(UNIT_SIZE);
+        }
+    }
+
     /// Java: ConsumeQueue#getMinOffsetInQueue()（getMinLogicOffset/UNIT_SIZE）
     ///
     /// 真实语义（对齐 Java 375-377 行）：`minLogicOffset` 字节偏移除以单元数；
@@ -848,6 +887,41 @@ mod tests {
         assert!(cq.put_message_position_info_wrapper(7, 100, 50, true));
         assert_eq!(cq.max_offset_in_queue(), 1);
         assert_eq!(cq.get_index_buffer(0), Some((100, 50, 7)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java: ConsumeQueue#getLastOffset（294-310 行，306 判据面）—— 末合法
+    /// 单元的 `offset + size`；无文件 → -1；空 CQ（无合法单元）→ -1。
+    #[test]
+    fn get_last_offset_returns_last_valid_unit_end() {
+        let (config, dir) = test_config("lastoffset", 300_000);
+        // 无文件（mappedFileQueue 空）→ -1
+        let cq0 = ConsumeQueue::new("TopicLO", 0, &dir, config.clone());
+        assert_eq!(cq0.get_last_offset(), -1);
+
+        // 有单元：lastOffset = 末单元 offset+size（150+50=200）
+        let mut cq = ConsumeQueue::new("TopicLO", 1, &dir, config);
+        cq.put_message_position_index(1, 100, 50);
+        cq.put_message_position_index(2, 150, 50);
+        assert_eq!(cq.get_last_offset(), 200);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// get_last_offset 第二形态：load 后 wrotePosition==0（盘上事实），
+    /// 自文件尾回退扫描命中末合法单元 —— 与写态同值（306 判据两形态一致）。
+    #[test]
+    fn get_last_offset_after_reload_matches_write_state() {
+        let (config, dir) = test_config("lastoffsetreload", 300_000);
+        let cq = ConsumeQueue::new("TopicLR", 0, &dir, config.clone());
+        cq.put_message_position_index(1, 100, 50);
+        cq.put_message_position_index(2, 150, 50);
+        assert_eq!(cq.get_last_offset(), 200);
+        drop(cq);
+
+        // 重建（不 load CQ 文件列表之外的状态）→ load() 后 wrotePosition==0
+        let cq2 = ConsumeQueue::new("TopicLR", 0, &dir, config);
+        cq2.load().unwrap();
+        assert_eq!(cq2.get_last_offset(), 200);
         let _ = fs::remove_dir_all(&dir);
     }
 }

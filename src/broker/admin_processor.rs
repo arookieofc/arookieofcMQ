@@ -136,6 +136,31 @@
 //!   格式 —— 偏差：UTC 替 Java 本地时区）→
 //!   `QueryConsumeTimeSpanBody.encode()` 成 body + `SUCCESS + remark null`
 //!   （:1125-1127 行）。
+//! - code 305 → `getSystemTopicListFromBroker`
+//!   （`AdminBrokerProcessor.java:206-207 行 case` + `:1124-1135 行`，
+//!   4.9.2 tag）：**无请求头解码**、无失败分支 →
+//!   `TopicValidator.getSystemTopicSet()` → `TopicList` 仅赋
+//!   `topicList`（`brokerAddr` 恒 null，fastjson 跳键 —— wire 恒
+//!   `{"topicList":[…]}`；运输面 bean 独立定义 [`TransportTopicList`]，
+//!   namesrv TopicList 的 `brokerAddr:""` 线形不同形）→ `SUCCESS +
+//!   setRemark(null)`（:1132-1135 行）。集合排序写出（OUR DEVIATION，
+//!   323/300 波约定）。
+//! - code 306 → `cleanExpiredConsumeQueue`
+//!   （`AdminBrokerProcessor.java:208-209 行 case` + `:1137-1146 行`，
+//!   4.9.2 tag）：**无请求头解码**、无失败分支 →
+//!   `messageStore.cleanExpiredConsumerQueue()`（DefaultMessageStore
+//!   `:1043-1091 行`：minCommitLogOffset 下界，逐队列 `getLastOffset`
+//!   早于下界 → 销毁 + commitlog 表键移除；队列表空 → topic 表项移除；
+//!   SCHEDULE_TOPIC 整跳；-1 warn 保留）→ `SUCCESS + setRemark(null)`
+//!   （:1142-1145 行）。
+//! - code 316 → `cleanUnusedTopic`
+//!   （`AdminBrokerProcessor.java:210-211 行 case` + `:1148-1158 行`，
+//!   4.9.2 tag）：**无请求头解码**、无失败分支 → topic 配置表 keySet
+//!   （:1152 行）→ `messageStore.cleanUnusedTopic(topics)`
+//!   （DefaultMessageStore `:1012-1041 行`：不在配置表且非
+//!   SCHEDULE/TRANS_OP_HALF 的 topic 整体销毁；
+//!   autoDeleteUnusedStats 默认 false，onTopicDeleted 分支不执行）→
+//!   `SUCCESS + setRemark(null)`（:1155-1158 行）。
 //!
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
@@ -822,6 +847,43 @@ fn encode_group_list_body(groups: &std::collections::HashSet<String>) -> Vec<u8>
         .collect::<Vec<_>>()
         .join(",");
     format!("{{\"groupList\":[{}]}}", items).into_bytes()
+}
+
+/// Java: `org.apache.rocketmq.common.protocol.body.TopicList`
+///（4.9.2 tag `TopicList.java`）—— `Set<String> topicList` + `String
+/// brokerAddr`（**无初始化器 → null**；305 处理器不赋值）。
+/// 305 运输面 bean 独立定义（315 波惯例：不 import
+/// namesrv/route.rs 的 TopicList —— 该处 brokerAddr 恒 `""` 线形，
+/// 与 broker 侧 null 跳键不同形）。
+pub struct TransportTopicList {
+    /// Java: `Set<String> topicList = new HashSet<>()`
+    pub topic_list: std::collections::HashSet<String>,
+    /// Java: `String brokerAddr`（无初始化器）
+    pub broker_addr: Option<String>,
+}
+
+/// Java: `TopicList.encode()` 线形 —— 字段字母序 `brokerAddr` <
+/// `topicList`（'b' < 't'）。fastjson 对 **null 引用字段跳键不写**
+///（`null == value ? 0 : serialize` 短路），`brokerAddr` 恒 null →
+/// wire 恒 `{"topicList":[…]}` 无 `brokerAddr` 键。
+/// `HashSet<String>` 元素无序（Java 端 map 迭代序），排序收口
+/// 保证确定性 —— OUR DEVIATION（同 323/300 波约定）。
+fn encode_topic_list_body(list: &TransportTopicList) -> Vec<u8> {
+    let mut sorted: Vec<&String> = list.topic_list.iter().collect();
+    sorted.sort();
+    let items = sorted
+        .iter()
+        .map(|t| format!("\"{}\"", json_escape(t)))
+        .collect::<Vec<_>>()
+        .join(",");
+    // Java brokerAddr 非 null 时本应写 `"brokerAddr":"…"` 前缀键；
+    // 305 不赋值恒 null，分支形态以注释保留（写侧 None 跳键同 fastjson）。
+    let broker_addr_wire = list
+        .broker_addr
+        .as_ref()
+        .map(|a| format!("\"brokerAddr\":\"{}\",", json_escape(a)))
+        .unwrap_or_default();
+    format!("{{{}\"topicList\":[{}]}}", broker_addr_wire, items).into_bytes()
 }
 
 /// Java: `fetchAllConsumeStatsInBroker`
@@ -1841,6 +1903,68 @@ pub fn handle_query_consume_time_span(
     };
     let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
     resp.body = Some(encode_query_consume_time_span_body(&body));
+    resp.remark = None;
+    resp
+}
+
+/// Java: `getSystemTopicListFromBroker`
+///（`AdminBrokerProcessor.java:1124-1135`，4.9.2 tag；分发 `:206-207 行`
+/// case）。**无请求头解码**、无失败分支：`TopicValidator.getSystemTopicSet()`
+/// → `TopicList` 仅赋 `topicList`（`brokerAddr` 恒 null，fastjson 跳键）→
+/// encode 成 body + `SUCCESS + setRemark(null)`。
+pub fn handle_get_system_topic_list_from_broker(request: &RemotingCommand) -> RemotingCommand {
+    // Java :1128 行 TopicValidator.getSystemTopicSet()（快照集，见
+    // topic_validator 偏差注）。
+    let topics = crate::common::topic_validator::get_system_topic_set();
+    // Java :1129-1131 行 TopicList + setTopicList（brokerAddr 不赋值 → null）。
+    let topic_list = TransportTopicList {
+        topic_list: topics,
+        broker_addr: None,
+    };
+    // Java :1132-1135 行 setBody(encode()) + SUCCESS + setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.body = Some(encode_topic_list_body(&topic_list));
+    resp.remark = None;
+    resp
+}
+
+/// Java: `cleanExpiredConsumeQueue`
+///（`AdminBrokerProcessor.java:1137-1146`，4.9.2 tag；分发 `:208-209 行`
+/// case）。**无请求头解码**、无失败分支：`messageStore
+/// .cleanExpiredConsumerQueue()`（CQ 记录 commitlog 尾早于下界 → 逐队列
+/// 销毁，见 [`crate::store::default_message_store::DefaultMessageStore
+/// ::clean_expired_consumer_queue`]）+ `SUCCESS + setRemark(null)`。
+pub fn handle_clean_expired_consume_queue(
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1140 行 cleanExpiredConsumerQueue()（log.warn 前后为观测行，
+    // std-only eprintln 形态归 store 侧）。
+    store.clean_expired_consumer_queue();
+    // Java :1142-1145 行 SUCCESS + setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.remark = None;
+    resp
+}
+
+/// Java: `cleanUnusedTopic`
+///（`AdminBrokerProcessor.java:1148-1158`，4.9.2 tag；分发 `:210-211 行`
+/// case）。**无请求头解码**、无失败分支：以 topic 配置表 keySet 调
+/// `messageStore.cleanUnusedTopic(topics)`（不在配置表且非 SCHEDULE/
+/// TRANS_OP_HALF 的 topic 整体销毁）+ `SUCCESS + setRemark(null)`。
+pub fn handle_clean_unused_topic(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1152 行 getTopicConfigTable().keySet() —— 配置表键快照
+    //（Rust topic_config_table_snapshot 返回 HashMap 克隆）。
+    let topics: std::collections::HashSet<String> =
+        ctx.topic_config_manager.topic_config_table_snapshot().into_keys().collect();
+    // Java :1153 行 cleanUnusedTopic(topics)。
+    store.clean_unused_topic(&topics);
+    // Java :1155-1158 行 SUCCESS + setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
     resp.remark = None;
     resp
 }
@@ -3673,6 +3797,287 @@ mod tests {
             &span_request(Some("BrT"), Some("OffG"), 613));
         let wire2 = String::from_utf8(resp2.body.unwrap()).unwrap();
         assert!(wire2.contains("\"delayTime\":0,"), "offset==max → delayTime 恒 0: wire={}", wire2);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // --- 305 GET_SYSTEM_TOPIC_LIST_FROM_BROKER（AdminBrokerProcessor.java:1124-1135 行） ---
+
+    /// 305 请求构造：无请求头（Java 分发 case :206-207 行直调无 decode）。
+    fn sys_request(opaque: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::GetSystemTopicListFromBroker);
+        req.opaque = opaque;
+        req
+    }
+
+    /// 装配 306/316 依赖：全新 ClientManageContext + 临时 store（同 321 fixture）。
+    fn sys_deps(
+        tag: &str,
+    ) -> (
+        crate::broker::client_manager::ClientManageContext,
+        crate::store::default_message_store::DefaultMessageStore,
+        std::path::PathBuf,
+    ) {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin326_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        (ctx, store, dir)
+    }
+
+    /// 快乐路径：系统 topic 快照全集 → wire 恒 `{"topicList":[…]}`（brokerAddr
+    /// null fastjson 跳键，无 brokerAddr 键）+ 集合元素字母序（OUR DEVIATION，
+    /// 323/300 波确定性约定）+ SUCCESS + remark null + opaque 回路。
+    #[test]
+    fn sys_topic_list_wire_sorted_without_broker_addr() {
+        let resp = handle_get_system_topic_list_from_broker(&sys_request(614));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.remark.is_none(), "命中 remark null");
+        assert_eq!(resp.opaque, 614);
+        let wire = String::from_utf8(resp.body.expect("须有 body")).unwrap();
+        assert!(wire.starts_with("{\"topicList\":["), "brokerAddr 跳键: wire={}", wire);
+        assert!(!wire.contains("brokerAddr"), "brokerAddr null 不出键: wire={}", wire);
+        assert!(wire.ends_with("]}"), "wire={}", wire);
+        // Java 系统集 9 项（TopicValidator.java:46 + static 块）。
+        assert!(wire.contains("\"TBW102\""));
+        assert!(wire.contains("\"SCHEDULE_TOPIC_XXXX\""));
+        assert!(wire.contains("\"RMQ_SYS_TRANS_OP_HALF_TOPIC\""));
+        assert!(wire.contains("\"BenchmarkTest\""));
+        // 字母序：TBW102 < TRANS_CHECK…（'B' 0x42 < 'R' 0x52 等），直接核
+        // 有序前缀形态（OUR DEVIATION，HashSet 顺序排序化）。
+        let items: Vec<&str> = wire["{\"topicList\":[".len()..wire.len() - 2]
+            .split(',')
+            .collect();
+        let mut sorted = items.clone();
+        sorted.sort();
+        assert_eq!(items, sorted, "元素字母序: wire={}", wire);
+        // 9 项全集。
+        assert_eq!(items.len(), 9, "系统 topic 9 项: wire={}", wire);
+    }
+
+    /// 306 无头直落：全新 store（minCommitLogOffset=0，各队列 lastOffset >= 0）
+    /// → 无队列销毁，SUCCESS + remark null + 无 body + opaque 回路。
+    #[test]
+    fn clean_expired_consume_queue_noop_fresh_store() {
+        let (ctx, store, dir) = sys_deps("clean306_noop");
+        put_one_message(&store, "Cq306T", 0, b"cq306-0");
+        put_one_message(&store, "Cq306T", 0, b"cq306-1");
+        let resp = handle_clean_expired_consume_queue(&store, &sys_request(615));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.remark.is_none());
+        assert!(resp.body.is_none());
+        assert_eq!(resp.opaque, 615);
+        // 无销毁：队列仍在（get_consume_queue 纯查不建）+ CQ 记录的
+        // commitlog 尾为正（末单元物理 offset+size，非队列条数）。
+        let cq = store.get_consume_queue("Cq306T", 0).expect("队列须在");
+        assert!(cq.lock().unwrap().get_last_offset() > 0, "两单元落盘后尾为正");
+        assert!(store.get_consume_queue("Unused316X", 0).is_none(), "纯查不建");
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 306 销毁分支：删 commitlog 首文件 → minCommitLogOffset 推进至第二文件
+    /// 起点 → CQ 记录尾（末单元 phys offset+size，全留首文件）< 下界 →
+    /// 队列销毁 + topic 表项移除（纯查面断言，日志观测行 eprintln 形态）。
+    #[test]
+    fn clean_expired_consume_queue_destroys_below_min_offset() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_admin326_clean306_destroy");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        {
+            let mut store = crate::store::default_message_store::DefaultMessageStore::new(config.clone());
+            store.load().unwrap();
+            // Cq306D 两消息全落首文件（phys 0 起）。
+            put_one_message(&store, "Cq306D", 0, b"d-0");
+            put_one_message(&store, "Cq306D", 0, b"d-1");
+            // 填充消息推进 commitlog 滚动出第二文件（Cq306D 单元全留首文件，
+            // 其 lastOffset 才会 < 新下界）。
+            for i in 0..20 {
+                put_one_message(&store, "Filler306", 0, format!("f-{}", i).as_bytes());
+            }
+            assert!(store.get_consume_queue("Cq306D", 0).is_some());
+        } // drop → 释放文件句柄
+        // 模拟 commitlog 保留删除（同 janitor 测试形态）：删首文件。
+        let first = dir.join("commitlog").join("00000000000000000000");
+        assert!(first.exists(), "首 commitlog 文件须存在");
+        std::fs::remove_file(&first).unwrap();
+        // 重建 store（同一目录）→ load 后 minOffset 推进至第二文件起点。
+        let mut store2 = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store2.load().unwrap();
+        assert_eq!(
+            store2.commit_log.get_min_offset(),
+            1024,
+            "首文件删除后 minOffset 推进"
+        );
+        assert!(store2.get_consume_queue("Cq306D", 0).is_some(), "load 重建 CQ 表");
+        // CQ 记录尾（~220）< 1024 → 队列销毁 + topic 表项移除。
+        store2.clean_expired_consumer_queue();
+        assert!(
+            store2.get_consume_queue("Cq306D", 0).is_none(),
+            "整 topic 销毁"
+        );
+        drop(store2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 306 保留分支：SCHEDULE_TOPIC_XXXX 整 topic 跳过（Java :1052 行 continue）
+    /// —— 真实延迟消息建 SCHEDULE CQ（level 1 → queue0），删 commitlog 首文件
+    /// 后清理：SCHEDULE 队列保留（其单元本已低于下界，豁免判据在 topic 名）、
+    /// 非 SCHEDULE 队列销毁。
+    #[test]
+    fn clean_expired_consume_queue_keeps_schedule_topic() {
+        let dir = std::env::temp_dir().join("arookieofc_mq_admin326_clean306_sched");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        {
+            let mut store = crate::store::default_message_store::DefaultMessageStore::new(config.clone());
+            store.load().unwrap();
+            // 真实写路径：延迟消息（commitlog 改写 topic → SCHEDULE_TOPIC_XXXX，
+            // queueId = level-1 = 0）+ 普通 topic 消息。
+            let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+            let mut ext = crate::common::message::MessageExt::new(
+                "Orig306",
+                b"delay-306".to_vec(),
+                host,
+            );
+            ext.message.set_property("DELAY", "1");
+            let mut inner = crate::common::message::MessageExtBrokerInner::from_ext(ext);
+            store.put_message(&mut inner);
+            put_one_message(&store, "NonSched306", 0, b"ns306-0");
+            store.dispatch_commit_log();
+            assert!(store.get_consume_queue(crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC, 0).is_some(),
+                "延迟消息建 SCHEDULE CQ（queue0）");
+            assert!(store.get_consume_queue("NonSched306", 0).is_some());
+            // 填充消息滚动出第二文件。
+            for i in 0..20 {
+                put_one_message(&store, "Filler306S", 0, format!("f-{}", i).as_bytes());
+            }
+        }
+        // 删 commitlog 首文件 → minOffset 推进 → 重建后 CQ 尾全 < 下界。
+        let first = dir.join("commitlog").join("00000000000000000000");
+        assert!(first.exists(), "首 commitlog 文件须存在");
+        std::fs::remove_file(&first).unwrap();
+        let mut store2 = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store2.load().unwrap();
+        assert_eq!(store2.commit_log.get_min_offset(), 1024);
+        store2.clean_expired_consumer_queue();
+        // SCHEDULE 整 topic 跳过保留；普通 topic 销毁。
+        assert!(
+            store2.get_consume_queue(crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC, 0).is_some(),
+            "SCHEDULE_TOPIC_XXXX 整 topic 豁免"
+        );
+        assert!(
+            store2.get_consume_queue("NonSched306", 0).is_none(),
+            "非 SCHEDULE 队列销毁"
+        );
+        drop(store2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 316 销毁面：不在配置表的 topic → 整 topic 销毁（CQ 文件删 + commitlog
+    /// 槽位清零）；SCHEDULE_TOPIC_XXXX / RMQ_SYS_TRANS_OP_HALF_TOPIC 豁免
+    /// —— 豁免队列以真实写路径建立（延迟消息 / TRANS_OP_HALF 直 dispatch）。
+    #[test]
+    fn clean_unused_topic_destroys_non_config_and_keeps_exempts() {
+        let (ctx, store, dir) = sys_deps("clean316");
+        // 非配置 topic 消息 → dispatch 建 CQ。
+        put_one_message(&store, "Unused316", 0, b"u316-0");
+        assert!(store.get_consume_queue("Unused316", 0).is_some());
+        // 豁免队列（真实写路径）：延迟消息（commitlog 改写 → SCHEDULE queue0，
+        // level 1）；TRANS_OP_HALF 经 do_dispatch 直建（Java 豁免判据在 store
+        // 侧，与队列来源无关）。
+        let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut ext = crate::common::message::MessageExt::new(
+            "Orig316",
+            b"delay-316".to_vec(),
+            host,
+        );
+        ext.message.set_property("DELAY", "1");
+        let mut inner = crate::common::message::MessageExtBrokerInner::from_ext(ext);
+        store.put_message(&mut inner);
+        store.dispatch_commit_log();
+        use crate::common::message::message_sys_flag;
+        let mut op_req = crate::store::default_message_store::DispatchRequest {
+            topic: crate::common::topic_validator::RMQ_SYS_TRANS_OP_HALF_TOPIC.to_string(),
+            queue_id: 0,
+            commit_log_offset: 500,
+            msg_size: 100,
+            tags_code: 0,
+            store_timestamp: 12345,
+            consume_queue_offset: 0,
+            keys: String::new(),
+            uniq_key: None,
+            sys_flag: message_sys_flag::TRANSACTION_NOT_TYPE,
+            prepared_transaction_offset: 0,
+            properties_map: std::collections::HashMap::new(),
+            bit_map: Vec::new(),
+        };
+        store.do_dispatch(&mut op_req);
+        assert!(store.get_consume_queue(crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC, 0).is_some());
+        assert!(store.get_consume_queue(crate::common::topic_validator::RMQ_SYS_TRANS_OP_HALF_TOPIC, 0).is_some());
+        // 配置表只含一个 topic（不含上面三个）。
+        let cfg = crate::broker::client_manager::TopicConfig::new("Kept316");
+        ctx.topic_config_manager.update_topic_config(cfg);
+        let resp = handle_clean_unused_topic(&ctx, &store, &sys_request(617));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.remark.is_none());
+        assert!(resp.body.is_none());
+        assert_eq!(resp.opaque, 617);
+        // 非配置销毁 + 豁免保留（get_consume_queue 纯查面）。
+        assert!(
+            store.get_consume_queue("Unused316", 0).is_none(),
+            "非配置 topic 整体销毁"
+        );
+        assert!(
+            store.get_consume_queue(crate::common::topic_validator::RMQ_SYS_SCHEDULE_TOPIC, 0).is_some(),
+            "SCHEDULE_TOPIC_XXXX 豁免"
+        );
+        assert!(
+            store.get_consume_queue(crate::common::topic_validator::RMQ_SYS_TRANS_OP_HALF_TOPIC, 0).is_some(),
+            "RMQ_SYS_TRANS_OP_HALF_TOPIC 豁免"
+        );
+        // 盘面：Unused316 的 CQ 索引文件已删（destroy 删文件不删目录，
+        // 同 consume_queue::destroy_removes_index_files 断言形态）。
+        let cq_dir = dir.join("consumequeue").join("Unused316").join("0");
+        assert!(
+            !cq_dir.join("00000000000000000000").exists(),
+            "CQ 索引文件已销毁"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 316 保留面：配置表内的 topic 不动（Java :1019 行 `!topics.contains`
+    /// 取反判据）。
+    #[test]
+    fn clean_unused_topic_keeps_configured_topic() {
+        let (ctx, store, dir) = sys_deps("clean316_keep");
+        let cfg = crate::broker::client_manager::TopicConfig::new("KeepMe316");
+        ctx.topic_config_manager.update_topic_config(cfg);
+        put_one_message(&store, "KeepMe316", 0, b"k316-0");
+        let resp = handle_clean_unused_topic(&ctx, &store, &sys_request(618));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(
+            store.get_consume_queue("KeepMe316", 0).is_some(),
+            "配置表内 topic 保留"
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
