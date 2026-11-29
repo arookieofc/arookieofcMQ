@@ -20,12 +20,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arookieofcMQ::broker::admin_processor::{
-    handle_clean_expired_consume_queue, handle_clean_unused_topic, handle_get_all_consumer_offset,
-    handle_get_all_delay_offset, handle_get_broker_consume_stats, handle_get_consume_stats,
-    handle_get_consumer_connection_list, handle_get_consumer_status,
+    handle_clean_expired_consume_queue, handle_clean_unused_topic, handle_clone_group_offset,
+    handle_get_all_consumer_offset, handle_get_all_delay_offset, handle_get_broker_consume_stats,
+    handle_get_consume_stats, handle_get_consumer_connection_list, handle_get_consumer_status,
     handle_get_producer_connection_list, handle_get_system_topic_list_from_broker,
-    handle_query_consume_queue, handle_query_consume_time_span, handle_query_topic_consume_by_who,
-    handle_reset_offset, handle_view_broker_stats_data,
+    handle_query_consume_queue, handle_query_consume_time_span, handle_query_correction_offset,
+    handle_query_topic_consume_by_who, handle_reset_offset, handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::client_manager::{
@@ -370,6 +370,24 @@ fn main() {
         broker.register_processor(
             RequestCode::CleanUnusedTopic,
             Arc::new(move |req| handle_clean_unused_topic(&cc316, &st316, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :214-219 行）308/314 →
+        // queryCorrectionOffset / cloneGroupOffset：308 各组最小位点聚合 +
+        // compare 组 MAX_VALUE 改写（缺 queueId 键 → NPE 等价 SYSTEM_ERROR），
+        // QueryCorrectionOffsetBody encode 成 body；314 blank topic 走
+        // whichTopicByConsumer（cloneOffset 传 header topic 的原版 BUG 忠实
+        // 复刻）+ 逐 topic 配置/订阅守卫。状态源 client_ctx（位点/订阅/
+        // 配置活实例），308 存储注入（getMinOffsetInQueue 闭包）。
+        let st308 = ctx.message_store.clone();
+        let cc308 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::QueryCorrectionOffset,
+            Arc::new(move |req| handle_query_correction_offset(&cc308, &st308, req)),
+        );
+        let cc314 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::CloneGroupOffset,
+            Arc::new(move |req| handle_clone_group_offset(&cc314, req)),
         );
     }
     let br = broker.clone();

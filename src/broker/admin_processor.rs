@@ -161,6 +161,36 @@
 //!   SCHEDULE/TRANS_OP_HALF 的 topic 整体销毁；
 //!   autoDeleteUnusedStats 默认 false，onTopicDeleted 分支不执行）→
 //!   `SUCCESS + setRemark(null)`（:1155-1158 行）。
+//! - code 308 → `queryCorrectionOffset`
+//!   （`AdminBrokerProcessor.java:214-215 行 case` + `:1166-1190 行`，
+//!   4.9.2 tag）：`QueryCorrectionOffsetHeader` 解码（:1169-1170 行，
+//!   `@CFNotNull topic/compareGroup` + 无注解 filterGroups）→
+//!   `queryMinOffsetInAllGroup(topic, filterGroups)`（:1172-1173 行）
+//!   → `queryOffset(topic, compareGroup)`（:1175-1176 行，方法内
+//!   `topic@group` 键序正确）→ compareOffset 非 null 非空时逐条目
+//!   `put(queueId, correction.get(queueId) > v ? Long.MAX_VALUE
+//!   : correction.get(queueId))`（:1178-1184 行）—— **NPE 忠实面**：
+//!   correction 缺该 queueId 键时 `null > long` 自动拆箱抛 NPE →
+//!   `NettyRemotingAbstract.processRequestCommand` 外层 catch
+//!   （:237-248 行）→ `SYSTEM_ERROR + exceptionSimpleDesc(e)`
+//!   （`RemotingHelper.java:38-50`：`e.toString() + ", " + 首栈帧`）。
+//!   正常路 → `QueryCorrectionOffsetBody`（`Map<Integer, Long>
+//!   correctionOffsets`）encode 成 body（整数键引号串，字母序无涉、
+//!   键序排序收口 OUR DEVIATION）+ `SUCCESS + remark null`
+//!   （:1187-1190 行）。
+//! - code 314 → `cloneGroupOffset`
+//!   （`AdminBrokerProcessor.java:218-219 行 case` + `:1219-1256 行`，
+//!   4.9.2 tag）：`CloneGroupOffsetRequestHeader` 解码（:1222-1223 行，
+//!   `@CFNotNull srcGroup/destGroup` + 无注解 topic/offline）→
+//!   `UtilAll.isBlank(topic)`（:1226 行）blank → `whichTopicByConsumer
+//!   (srcGroup)`，非 blank → 单 topic 集（:1227-1231 行）→ 逐 topic：
+//!   `selectTopicConfig` null → warn + continue（:1233-1238 行）；
+//!   `!offline` 时订阅守卫（count > 0 且 find == null → warn +
+//!   continue，:1240-1249 行）→ `cloneOffset(srcGroup, destGroup,
+//!   **requestHeader.getTopic()**)`（:1250-1252 行）—— **BUG 忠实面**：
+//!   传 header topic 而非循环变量，blank topic 走全组集但 clone 恒用
+//!   原值（null → Java 串接 `"null@group"` 永不命中 → 循环整体空转；
+//!   单 topic 时正确）→ `SUCCESS + remark null`（:1254-1256 行）。
 //!
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
@@ -884,6 +914,35 @@ fn encode_topic_list_body(list: &TransportTopicList) -> Vec<u8> {
         .map(|a| format!("\"brokerAddr\":\"{}\",", json_escape(a)))
         .unwrap_or_default();
     format!("{{{}\"topicList\":[{}]}}", broker_addr_wire, items).into_bytes()
+}
+
+/// Java: `org.apache.rocketmq.common.protocol.body.QueryCorrectionOffsetBody`
+///（4.9.2 tag `QueryCorrectionOffsetBody.java` 全文）——
+/// `Map<Integer, Long> correctionOffsets = new HashMap<>()`，
+/// extends `RemotingSerializable`。308 运输面 bean 独立定义（315 波惯例）。
+#[derive(Debug, Clone, Default)]
+pub struct TransportQueryCorrectionOffsetBody {
+    /// Java: `correctionOffsets`（queueId → 校正位点）
+    pub correction_offsets: std::collections::HashMap<i32, i64>,
+}
+
+/// Java: `QueryCorrectionOffsetBody.encode()` 线形 —— 字段字母序仅
+/// `correctionOffsets` 单键；`HashMap<Integer, Long>` 整数键 fastjson
+/// 写引号串（`"0":100`，同 43 `ConsumerOffsetManager.encode` /
+/// 45 `ScheduleMessageService.encode` 的 `{"offsetTable":…}` 形）。
+/// Java HashMap 迭代无序，键升序排序收口保证确定性 —— OUR DEVIATION
+///（同 323/300 波约定）。空表 → `"correctionOffsets":{}`。
+fn encode_query_correction_offset_body(
+    body: &TransportQueryCorrectionOffsetBody,
+) -> Vec<u8> {
+    let mut keys: Vec<i32> = body.correction_offsets.keys().copied().collect();
+    keys.sort_unstable();
+    let items = keys
+        .iter()
+        .map(|k| format!("\"{}\":{}", k, body.correction_offsets[k]))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"correctionOffsets\":{{{}}}}}", items).into_bytes()
 }
 
 /// Java: `fetchAllConsumeStatsInBroker`
@@ -1964,6 +2023,174 @@ pub fn handle_clean_unused_topic(
     // Java :1153 行 cleanUnusedTopic(topics)。
     store.clean_unused_topic(&topics);
     // Java :1155-1158 行 SUCCESS + setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.remark = None;
+    resp
+}
+
+/// Java: `queryCorrectionOffset`
+///（`AdminBrokerProcessor.java:1166-1190`，4.9.2 tag；分发 `:214-215 行`
+/// case）。`min_offset_in_queue` 闭包注入即 `MessageStore#getMinOffsetInQueue`
+///（`ConsumerOffsetManager.java:206 行`；std-only 无 BrokerController，
+/// 同 208/317 存储注入形）。
+///
+/// - :1168 行：`createResponseCommand(null)`（Rust `create_response` 起
+///   步，终值由各返回点定）；
+/// - :1169-1170 行：header 解码 → 失败 `SYSTEM_ERROR`（Java 侧
+///   `RemotingCommandException` 亦被分发外层 catch 同码，见下）；
+/// - :1172-1176 行：`queryMinOffsetInAllGroup` + `queryOffset(topic,
+///   compareGroup)`（后者方法内自拼 `topic@group` 键，:223 行 —— 参数序
+///   `queryOffset(compareGroup, topic)` 正确，无换位 BUG）；
+/// - :1178-1184 行：compareOffset 非 null 非空才进逐条目改写
+///   `put(queueId, correction.get(queueId) > v ? Long.MAX_VALUE
+///   : correction.get(queueId))` —— **NPE 忠实面**：correction 缺该
+///   queueId 时 Java `null > long` 拆箱抛 `NullPointerException`，
+///   `NettyRemotingAbstract.processRequestCommand` 外层 catch
+///   （:237-248 行）`SYSTEM_ERROR + exceptionSimpleDesc(e)`。Rust 无
+///   异常，`None` 处显式落同码响应，remark 形态（类名 + 首栈帧）取
+///   `RemotingHelper.exceptionSimpleDesc`（:38-50 行）确定性投影 ——
+///   OUR DEVIATION（栈帧不可移植，正文 `java.lang.NullPointerException`
+///   原文保留，栈帧段省略）；
+/// - :1186-1190 行：`QueryCorrectionOffsetBody` encode 成 body +
+///   `SUCCESS + setRemark(null)`。
+pub fn handle_query_correction_offset(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1169-1170 行 header 解码（Err → SYSTEM_ERROR 直落，
+    // 315/317/321 惯例；异常即外层 catch 同码）。
+    let header = match crate::common::protocol_header::QueryCorrectionOffsetHeader::from_ext_fields(request)
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :1172-1173 行 queryMinOffsetInAllGroup(topic, filterGroups)
+    //（filterGroups 缺省 null → isBlank 真 → 不过滤；Rust Option→
+    // `""` 等价）。
+    let mut correction_offset = ctx.consumer_offset_manager.query_min_offset_in_all_group(
+        &header.topic,
+        header.filter_groups.as_deref().unwrap_or(""),
+        |topic, queue_id| store.get_min_offset_in_queue(topic, queue_id),
+    );
+    // Java :1175-1176 行 queryOffset(topic, compareGroup)（键 topic@group，
+    // 无记录 null）。
+    let compare_offset = ctx
+        .consumer_offset_manager
+        .query_offset_map(&header.compare_group, &header.topic);
+    // Java :1178-1184 行 compareOffset 非 null 非空 → 逐条目 put 改写
+    //（Java 直接 put 进同一 map；迭代序无涉 —— 单值改写）。
+    if let Some(compare) = compare_offset.filter(|m| !m.is_empty()) {
+        for (queue_id, compare_value) in compare {
+            // Java :1181 行 correction.get(queueId) 缺键 → null，`null >
+            // long` 拆箱 NPE。Rust None → 外层 catch 等价响应（remark
+            // 确定性投影，见函数注）。
+            let Some(current) = correction_offset.get(&queue_id).copied() else {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some("java.lang.NullPointerException".to_string());
+                return resp;
+            };
+            let rewritten = if current > compare_value { i64::MAX } else { current };
+            correction_offset.insert(queue_id, rewritten);
+        }
+    }
+    // Java :1186-1188 行 body 装配（setCorrectionOffsets）。
+    let body = TransportQueryCorrectionOffsetBody {
+        correction_offsets: correction_offset,
+    };
+    // Java :1189 行 setBody(encode())；:1190-1192 行 SUCCESS + remark null。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.body = Some(encode_query_correction_offset_body(&body));
+    resp.remark = None;
+    resp
+}
+
+/// Java: `cloneGroupOffset`
+///（`AdminBrokerProcessor.java:1219-1256`，4.9.2 tag；分发 `:218-219 行`
+/// case）。
+///
+/// - :1221 行：`createResponseCommand(null)`；
+/// - :1222-1223 行：header 解码 → 失败 `SYSTEM_ERROR`（同 308 直落）；
+/// - :1225-1231 行：`UtilAll.isBlank(topic)`（null/空/全空白）→ blank 走
+///   `whichTopicByConsumer(srcGroup)`，非 blank 单 topic 集；
+/// - :1233-1238 行：`selectTopicConfig` null → warn + continue；
+/// - :1240-1249 行：`!offline` 时订阅守卫（`findSubscriptionDataCount
+///   (srcGroup) > 0 && findSubscriptionData(srcGroup, topic) == null` →
+///   warn + continue；组整体缺席 count=0 → 放行）；
+/// - :1250-1252 行：`cloneOffset(srcGroup, destGroup, **getTopic()**)` ——
+///   **BUG 忠实面**：传 header topic 而非循环变量 `topic`。blank 分支下
+///   循环变量与 header 值脱钩：header topic null 时 Java 串接键
+///   `"null@group"` 永不命中 offsetTable → 循环整体空转（Rust 以
+///   `unwrap_or("null")` 复刻同键序）；header topic 单值时循环恰一 topic，
+///   clone 语义正确。离线 blank 下 Java 侧可选值域内 `""`/空白亦同键脱
+///   钩空转；
+/// - :1254-1256 行：`SUCCESS + setRemark(null)`（无论克隆命中与否）。
+pub fn handle_clone_group_offset(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1222-1223 行 header 解码（Err → SYSTEM_ERROR 直落）。
+    let header = match crate::common::protocol_header::CloneGroupOffsetRequestHeader::from_ext_fields(request)
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :1225-1231 行 topic 集（UtilAll.isBlank：null/空/全空白）。
+    let header_topic = header.topic.as_deref().unwrap_or("");
+    let topics: Vec<String> = if header_topic.trim().is_empty() {
+        let mut selected: Vec<String> = ctx
+            .consumer_offset_manager
+            .which_topic_by_consumer(&header.src_group)
+            .into_iter()
+            .collect();
+        selected.sort();
+        selected
+    } else {
+        vec![header.topic.clone().unwrap()]
+    };
+    // Java :1233 行 for (String topic : topics)。
+    for topic in &topics {
+        // Java :1234-1238 行 selectTopicConfig null → warn + continue。
+        if ctx.topic_config_manager.select_topic_config(topic).is_none() {
+            eprintln!("[cloneGroupOffset], topic config not exist, {}", topic);
+            continue;
+        }
+        // Java :1240-1249 行订阅守卫（!offline 才核）。
+        if !header.offline {
+            let find_subscription_data =
+                ctx.consumer_manager
+                    .find_subscription_data(&header.src_group, topic);
+            if ctx.consumer_manager.find_subscription_data_count(&header.src_group) > 0
+                && find_subscription_data.is_none()
+            {
+                eprintln!(
+                    "[cloneGroupOffset], the consumer group[{}], topic[{}] not exist",
+                    header.src_group, topic
+                );
+                continue;
+            }
+        }
+        // Java :1250-1252 行 cloneOffset(srcGroup, destGroup, getTopic()) ——
+        // BUG 忠实面：header topic 原值（非循环变量）。null → Java 串接
+        // `"null@group"` 键永不命中 → 空转；Rust `unwrap_or("null")` 同键。
+        ctx.consumer_offset_manager.clone_offset(
+            &header.src_group,
+            &header.dest_group,
+            header.topic.as_deref().unwrap_or("null"),
+        );
+    }
+    // Java :1254-1256 行 SUCCESS + setRemark(null)。
     let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
     resp.remark = None;
     resp
@@ -4078,6 +4305,276 @@ mod tests {
             store.get_consume_queue("KeepMe316", 0).is_some(),
             "配置表内 topic 保留"
         );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // --- 308 QUERY_CORRECTION_OFFSET（AdminBrokerProcessor.java:1166-1190 行） ---
+
+    /// 308 请求构造：topic/compareGroup 必填 + 可选 filterGroups。
+    fn corr_request(topic: Option<&str>, compare: Option<&str>, filter: Option<&str>, opaque: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::QueryCorrectionOffset);
+        if let Some(t) = topic {
+            req.set_ext_field("topic", t);
+        }
+        if let Some(c) = compare {
+            req.set_ext_field("compareGroup", c);
+        }
+        if let Some(f) = filter {
+            req.set_ext_field("filterGroups", f);
+        }
+        req.opaque = opaque;
+        req
+    }
+
+    /// 308 装配：全新 ctx + 临时 store（同 326 sys_deps 形）。
+    fn corr_deps(
+        tag: &str,
+    ) -> (
+        crate::broker::client_manager::ClientManageContext,
+        crate::store::default_message_store::DefaultMessageStore,
+        std::path::PathBuf,
+    ) {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin327_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        (ctx, store, dir)
+    }
+
+    /// Java :1169-1170 行 header 解码：@CFNotNull topic/compareGroup 缺键 →
+    /// decode 异常 → SYSTEM_ERROR 直落（remark = decode 消息）。
+    #[test]
+    fn corr_header_decode_error_system_error() {
+        let (ctx, store, dir) = corr_deps("corr308_decode");
+        let resp = handle_query_correction_offset(&ctx, &store, &corr_request(Some("T308"), None, None, 619));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 619);
+        assert_eq!(resp.remark.as_deref(), Some("compareGroup is null"));
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1172-1173/:1186-1192 行多组最小位点聚合 + 整数键引号串 wire
+    ///（升序 OUR DEVIATION）+ SUCCESS + remark null。minOffset 门以 store
+    /// 真实值（新仓 0）—— 全部落位。
+    #[test]
+    fn corr_multi_group_min_offset_wire() {
+        let (ctx, store, dir) = corr_deps("corr308_min");
+        ctx.consumer_offset_manager.commit_offset("h", "gA", "T308", 0, 100);
+        ctx.consumer_offset_manager.commit_offset("h", "gB", "T308", 0, 200);
+        ctx.consumer_offset_manager.commit_offset("h", "gA", "T308", 1, 300);
+        let resp = handle_query_correction_offset(&ctx, &store,
+            &corr_request(Some("T308"), Some("gC"), None, 620));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.remark.is_none());
+        assert_eq!(resp.opaque, 620);
+        let wire = String::from_utf8(resp.body.expect("须有 body")).unwrap();
+        // q0 min(100,200)=100；q1 300。compare 组 gC 无记录 → 无改写。
+        assert_eq!(wire, "{\"correctionOffsets\":{\"0\":100,\"1\":300}}", "wire={}", wire);
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :190-196 行 filterGroups 逗号分隔排除：gB 被滤后 q0 仅剩 100；
+    /// 多组 "gA,gB" 全滤 → 空表 wire `{"correctionOffsets":{}}`。
+    #[test]
+    fn corr_filter_groups_excluded_and_empty_wire() {
+        let (ctx, store, dir) = corr_deps("corr308_filter");
+        ctx.consumer_offset_manager.commit_offset("h", "gA", "T308", 0, 100);
+        ctx.consumer_offset_manager.commit_offset("h", "gB", "T308", 0, 200);
+        let resp = handle_query_correction_offset(&ctx, &store,
+            &corr_request(Some("T308"), Some("gC"), Some("gB"), 621));
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(wire, "{\"correctionOffsets\":{\"0\":100}}", "wire={}", wire);
+        let resp2 = handle_query_correction_offset(&ctx, &store,
+            &corr_request(Some("T308"), Some("gC"), Some("gA,gB"), 622));
+        let wire2 = String::from_utf8(resp2.body.unwrap()).unwrap();
+        assert_eq!(wire2, "{\"correctionOffsets\":{}}", "全滤空表: wire={}", wire2);
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1178-1184 行 compare 组改写：current > compare → Long.MAX_VALUE；
+    /// current <= compare → 保持 current。compare 组自身不入 min 聚合
+    ///（真实用法即 filterGroups 滤掉 compare 组，否则 compare ≤ 聚合 min
+    /// 恒不触发 MAX 分支）。
+    #[test]
+    fn corr_compare_group_max_value_override() {
+        let (ctx, store, dir) = corr_deps("corr308_compare");
+        ctx.consumer_offset_manager.commit_offset("h", "gA", "T308", 0, 100);
+        ctx.consumer_offset_manager.commit_offset("h", "gA", "T308", 1, 500);
+        ctx.consumer_offset_manager.commit_offset("h", "gC", "T308", 0, 150);
+        ctx.consumer_offset_manager.commit_offset("h", "gC", "T308", 1, 400);
+        let resp = handle_query_correction_offset(&ctx, &store,
+            &corr_request(Some("T308"), Some("gC"), Some("gC"), 623));
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        // 聚合仅 gA：correction = {0:100, 1:500}。q0: 100 > 150? 否 → 100；
+        // q1: 500 > 400? 是 → MAX。
+        assert_eq!(wire, "{\"correctionOffsets\":{\"0\":100,\"1\":9223372036854775807}}", "wire={}", wire);
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1181 行 NPE 忠实面：compare 组有 correction 缺的 queueId →
+    /// `null > long` 拆箱 NPE → 外层 catch（NettyRemotingAbstract:237-248）
+    /// SYSTEM_ERROR + exceptionSimpleDesc 形 remark。filterGroups 滤掉
+    /// compare 组（correction 仅 gA 的 q0，无 q1）。
+    #[test]
+    fn corr_missing_queue_id_npe_equivalent_system_error() {
+        let (ctx, store, dir) = corr_deps("corr308_npe");
+        ctx.consumer_offset_manager.commit_offset("h", "gA", "T308", 0, 100);
+        ctx.consumer_offset_manager.commit_offset("h", "gC", "T308", 0, 90);
+        ctx.consumer_offset_manager.commit_offset("h", "gC", "T308", 1, 90);
+        let resp = handle_query_correction_offset(&ctx, &store,
+            &corr_request(Some("T308"), Some("gC"), Some("gC"), 624));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 624);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("java.lang.NullPointerException"),
+            "exceptionSimpleDesc 确定性投影"
+        );
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // --- 314 CLONE_GROUP_OFFSET（AdminBrokerProcessor.java:1219-1256 行） ---
+
+    /// 314 请求构造：srcGroup/destGroup 必填 + 可选 topic/offline。
+    fn clone_request(src: &str, dest: &str, topic: Option<&str>, offline: bool, opaque: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::CloneGroupOffset);
+        req.set_ext_field("srcGroup", src);
+        req.set_ext_field("destGroup", dest);
+        if let Some(t) = topic {
+            req.set_ext_field("topic", t);
+        }
+        if offline {
+            req.set_ext_field("offline", "true");
+        }
+        req.opaque = opaque;
+        req
+    }
+
+    /// Java :1225-1231 行 blank topic → whichTopicByConsumer(srcGroup) 全组集
+    /// + :1250-1252 行 BUG 忠实面（cloneOffset 传 header topic null → Java
+    /// 串接 `"null@group"` 永不命中）→ 循环整体空转，SUCCESS。
+    #[test]
+    fn clone_blank_topic_bug_noop() {
+        let (ctx, store, dir) = corr_deps("clone314_blank");
+        ctx.consumer_offset_manager.commit_offset("h", "srcG", "T314A", 0, 7);
+        ctx.consumer_offset_manager.commit_offset("h", "srcG", "T314B", 1, 9);
+        let resp = handle_clone_group_offset(&ctx, &clone_request("srcG", "dstG", None, false, 625));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.remark.is_none(), "SUCCESS 后 setRemark(null)");
+        assert_eq!(resp.opaque, 625);
+        assert!(resp.body.is_none());
+        // BUG：clone 恒用 header topic（null）→ 键 "null@srcG" 不存在 → 目标组零克隆。
+        assert_eq!(ctx.consumer_offset_manager.query_offset("dstG", "T314A", 0), -1);
+        assert_eq!(ctx.consumer_offset_manager.query_offset("dstG", "T314B", 1), -1);
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1227-1231 行非 blank 单 topic + :1233-1238 配置守卫 + :1240-1249
+    /// 在线订阅守卫（已订阅放行）+ :1250-1252 行 clone 命中 → 目标组整表克隆。
+    #[test]
+    fn clone_explicit_topic_subscribed_success() {
+        let (ctx, store, dir) = corr_deps("clone314_hit");
+        let cfg = crate::broker::client_manager::TopicConfig::new("T314H");
+        ctx.topic_config_manager.update_topic_config(cfg);
+        ctx.consumer_offset_manager.commit_offset("h", "srcG", "T314H", 0, 42);
+        ctx.consumer_offset_manager.commit_offset("h", "srcG", "T314H", 3, 55);
+        // 心跳真实链路注册订阅（同 322 register_online fixture 形）。
+        register_online(&ctx, "srcG", "cid-314", "10.0.0.9:30114", &[("T314H", "TagA", 1)]);
+        let resp = handle_clone_group_offset(&ctx, &clone_request("srcG", "dstG", Some("T314H"), false, 626));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.remark.is_none());
+        // clone 命中：目标组逐队列同值。
+        assert_eq!(ctx.consumer_offset_manager.query_offset("dstG", "T314H", 0), 42);
+        assert_eq!(ctx.consumer_offset_manager.query_offset("dstG", "T314H", 3), 55);
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1233-1238 行 selectTopicConfig null → warn + continue（无克隆）。
+    #[test]
+    fn clone_topic_config_missing_skipped() {
+        let (ctx, store, dir) = corr_deps("clone314_noconf");
+        ctx.consumer_offset_manager.commit_offset("h", "srcG", "NoCfg314", 0, 11);
+        let resp = handle_clone_group_offset(&ctx, &clone_request("srcG", "dstG", Some("NoCfg314"), false, 627));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.remark.is_none());
+        assert_eq!(ctx.consumer_offset_manager.query_offset("dstG", "NoCfg314", 0), -1);
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1240-1249 行订阅守卫（!offline）：组已有订阅（count>0）但该
+    /// topic 未订阅 → warn + continue。同组另一 topic 克隆不受影响（多
+    /// topic blank 路同守卫语义）—— 此处以显式 topic 直核单点。
+    #[test]
+    fn clone_unsubscribed_topic_skipped_when_online() {
+        let (ctx, store, dir) = corr_deps("clone314_nosub");
+        let cfg = crate::broker::client_manager::TopicConfig::new("T314N");
+        ctx.topic_config_manager.update_topic_config(cfg);
+        ctx.consumer_offset_manager.commit_offset("h", "srcG", "T314N", 0, 21);
+        // 组订阅了别的 topic → count>0，但 T314N 未订阅。
+        register_online(&ctx, "srcG", "cid-314n", "10.0.0.9:30115", &[("Other314", "TagA", 1)]);
+        let resp = handle_clone_group_offset(&ctx, &clone_request("srcG", "dstG", Some("T314N"), false, 628));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(ctx.consumer_offset_manager.query_offset("dstG", "T314N", 0), -1);
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1240 行 `!offline` 门：offline=true 整段跳过 → 未订阅也放行
+    /// → clone 命中。
+    #[test]
+    fn clone_offline_true_skips_subscription_guard() {
+        let (ctx, store, dir) = corr_deps("clone314_off");
+        let cfg = crate::broker::client_manager::TopicConfig::new("T314O");
+        ctx.topic_config_manager.update_topic_config(cfg);
+        ctx.consumer_offset_manager.commit_offset("h", "srcG", "T314O", 0, 33);
+        // 组完全离线（无订阅）——在线守卫即使开启也放行，此处核 offline 门。
+        let resp = handle_clone_group_offset(&ctx, &clone_request("srcG", "dstG", Some("T314O"), true, 629));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(ctx.consumer_offset_manager.query_offset("dstG", "T314O", 0), 33);
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1222-1223 行 header 解码：@CFNotNull destGroup 缺键 →
+    /// SYSTEM_ERROR 直落。
+    #[test]
+    fn clone_header_decode_error_system_error() {
+        let (ctx, store, dir) = corr_deps("clone314_decode");
+        // 仅填 srcGroup，destGroup 缺键。
+        let mut req = RemotingCommand::create_request(RequestCode::CloneGroupOffset);
+        req.set_ext_field("srcGroup", "srcG");
+        req.opaque = 630;
+        let resp = handle_clone_group_offset(&ctx, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 630);
+        assert_eq!(resp.remark.as_deref(), Some("destGroup is null"));
+        drop(ctx);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
