@@ -22,16 +22,18 @@ use std::time::Duration;
 use arookieofcMQ::broker::admin_processor::{
     handle_clean_expired_consume_queue, handle_clean_unused_topic, handle_clone_group_offset,
     handle_consume_message_directly, handle_delete_topic, handle_get_all_consumer_offset,
-    handle_get_all_delay_offset, handle_get_all_topic_config, handle_get_broker_consume_stats,
-    handle_get_consume_stats, handle_get_consumer_connection_list, handle_get_consumer_running_info,
+    handle_get_all_delay_offset, handle_get_all_topic_config, handle_get_broker_config,
+    handle_get_broker_consume_stats, handle_get_consume_stats,
+    handle_get_consumer_connection_list, handle_get_consumer_running_info,
     handle_get_consumer_status, handle_get_producer_connection_list,
     handle_get_system_topic_list_from_broker, handle_get_earliest_msg_storetime,
     handle_get_max_offset, handle_get_min_offset, handle_query_consume_queue,
     handle_query_consume_time_span, handle_query_correction_offset,
     handle_query_topic_consume_by_who, handle_reset_offset, handle_search_offset_by_timestamp,
-    handle_update_and_create_topic, handle_view_broker_stats_data,
+    handle_update_and_create_topic, handle_update_broker_config, handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
+use arookieofcMQ::broker::controller::{BrokerConfiguration, BrokerControllerConfig};
 use arookieofcMQ::broker::client_manager::{
     client_manage_processor, consumer_manage_processor, ClientManageContext, ConsumerManager,
     ConsumerOffsetManager, TopicConfigManager,
@@ -162,6 +164,22 @@ fn main() {
 
     let broker = RemotingServer::bind("127.0.0.1:10911").expect("端口 10911 绑定失败");
     let broker = Arc::new(broker);
+    // Java: BrokerController.java:211-216 行 ——
+    // this.configuration = new Configuration(log,
+    //     BrokerPathConfigHelper.getBrokerConfigPath(),
+    //     this.brokerConfig, this.nettyServerConfig, this.nettyClientConfig,
+    //     this.messageStoreConfig)（3 参构造 storePath 直落，四被管对象）。
+    // Rust 侧被管对象折叠为单一 BrokerControllerConfig（键集同面），
+    // 落盘路径取 BrokerPathConfigHelper 默认（<home>/store/config/broker.properties）。
+    let broker_configuration = Arc::new(BrokerConfiguration::new(
+        &BrokerControllerConfig::default(),
+        format!(
+            "{}/store/config/broker.properties",
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| ".".to_string())
+        ),
+    ));
     {
         let send_ctx = ctx.clone();
         broker.register_processor(RequestCode::SendMessage, Arc::new(move |req| {
@@ -479,6 +497,54 @@ fn main() {
         broker.register_processor(
             RequestCode::GetAllTopicConfig,
             Arc::new(move |req| handle_get_all_topic_config(&cc21, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :160-163 行）25/26 →
+        // updateBrokerConfig / getBrokerConfig：25 body 解析 Properties 后
+        // configuration.update（mergeIfExist + 逐对象 properties2Object +
+        // dataVersion 推进 + persist 写透），原始入参表含 brokerPermission
+        // 再 topic dataVersion nextVersion + registerBrokerAll(false, false,
+        // true)（宿主回调注入）；26 getAllConfigsFormatString 整包回 body +
+        // version extField 回写 dataVersionJson。状态源 broker_configuration
+        //（3 参构造直落 storePath 形态，BrokerController.java:211-216 行）。
+        let cc25 = client_ctx.clone();
+        let cfg25 = broker_configuration.clone();
+        let outer25 = BrokerOuterAPI::new(vec!["127.0.0.1:9876".to_string()]);
+        broker.register_processor(
+            RequestCode::UpdateBrokerConfig,
+            Arc::new(move |req| {
+                handle_update_broker_config(&cc25, &cfg25, &|| {
+                    // Java: registerBrokerAll(false, false, false) 直发
+                    //（BrokerController.java:510 行调用；topic 配置快照
+                    // 逐条注册，镜像 17 的 outer17 闭包模式）。
+                    let topics: Vec<(String, i32, i32)> = cc25
+                        .topic_config_manager
+                        .topic_config_table_snapshot()
+                        .values()
+                        .map(|t| {
+                            (
+                                t.topic_name.clone(),
+                                t.read_queue_nums,
+                                t.write_queue_nums,
+                            )
+                        })
+                        .collect();
+                    let dv = cc25.topic_config_manager.data_version().clone();
+                    let _ = outer25.register_broker_all(
+                        "DefaultCluster",
+                        "127.0.0.1:10911",
+                        "broker-a",
+                        0,
+                        "",
+                        &topics,
+                        &dv,
+                    );
+                }, req)
+            }),
+        );
+        let cfg26 = broker_configuration.clone();
+        broker.register_processor(
+            RequestCode::GetBrokerConfig,
+            Arc::new(move |req| handle_get_broker_config(&cfg26, req)),
         );
     }
     let br = broker.clone();

@@ -15,7 +15,10 @@
 //! `startProcessorByHa/shutdownProcessorByHa`（1229-1241 行）、
 //! hook 注册（1047-1061 行）、
 //! `RebalanceLockManager`（`client/rebalance/RebalanceLockManager.java` 全文件）、
-//! `FilterServerManager`（`filtersrv/FilterServerManager.java` 30s 空闲扫描 + 按需拉起）。
+//! `FilterServerManager`（`filtersrv/FilterServerManager.java` 30s 空闲扫描 + 按需拉起）、
+//! `Configuration`（`common/Configuration.java` broker 3 参构造形态：
+//! `BrokerController.java:211-216` 四被管对象折叠为单一
+//! [`BrokerControllerConfig`]，storePath 直落不跟动，见 [`BrokerConfiguration`]）。
 //!
 //! DEVIATIONS（std-only，无线格式影响）：
 //! - remoting 双服务（`NettyRemotingServer` + fast 端口-2）、八线程池、
@@ -56,6 +59,7 @@ use crate::broker::slave_sync::SlaveSynchronize;
 use crate::client::rebalance::MessageQueue;
 use crate::common::data_version::DataVersion;
 use crate::common::message::now_millis;
+use crate::common::perm_name;
 use crate::common::mix_all;
 use crate::namesrv::route::RegisterBrokerResult;
 
@@ -368,6 +372,9 @@ pub struct BrokerControllerConfig {
     pub register_broker_timeout_ms: u64,
     /// `brokerConfig.filterServerNums`（默认 0）
     pub filter_server_nums: i32,
+    /// `brokerConfig.brokerPermission`（默认 `PERM_READ | PERM_WRITE = 6`，
+    /// `BrokerConfig.java:44`）
+    pub broker_permission: i32,
     /// `messageStoreConfig.storePathRootDir`（slave-sync delay 文件根）
     pub store_path_root_dir: PathBuf,
     /// `brokerConfig.rocketmqHome`（filterServer 拉起命令用）
@@ -405,6 +412,7 @@ impl Default for BrokerControllerConfig {
             register_name_server_period_ms: 30_000,
             register_broker_timeout_ms: 6_000,
             filter_server_nums: 0,
+            broker_permission: perm_name::PERM_READ | perm_name::PERM_WRITE,
             store_path_root_dir: PathBuf::from("broker-store"),
             rocketmq_home: String::new(),
         }
@@ -442,6 +450,268 @@ impl BrokerControllerConfig {
                 .collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Java: `MixAll#object2Properties`（common MixAll.java 289-313 行）——
+    /// 反射全部非 static 字段（名字不以 "this" 开头且非 null 才入表）；
+    /// 此处按 Java 字段名（camelCase）逐项铺开：`namesrvAddr` 为 null
+    /// （Rust `None`）跳过该键，其余恒非空全入表。
+    pub fn object2properties(&self) -> HashMap<String, String> {
+        let mut m = HashMap::new();
+        m.insert("brokerName".to_string(), self.broker_name.clone());
+        m.insert(
+            "brokerClusterName".to_string(),
+            self.broker_cluster_name.clone(),
+        );
+        m.insert("brokerId".to_string(), self.broker_id.to_string());
+        m.insert("brokerIP1".to_string(), self.broker_ip1.clone());
+        m.insert("brokerIP2".to_string(), self.broker_ip2.clone());
+        m.insert("listenPort".to_string(), self.listen_port.to_string());
+        m.insert("haListenPort".to_string(), self.ha_listen_port.to_string());
+        if let Some(addrs) = &self.namesrv_addr {
+            m.insert("namesrvAddr".to_string(), addrs.clone());
+        }
+        m.insert("regionId".to_string(), self.region_id.clone());
+        m.insert("traceOn".to_string(), self.trace_on.to_string());
+        m.insert(
+            "commercialBaseCount".to_string(),
+            self.commercial_base_count.to_string(),
+        );
+        m.insert(
+            "rejectTransactionMessage".to_string(),
+            self.reject_transaction_message.to_string(),
+        );
+        m.insert("forceRegister".to_string(), self.force_register.to_string());
+        m.insert(
+            "registerNameServerPeriod".to_string(),
+            self.register_name_server_period_ms.to_string(),
+        );
+        m.insert(
+            "registerBrokerTimeoutMills".to_string(),
+            self.register_broker_timeout_ms.to_string(),
+        );
+        m.insert(
+            "filterServerNums".to_string(),
+            self.filter_server_nums.to_string(),
+        );
+        m.insert(
+            "brokerPermission".to_string(),
+            self.broker_permission.to_string(),
+        );
+        m.insert(
+            "storePathRootDir".to_string(),
+            self.store_path_root_dir.to_string_lossy().to_string(),
+        );
+        m.insert("rocketmqHome".to_string(), self.rocketmq_home.clone());
+        m
+    }
+
+    /// Java: `MixAll#properties2Object`（common MixAll.java 315-352 行）——
+    /// 按 setter 名找键（`setXxx` → 首字母小写 `xxx`），有键才设值；
+    /// 类型转换失败逐 setter 吞掉（`catch (Throwable ignored)`，旧值保留）。
+    /// boolean 按 `Boolean.parseBoolean`（仅 "true" 大小写无关为 true），
+    /// 数值按 `Integer.parseInt`/`Long.parseLong`（失败吞掉），String 直接覆盖。
+    pub fn apply_properties(&mut self, props: &HashMap<String, String>) {
+        if let Some(v) = props.get("brokerName") {
+            self.broker_name = v.clone();
+        }
+        if let Some(v) = props.get("brokerClusterName") {
+            self.broker_cluster_name = v.clone();
+        }
+        if let Some(v) = props.get("brokerId") {
+            if let Ok(n) = v.parse::<i64>() {
+                self.broker_id = n;
+            }
+        }
+        if let Some(v) = props.get("brokerIP1") {
+            self.broker_ip1 = v.clone();
+        }
+        if let Some(v) = props.get("brokerIP2") {
+            self.broker_ip2 = v.clone();
+        }
+        if let Some(v) = props.get("listenPort") {
+            if let Ok(n) = v.parse::<u16>() {
+                self.listen_port = n;
+            }
+        }
+        if let Some(v) = props.get("haListenPort") {
+            if let Ok(n) = v.parse::<u16>() {
+                self.ha_listen_port = n;
+            }
+        }
+        if let Some(v) = props.get("namesrvAddr") {
+            let trimmed = v.trim().to_string();
+            if trimmed.is_empty() {
+                self.namesrv_addr = None;
+            } else {
+                self.namesrv_addr = Some(trimmed);
+            }
+        }
+        if let Some(v) = props.get("regionId") {
+            self.region_id = v.clone();
+        }
+        if let Some(v) = props.get("traceOn") {
+            self.trace_on = v.eq_ignore_ascii_case("true");
+        }
+        if let Some(v) = props.get("commercialBaseCount") {
+            if let Ok(n) = v.parse::<i32>() {
+                self.commercial_base_count = n;
+            }
+        }
+        if let Some(v) = props.get("rejectTransactionMessage") {
+            self.reject_transaction_message = v.eq_ignore_ascii_case("true");
+        }
+        if let Some(v) = props.get("forceRegister") {
+            self.force_register = v.eq_ignore_ascii_case("true");
+        }
+        if let Some(v) = props.get("registerNameServerPeriod") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.register_name_server_period_ms = n;
+            }
+        }
+        if let Some(v) = props.get("registerBrokerTimeoutMills") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.register_broker_timeout_ms = n;
+            }
+        }
+        if let Some(v) = props.get("filterServerNums") {
+            if let Ok(n) = v.parse::<i32>() {
+                self.filter_server_nums = n;
+            }
+        }
+        if let Some(v) = props.get("brokerPermission") {
+            if let Ok(n) = v.parse::<i32>() {
+                self.broker_permission = n;
+            }
+        }
+        if let Some(v) = props.get("storePathRootDir") {
+            self.store_path_root_dir = PathBuf::from(v);
+        }
+        if let Some(v) = props.get("rocketmqHome") {
+            self.rocketmq_home = v.clone();
+        }
+    }
+}
+
+/// Java: `org.apache.rocketmq.common.Configuration`（4.9.2 tag 全文约 290 行）
+/// 的 broker 实例化形态 —— `BrokerController.java:211-216`
+/// `new Configuration(log, BrokerPathConfigHelper.getBrokerConfigPath(),
+/// brokerConfig, nettyServerConfig, nettyClientConfig, messageStoreConfig)`
+/// 四被管对象。本仓四个 Netty/messageStore 配置体未独立建模（键由
+/// [`BrokerControllerConfig`] 折叠承载），故被管对象收敛为单个 live
+/// [`BrokerControllerConfig`]（与 Java 四对象逐个 `properties2Object`
+/// 的效果等价：键集相同、逐 setter 落位）。
+/// 3 参构造 `storePath` 直落（不走 `setStorePathFromConfig`，与 Java
+/// broker 用法一致）：落盘路径固定，不随 live 字段跟动（区别于 namesrv
+/// `configStorePath` 跟动语义，见 `NamesrvConfiguration`）。
+/// Java 用读写锁；此处 Mutex（读多写少，临界区极短，等价）。
+/// `persist` 失败记日志：此处忽略落盘错误（`let _ =`），语义同为尽力写透。
+pub struct BrokerConfiguration {
+    all_configs: Mutex<HashMap<String, String>>,
+    /// Java `configObjectList`（broker 形态四对象）折叠后的 live 配置体 ——
+    /// `update` 经 `properties2Object` 就地推进（本对象 `apply_properties`）。
+    live_config: Mutex<BrokerControllerConfig>,
+    /// Java `Configuration#storePath`（3 参构造直落，固定不跟动）。
+    store_path: Mutex<String>,
+    data_version: Mutex<DataVersion>,
+}
+
+impl BrokerConfiguration {
+    /// Java: 3 参构造 `new Configuration(log, storePath, configObjects...)` +
+    /// 构造尾 `persist()` 前的装配快照 —— `allConfigs` 以被管对象
+    /// `object2Properties` 全量铺开为初值。
+    pub fn new(config: &BrokerControllerConfig, store_path: String) -> Self {
+        Self {
+            all_configs: Mutex::new(config.object2properties()),
+            live_config: Mutex::new(config.clone()),
+            store_path: Mutex::new(store_path),
+            data_version: Mutex::new(DataVersion::new()),
+        }
+    }
+
+    /// Java: `Configuration#update`（174-198 行）——写锁内 `mergeIfExist`
+    /// + 逐被管对象 `properties2Object` + `dataVersion.nextVersion()`，
+    /// 出锁后 `persist()`。
+    /// 仅已存在键可被覆盖（未知键丢弃，与 Java `!to.containsKey(key) →
+    /// continue` 一致）；live 对象逐字段设值（转换失败该字段吞掉旧值
+    /// 保留，见 `apply_properties`）。未知键本身留在 Java 侧不入
+    /// `allConfigs`，但 `updateBrokerConfig`（AdminBrokerProcessor.java:519-523）
+    /// 的 `containsKey("brokerPermission")` 判的是请求解析表而非
+    /// `allConfigs` —— 未知键也可能触发注册回调，见 handler。
+    pub fn update(&self, props: &HashMap<String, String>) {
+        {
+            let mut all = self.all_configs.lock().unwrap();
+            for (k, v) in props {
+                if all.contains_key(k) {
+                    all.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        // Java：for (configObject : configObjectList) properties2Object(...)
+        self.live_config.lock().unwrap().apply_properties(props);
+        self.data_version
+            .lock()
+            .unwrap()
+            .next_version();
+        self.persist();
+    }
+
+    /// Java: `getAllConfigsFormatString`（`readLock` → `getAllConfigsInternal`）
+    /// —— `getAllConfigsInternal` 先重读被管对象（`object2Properties` 后
+    /// `merge` 进 allConfigs）再 `properties2String`；`"k=v\n"` 逐行，
+    /// key 排序（Java Hashtable 无序，排序为本仓偏差，见结构体注）。
+    pub fn get_all_configs_format_string(&self) -> String {
+        let live = self.live_config.lock().unwrap().clone();
+        let mut all = self.all_configs.lock().unwrap();
+        for (k, v) in live.object2properties() {
+            all.insert(k, v);
+        }
+        let mut keys: Vec<&String> = all.keys().collect();
+        keys.sort();
+        let mut out = String::new();
+        for k in keys {
+            out.push_str(k);
+            out.push('=');
+            out.push_str(&all[k]);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Java: `getDataVersionJson`（`this.dataVersion.toJson()`）——
+    /// `DataVersion#toJson` 序列化为 `{"counter":N,"timestamp":T}`；
+    /// 本仓走 encode 字节回 UTF-8（client_manager.rs:1370 同法）。
+    pub fn get_data_version_json(&self) -> String {
+        String::from_utf8_lossy(&self.data_version.lock().unwrap().encode()).to_string()
+    }
+
+    /// Java: `Configuration#persist`（258-272 行）—— 全量串写当前
+    /// `storePath`（尽力，IOException 记日志吞掉）。
+    pub fn persist(&self) {
+        let content = self.get_all_configs_format_string();
+        let store_path = self.store_path.lock().unwrap().clone();
+        if let Some(parent) = std::path::Path::new(&store_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let _ = std::fs::write(&store_path, content);
+    }
+
+    /// 落盘目标（`BrokerPathConfigHelper.getBrokerConfigPath()` 所指；
+    /// 单测校验写透用）。
+    pub fn store_path(&self) -> String {
+        self.store_path.lock().unwrap().clone()
+    }
+
+    /// 当前配置版本（`update` 每次推进；单测断言写透发生用）。
+    pub fn data_version_counter(&self) -> i64 {
+        self.data_version.lock().unwrap().counter()
+    }
+
+    /// live 配置体快照（单测断言 `properties2Object` 落位用）。
+    pub fn config_snapshot(&self) -> BrokerControllerConfig {
+        self.live_config.lock().unwrap().clone()
     }
 }
 

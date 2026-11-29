@@ -238,6 +238,22 @@
 //!   `getEarliestMessageTime(topic, queueId)`（:613-614 行，首单元 storeTime，
 //!   空 CQ → -1）→ `responseHeader.setTimestamp(timestamp)`（:616 行）→
 //!   SUCCESS + remark null（:617-619 行）。
+//! - code 25 → `updateBrokerConfig`
+//!   （`AdminBrokerProcessor.java:160-161 行 case` + `:497-534 行`，4.9.2 tag，
+//!   **synchronized**）：body 缺失直落 SUCCESS（:499→:532）；body UTF-8 转码
+//!   失败 → SYSTEM_ERROR + `"UnsupportedEncodingException …"`（:525-530）；
+//!   `string2Properties` 返回 null → SYSTEM_ERROR + `"string2Properties error"`
+//!   （:520-524）；成功 → `configuration.update(properties)`（:506）→
+//!   **原始入参表** `containsKey("brokerPermission")`（:508-513，与
+//!   allConfigs 无关，未知键同样触发）→ topic dataVersion nextVersion +
+//!   `registerBrokerAll(false, false, true)`（宿主回调注入）→ SUCCESS +
+//!   remark null（:531-533）。
+//! - code 26 → `getBrokerConfig`
+//!   （`AdminBrokerProcessor.java:162-163 行 case` + `:536-558 行`，4.9.2 tag）：
+//!   `GetBrokerConfigResponseHeader` 响应头（version @CFNotNull —— 数据面
+//!   `dataVersionJson` 恒可产，解码不设防）→ `getAllConfigsFormatString()`
+//!   非空才 setBody（:540-546）→ `responseHeader.setVersion(getDataVersionJson())`
+//!   经 extFields 回写（:554）→ SUCCESS + remark null（:556-557）。
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
 //! 本移植按 tag 直转形态落地，行号注均为 4.9.2 tag 行号。
@@ -247,9 +263,12 @@
 //! `response.opaque = cmd.opaque`，此处显式入参不断言）。
 
 use crate::broker::broker2client::{Broker2Client, BrokerClientDeps, CheckSender};
+use crate::broker::controller::BrokerConfiguration;
 use crate::broker::processor::with_broker_stats_manager;
+use crate::common::protocol_header::GetBrokerConfigResponseHeader;
 use crate::common::protocol_header::ViewBrokerStatsDataRequestHeader;
 use crate::common::stats::StatsSnapshot;
+use crate::namesrv::processor::string2properties;
 use crate::remoting::command::{
     CommandCustomHeader, LanguageCode, RemotingCommand, RequestCode, ResponseCode,
 };
@@ -1879,6 +1898,113 @@ pub fn handle_get_all_delay_offset(
         resp.remark = Some("No delay offset in this broker".to_string());
         resp
     }
+}
+
+/// Java: `updateBrokerConfig`
+///（`AdminBrokerProcessor.java:160-161 行 case` + `:497-534 行`，4.9.2 tag，
+/// **synchronized** —— Java 方法锁串行化并发更新；Rust 侧 `Configuration`
+/// 内部锁已承担同一互斥面，handler 层无需再加）。
+/// body 缺失直落 SUCCESS（:499→:532）；`string2Properties` 返回 null
+///（properties 非法 / `Properties.load` 抛出）→ SYSTEM_ERROR +
+/// `"string2Properties error"`（:520-524）；UTF-8 转码失败 → SYSTEM_ERROR +
+/// `"UnsupportedEncodingException …"`（:525-530，Java `new String(body,
+/// DEFAULT_CHARSET)` 抛检查异常；Rust `String::from_utf8` Err 同面）；
+/// 成功 → `configuration.update(properties)`（:506）→ **原始入参表**
+/// `containsKey("brokerPermission")`（:508-513，与 allConfigs 无关 ——
+/// 未知键同样触发）→ topic dataVersion `nextVersion` +
+/// `registerBrokerAll(false, false, true)`（宿主回调注入）→ SUCCESS +
+/// remark null（:531-533）。
+/// `registerBrokerAll` 的宿主回调形态同 17 的 `register_increment`
+///（`AdminBrokerProcessor.java:510` 无参调用；Java 由 brokerController
+/// 直发，Rust 由宿主闭包承载，见 main.rs admin 块）。
+pub fn handle_update_broker_config(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    configuration: &BrokerConfiguration,
+    register_broker_all: &dyn Fn(),
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :499 行 byte[] body = request.getBody()。
+    let body = request.body.clone();
+    if let Some(body) = body {
+        // Java :501 行 new String(body, MixAll.DEFAULT_CHARSET)；
+        // :525-530 行 catch UnsupportedEncodingException → SYSTEM_ERROR + remark。
+        let body_str = match String::from_utf8(body) {
+            Ok(s) => s,
+            Err(e) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some(format!("UnsupportedEncodingException {}", e));
+                return resp;
+            }
+        };
+        // Java :502 行 MixAll.string2Properties(bodyStr)；
+        // :520-524 行 null → log.error + SYSTEM_ERROR + remark。
+        let properties = match string2properties(&body_str) {
+            Some(p) => p,
+            None => {
+                eprintln!("string2Properties error");
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some("string2Properties error".to_string());
+                return resp;
+            }
+        };
+        // Java :506 行 this.brokerController.getConfiguration().update(properties)。
+        configuration.update(&properties);
+        // Java :508-513 行 properties.containsKey("brokerPermission") ——
+        // 判原始入参表（含 allConfigs 未收录的未知键）：
+        // topicConfigManager.getDataVersion().nextVersion() + registerBrokerAll。
+        if properties.contains_key("brokerPermission") {
+            ctx.topic_config_manager
+                .data_version()
+                .next_version();
+            register_broker_all();
+        }
+    }
+    // Java :531-533 行 SUCCESS + setRemark(null)（body 缺失直落此）。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.remark = None;
+    resp
+}
+
+/// Java: `getBrokerConfig`
+///（`AdminBrokerProcessor.java:162-163 行 case` + `:536-558 行`，4.9.2 tag）。
+/// `GetBrokerConfigResponseHeader` 响应头（version @CFNotNull —— 数据面
+/// `dataVersionJson` 恒可产，编码不设防）：`getAllConfigsFormatString()`
+/// 非空才 setBody（:540-546；判空前置字节化，E0382 同 21 handler 注）→
+/// `responseHeader.setVersion(getDataVersionJson())`（:554）→ 响应头
+/// 经 extFields 回写（Java encode 面，`to_ext_fields` 同键）→ SUCCESS +
+/// remark null（:556-557）。
+pub fn handle_get_broker_config(
+    configuration: &BrokerConfiguration,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :538-539 行 createResponseCommand(GetBrokerConfigResponseHeader.class)
+    // + readCustomHeader —— 响应头对象由响应承载（Rust: 结构体 + extFields）。
+    let mut response_header = GetBrokerConfigResponseHeader {
+        version: String::new(),
+    };
+    // Java :541 行 String content = getAllConfigsFormatString()。
+    let content = configuration.get_all_configs_format_string();
+    // Java :542 行判空在字节化（:545 行 getBytes）之前 —— Rust String
+    // move 语义判空前置（E0382，同 21 handler 可观察等价注）。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    if !content.is_empty() {
+        // Java :544-545 行 setBody(content.getBytes(DEFAULT_CHARSET))。
+        //（:547-552 行 UnsupportedEncodingException 分支：UTF-8 恒可用，
+        // Rust String→bytes 不可失败，无对应面。）
+        resp.body = Some(content.into_bytes());
+    }
+    // Java :554 行 responseHeader.setVersion(getDataVersionJson())。
+    response_header.version = configuration.get_data_version_json();
+    // 响应头 extFields 回写（Java encode 面：customHeader → extFields）。
+    for (k, v) in response_header.to_ext_fields() {
+        resp.set_ext_field(&k, &v);
+    }
+    // Java :556-558 行 SUCCESS + setRemark(null)。
+    resp.code = ResponseCode::Success as i32;
+    resp.remark = None;
+    resp
 }
 
 /// Java: `queryTopicConsumeByWho`
@@ -6222,6 +6348,214 @@ mod tests {
             crate::broker::client_manager::TopicConfig::decode_json(&obj[..end]).unwrap();
         assert_eq!(back.topic_name, "AllT21B");
         assert_eq!(back.filter_type, "MULTI_TAG");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // --- 25/26 broker 配置二兄弟（AdminBrokerProcessor.java:497-534/:536-558 行） ---
+
+    /// 25/26 装配：全新 ClientManageContext + BrokerConfiguration
+    ///（3 参构造直落 storePath —— `Configuration` 构造形态，落盘目标
+    /// 临时目录隔离）。
+    fn config_deps(
+        tag: &str,
+    ) -> (
+        crate::broker::client_manager::ClientManageContext,
+        crate::broker::controller::BrokerConfiguration,
+        std::path::PathBuf,
+    ) {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin517_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::broker::controller::BrokerControllerConfig::default();
+        let configuration = crate::broker::controller::BrokerConfiguration::new(
+            &config,
+            dir.join("broker.properties").to_string_lossy().to_string(),
+        );
+        (ctx, configuration, dir)
+    }
+
+    /// Java :499→:532 行：body 缺失直落 SUCCESS（update 不触发、dv 不动）。
+    #[test]
+    fn update_broker_config_null_body_short_circuits_to_success() {
+        let (ctx, configuration, dir) = config_deps("r25_null");
+        let fired = Mutex::new(0);
+        let fired_ref = &fired;
+        let register = || {
+            *fired_ref.lock().unwrap() += 1;
+        };
+        let dv_before = ctx.topic_config_manager.data_version().counter();
+        let cfg_before = configuration.data_version_counter();
+        let req = admin_request(RequestCode::UpdateBrokerConfig, &[], 680);
+        let resp = handle_update_broker_config(&ctx, &configuration, &register, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 680);
+        assert_eq!(resp.remark, None, "Java :533 行 setRemark(null)");
+        assert_eq!(configuration.data_version_counter(), cfg_before, "update 不触发");
+        assert_eq!(
+            ctx.topic_config_manager.data_version().counter(),
+            dv_before,
+            "brokerPermission 门不触发"
+        );
+        assert_eq!(*fired.lock().unwrap(), 0, "register 回调不触发");
+        // 落盘目标未写文件（update 未调 persist）。
+        assert!(
+            !std::path::Path::new(&configuration.store_path()).exists(),
+            "null body 不落盘"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :520-524 行：`string2Properties` 返回 null（properties 非法，
+    /// malformed `\uXXXX` 让 `Properties.load` 抛出）→ SYSTEM_ERROR +
+    /// remark "string2Properties error"，update/persist 不触发。
+    #[test]
+    fn update_broker_config_string2properties_null_is_system_error() {
+        let (ctx, configuration, dir) = config_deps("r25_badprop");
+        let fired = Mutex::new(0);
+        let fired_ref = &fired;
+        let register = || {
+            *fired_ref.lock().unwrap() += 1;
+        };
+        let cfg_before = configuration.data_version_counter();
+        let mut req = admin_request(RequestCode::UpdateBrokerConfig, &[], 681);
+        // Java :502 行 string2Properties(null 面)：malformed \uXXXX 让
+        // Properties.load 抛出（string2properties None 面）。
+        req.body = Some("brokerName=\\uZZZZ".as_bytes().to_vec());
+        let resp = handle_update_broker_config(&ctx, &configuration, &register, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("string2Properties error"));
+        assert_eq!(configuration.data_version_counter(), cfg_before);
+        assert_eq!(*fired.lock().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :501→:530 行：body 非 UTF-8 → SYSTEM_ERROR + remark
+    /// "UnsupportedEncodingException …"（Java `new String(body, UTF_8)`
+    /// 检查异常面；Rust `String::from_utf8` Err 同面）。
+    #[test]
+    fn update_broker_config_bad_utf8_is_system_error() {
+        let (ctx, configuration, dir) = config_deps("r25_utf8");
+        let fired = Mutex::new(0);
+        let fired_ref = &fired;
+        let register = || {
+            *fired_ref.lock().unwrap() += 1;
+        };
+        let mut req = admin_request(RequestCode::UpdateBrokerConfig, &[], 682);
+        req.body = Some(vec![0xFF, 0xFE, b'a', 0x80]);
+        let resp = handle_update_broker_config(&ctx, &configuration, &register, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        let remark = resp.remark.expect("remark 恒在");
+        assert!(
+            remark.starts_with("UnsupportedEncodingException "),
+            "remark={}",
+            remark
+        );
+        assert_eq!(*fired.lock().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :506 行 + Configuration :174-198 行：合法 body → mergeIfExist
+    ///（未知键丢弃）→ live 对象逐 setter 落位 → dataVersion 推进 →
+    /// persist 写透落盘文件（`k=v\n` 串可读回）。
+    #[test]
+    fn update_broker_config_merges_bumps_version_and_persists() {
+        let (ctx, configuration, dir) = config_deps("r25_merge");
+        let fired = Mutex::new(0);
+        let fired_ref = &fired;
+        let register = || {
+            *fired_ref.lock().unwrap() += 1;
+        };
+        let cfg_before = configuration.data_version_counter();
+        // brokerName=PersistBroker + brokerId=3（合法）+ UnknownKey=x（未知键，
+        // mergeIfExist 丢弃）。
+        let mut req = admin_request(RequestCode::UpdateBrokerConfig, &[], 683);
+        req.body = Some(
+            "brokerName=PersistBroker\nbrokerId=3\nUnknownKey=x\n".as_bytes().to_vec(),
+        );
+        let resp = handle_update_broker_config(&ctx, &configuration, &register, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.remark, None);
+        // live 对象落位（properties2Object 面）。
+        let snap = configuration.config_snapshot();
+        assert_eq!(snap.broker_name, "PersistBroker");
+        assert_eq!(snap.broker_id, 3);
+        // dataVersion 推进（Configuration.update :191 行 nextVersion）。
+        assert_eq!(configuration.data_version_counter(), cfg_before + 1);
+        // persist 写透：文件存在且可读回（getAllConfigsFormatString 同源）。
+        let persisted =
+            std::fs::read_to_string(configuration.store_path()).expect("persist 写透文件在");
+        assert!(persisted.contains("brokerName=PersistBroker"), "wire={}", persisted);
+        assert!(!persisted.contains("UnknownKey"), "未知键丢弃 wire={}", persisted);
+        assert_eq!(*fired.lock().unwrap(), 0, "无 brokerPermission 键不触发注册");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :508-513 行：原始入参表含 brokerPermission → topic dataVersion
+    /// nextVersion + registerBrokerAll 回调触发 —— 与 allConfigs 无关
+    ///（Configuration.mergeIfExist 未知键丢弃，注册门仍看原始表）。
+    #[test]
+    fn update_broker_config_broker_permission_key_fires_register() {
+        let (ctx, configuration, dir) = config_deps("r25_perm");
+        let fired = Mutex::new(0);
+        let fired_ref = &fired;
+        let register = || {
+            *fired_ref.lock().unwrap() += 1;
+        };
+        let dv_before = ctx.topic_config_manager.data_version().counter();
+        // brokerPermission=4（READ）+ brokerName=PermBroker。
+        let mut req = admin_request(RequestCode::UpdateBrokerConfig, &[], 684);
+        req.body = Some(
+            "brokerPermission=4\nbrokerName=PermBroker\n".as_bytes().to_vec(),
+        );
+        let resp = handle_update_broker_config(&ctx, &configuration, &register, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.remark, None);
+        // brokerPermission 值落位（合法 int）。
+        assert_eq!(configuration.config_snapshot().broker_permission, 4);
+        // topic dataVersion nextVersion（Java :511 行）。
+        assert_eq!(
+            ctx.topic_config_manager.data_version().counter(),
+            dv_before + 1,
+            "topic dv 推进"
+        );
+        // registerBrokerAll 回调触发（Java :512 行）。
+        assert_eq!(*fired.lock().unwrap(), 1);
+        // brokerConfiguration dataVersion 也推进（update 本身）。
+        assert_eq!(configuration.data_version_counter(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :536-558 行：getAllConfigsFormatString 非空 → setBody + version
+    /// extField 回写 dataVersionJson + SUCCESS + remark null；body 内容
+    /// 与 getAllConfigsFormatString 同源一致。
+    #[test]
+    fn get_broker_config_returns_body_and_version_ext_field() {
+        let (_ctx, configuration, dir) = config_deps("r26_body");
+        // 先 update 一次推进 dataVersion 并改 live 值。
+        let props = crate::namesrv::processor::string2properties(
+            "brokerName=QueriedBroker\ntraceOn=false\n",
+        )
+        .expect("合法 properties");
+        configuration.update(&props);
+        let expect_body = configuration.get_all_configs_format_string();
+        let expect_version = configuration.get_data_version_json();
+        let req = admin_request(RequestCode::GetBrokerConfig, &[], 685);
+        let resp = handle_get_broker_config(&configuration, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 685);
+        assert_eq!(resp.remark, None, "Java :557 行 setRemark(null)");
+        let body_bytes = resp.body.clone().expect("非空出 body");
+        let wire = String::from_utf8(body_bytes).unwrap();
+        assert_eq!(wire, expect_body, "body 与 getAllConfigsFormatString 同源");
+        assert!(wire.contains("brokerName=QueriedBroker"), "wire={}", wire);
+        assert!(wire.contains("traceOn=false"), "wire={}", wire);
+        // version extField 回写（Java :554 行 setVersion 经 extFields）。
+        assert_eq!(
+            resp.get_ext_field("version"),
+            Some(expect_version.as_str()),
+            "version extField 回写 dataVersionJson"
+        );
+        assert!(expect_version.contains("\"counter\":"), "wire={}", expect_version);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
