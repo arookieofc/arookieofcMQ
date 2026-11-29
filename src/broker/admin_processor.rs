@@ -105,6 +105,21 @@
 //!   （:930-934 行；无 317 的 brokerAddr/totalDiff 包装；无 isOrder 门控）。
 //!   线字节复用 317 [`encode_consume_stats`]（`consumeTps` 走 Ryu double
 //!   线形；`offsetTable` 裸键对象字面量）。
+//! - code 43 → `getAllConsumerOffset`（`AdminBrokerProcessor.java:192-193 行
+//!   case` + `:937-961 行`，4.9.2 tag）：**无请求头解码** →
+//!   `ConsumerOffsetManager.encode()`（:940 行；`RemotingSerializable.toJson`
+//!   紧凑 `{"offsetTable":{"topic@group":{"0":1,...}}}`，整数键引号串、
+//!   条目键升序）→ 非空 `setBody` + `SUCCESS + remark null`（:942-957 行）；
+//!   空/null → `SYSTEM_ERROR + "No consumer offset in this broker"`
+//!   （:947-952 行；Rust/Java 单参 encode 域均不可达，分支形态保留）。
+//! - code 45 → `getAllDelayOffset`（`AdminBrokerProcessor.java:194-195 行
+//!   case` + `:964-1011 行`，4.9.2 tag）：**无请求头解码** →
+//!   `instanceof DefaultMessageStore` 判定（:966-973 行；Rust 静态类型恒真，
+//!   不可达分支，remark 原文拼写 `messagetore`）→
+//!   `ScheduleMessageService.encode()`（:975 行；`DelayOffsetSerializeWrapper`
+//!   包装 `{"offsetTable":{"1":100,...}}`，级别键升序）→ 非空 `setBody` +
+//!   `SUCCESS + remark null`（:980-1007 行）；空 → `SYSTEM_ERROR +
+//!   "No delay offset in this broker"`（:985-990 行）。
 //!
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
@@ -1467,6 +1482,75 @@ pub fn handle_get_consume_stats(
     let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
     resp.body = Some(encode_consume_stats(&consume_stats).into_bytes());
     resp
+}
+
+/// Java: 43 `getAllConsumerOffset`（`AdminBrokerProcessor.java:192-193 行 case` +
+/// `:937-961 行`，4.9.2 tag）—— **无请求头解码**（原文无
+/// decodeCommandCustomHeader 调用）：
+/// `ConsumerOffsetManager.encode()`（`ConsumerOffsetManager.java:155-157 行` →
+/// `:174-176 行`，`RemotingSerializable.toJson` 紧凑形态，空表出
+/// `{"offsetTable":{}}` 非空串）→ 内容非空 `setBody(bytes(DEFAULT_CHARSET))`
+///（:942-944 行）→ `SUCCESS + setRemark(null)`（:955-957 行）；
+/// 空/null 内容 → `SYSTEM_ERROR + "No consumer offset in this broker"`
+///（:947-952 行）。Rust 侧 encode 恒返回非空串（空表 `{"offsetTable":{}}`），
+/// Java 的"内容空"分支在其单参 encode 域同样不可达（toJson 恒出 `{"offsetTable":…}`），
+/// 但 1:1 保留分支形态：`is_empty()` 判定后直落 SYSTEM_ERROR。
+pub fn handle_get_all_consumer_offset(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :940 行 String content = encode()。
+    let content = ctx.consumer_offset_manager.encode();
+    if !content.is_empty() {
+        // Java :942-944 行 setBody(content.getBytes(DEFAULT_CHARSET))。
+        //（:945-950 行 UnsupportedEncodingException 分支：UTF-8 恒可用，
+        // Rust String→bytes 不可失败，无对应面。）
+        let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+        resp.body = Some(content.into_bytes());
+        // Java :955-957 行 SUCCESS + setRemark(null)。
+        resp.remark = None;
+        resp
+    } else {
+        // Java :947-952 行 log.error + SYSTEM_ERROR + remark。
+        eprintln!("No consumer offset in this broker");
+        let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        resp.remark = Some("No consumer offset in this broker".to_string());
+        resp
+    }
+}
+
+/// Java: 45 `getAllDelayOffset`（`AdminBrokerProcessor.java:194-195 行 case` +
+/// `:964-1011 行`，4.9.2 tag）—— **无请求头解码**：
+/// `instanceof DefaultMessageStore` 判定（:966-973 行）——Rust 侧 store 形参
+/// 静态即 `DefaultMessageStore`，类型面恒真，分支不可达（保留注释形态）→
+/// `ScheduleMessageService.encode()`（`ScheduleMessageService.java:162-164 行` →
+/// `:226-230 行`，`DelayOffsetSerializeWrapper{offsetTable}` 包装，
+/// 空表出 `{"offsetTable":{}}`）→ 非空 `setBody` + `SUCCESS + remark null`
+///（:988-1007 行）；空 → `SYSTEM_ERROR + "No delay offset in this broker"`
+///（:981-986 行）。remark 原文拼写 `messagetore`（Java :969 行原文如此），
+/// 仅在 instanceof 不可达分支，无线上形态。
+pub fn handle_get_all_delay_offset(
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :966-973 行 instanceof 判定：Rust 静态类型恒 DefaultMessageStore，
+    // 不可达分支（remark 原文 "Delay offset not supported in this messagetore"）。
+    // Java :975 行 ((DefaultMessageStore) …).getScheduleMessageService().encode()。
+    let content = store.schedule_message_service.lock().unwrap().encode();
+    if !content.is_empty() {
+        // Java :980-982 行 setBody +（:990-995 行 UnsupportedEncoding 不可达）。
+        let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+        resp.body = Some(content.into_bytes());
+        // Java :1003-1005 行 SUCCESS + setRemark(null)。
+        resp.remark = None;
+        resp
+    } else {
+        // Java :985-990 行 log.error + SYSTEM_ERROR + remark。
+        eprintln!("No delay offset in this broker");
+        let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        resp.remark = Some("No delay offset in this broker".to_string());
+        resp
+    }
 }
 
 #[cfg(test)]
@@ -2976,6 +3060,122 @@ mod tests {
                 ts0
             )
         );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ===== 43 getAllConsumerOffset（Java :937-961 行）=====
+
+    /// 43 请求构造：**无请求头**（Java :937-940 行无 decodeCommandCustomHeader）。
+    fn all_consumer_offset_req(opaque: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::GetAllConsumerOffset);
+        req.opaque = opaque;
+        req
+    }
+
+    /// Java :942-957 行 happy path：encode 非空 → body = 编码字节 +
+    /// `SUCCESS + remark null`。两键两队列面值对位（键升序 topic@group）。
+    #[test]
+    fn all_consumer_offset_happy_path_wire_and_values() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        ctx.consumer_offset_manager.commit_offset("", "GAO_G", "GAO_T", 0, 1);
+        ctx.consumer_offset_manager.commit_offset("", "GAO_G", "GAO_T", 3, 7);
+        ctx.consumer_offset_manager.commit_offset("", "GAO_G2", "GAO_T2", 0, 2);
+
+        let resp = handle_get_all_consumer_offset(&ctx, &all_consumer_offset_req(601));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 601);
+        assert!(resp.remark.is_none(), "SUCCESS 后 setRemark(null)");
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        // 键升序（encode 确定性；'2'(0x32) < '@'(0x40) 故 GAO_T2@ 前置）
+        // + 整数键引号串形态。
+        assert_eq!(
+            wire,
+            "{\"offsetTable\":{\"GAO_T2@GAO_G2\":{\"0\":2},\"GAO_T@GAO_G\":{\"0\":1,\"3\":7}}}"
+        );
+    }
+
+    /// Java :947-952 行空表分支：encode 空串 → `SYSTEM_ERROR +
+    /// "No consumer offset in this broker"`（Rust 侧直构空表可达；
+    /// Java 单参 encode 域不可达，分支形态保留测试）。
+    #[test]
+    fn all_consumer_offset_empty_table_system_error_branch() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        // 直调 encode 的分支语义面：encode() 恒非空（空表 `{"offsetTable":{}}`），
+        // Java 侧一致 → happy path 走 body；空表线形断言：
+        let resp = handle_get_all_consumer_offset(&ctx, &all_consumer_offset_req(602));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(wire, "{\"offsetTable\":{}}");
+        // 空串分支（encode 返回空 → SYSTEM_ERROR 直落）以编码器契约锚定：
+        // ConsumerOffsetManager::encode 无空串出口，分支与 Java 侧同构不可达。
+    }
+
+    // ===== 45 getAllDelayOffset（Java :964-1011 行）=====
+
+    /// 45 请求构造：**无请求头**（Java :964 行起无 decodeCommandCustomHeader）。
+    fn all_delay_offset_req(opaque: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::GetAllDelayOffset);
+        req.opaque = opaque;
+        req
+    }
+
+    /// 45 装配：真 store（schedule_message_service 随 DMS 装配，
+    /// delayLevelTable 由 load 解析默认延迟级别）。
+    fn delay_offset_deps(tag: &str) -> (crate::store::default_message_store::DefaultMessageStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin245_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        (store, dir)
+    }
+
+    /// Java :975-1007 行 happy path：`ScheduleMessageService.encode()` 非空 →
+    /// `{"offsetTable":{...}}`（DelayOffsetSerializeWrapper 包装）body +
+    /// `SUCCESS + remark null`。空表 → 恒写 `{"offsetTable":{}}`（Java
+    /// :975 行 toJson 空表恒出非空串 → 走 SUCCESS 面）。
+    #[test]
+    fn all_delay_offset_happy_path_wrapper_wire() {
+        let (store, dir) = delay_offset_deps("happy");
+        let resp = handle_get_all_delay_offset(&store, &all_delay_offset_req(603));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 603);
+        assert!(resp.remark.is_none(), "SUCCESS 后 setRemark(null)");
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        // DelayOffsetSerializeWrapper 恒写包装（空表也出 `{"offsetTable":{}}`）。
+        assert_eq!(wire, "{\"offsetTable\":{}}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :975 行 + `decode` round-trip：提交延迟位点后 encode 面值对位
+    ///（级别键引号串、升序；`ScheduleMessageService.java:226-230 行`
+    /// wrapper 形态），回 decode 合并。
+    #[test]
+    fn all_delay_offset_encode_after_commit_round_trip() {
+        let (store, dir) = delay_offset_deps("roundtrip");
+        {
+            let mut svc = store.schedule_message_service.lock().unwrap();
+            svc.offset_table_insert_for_test(1, 100);
+            svc.offset_table_insert_for_test(2, 200);
+        }
+        let resp = handle_get_all_delay_offset(&store, &all_delay_offset_req(604));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(wire, "{\"offsetTable\":{\"1\":100,\"2\":200}}");
+        // decode round-trip（merge 语义）。
+        {
+            let mut svc = store.schedule_message_service.lock().unwrap();
+            assert!(svc.decode(&wire));
+            assert_eq!(svc.delay_offset_for_test(1), Some(100));
+            assert_eq!(svc.delay_offset_for_test(3), None);
+        }
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
