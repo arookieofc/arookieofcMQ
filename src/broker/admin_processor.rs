@@ -191,7 +191,26 @@
 //!   传 header topic 而非循环变量，blank topic 走全组集但 clone 恒用
 //!   原值（null → Java 串接 `"null@group"` 永不命中 → 循环整体空转；
 //!   单 topic 时正确）→ `SUCCESS + remark null`（:1254-1256 行）。
-//!
+//! - code 307 → `getConsumerRunningInfo`
+//!   （`AdminBrokerProcessor.java:212-213 行 case` + `:1157-1164 行`，
+//!   4.9.2 tag）：`GetConsumerRunningInfoRequestHeader` 解码（:1159-1160 行，
+//!   `@CFNotNull consumerGroup/clientId`）→
+//!   `callConsumer(GET_CONSUMER_RUNNING_INFO, request, group, clientId)`
+//!   （:1162-1163 行，见 [`handle_get_consumer_running_info`] 注）。
+//! - code 309 → `consumeMessageDirectly`
+//!   （`AdminBrokerProcessor.java:216-217 行 case` + `:1194-1218 行`，
+//!   4.9.2 tag）：`ConsumeMessageDirectlyResultRequestHeader` 解码
+//!   （:1196-1197 行，`@CFNotNull consumerGroup` + 可选 clientId/msgId/brokerName）
+//!   → **brokerName 无条件覆写**（:1199 行 `request.getExtFields().put(
+//!   "brokerName", brokerConfig.getBrokerName())`，admin 下发值原样被冲）
+//!   → `decodeMessageId(msgId)`（:1202 行）→
+//!   `selectOneMessageByOffset(offset)`（:1203 行）→ body 取 RAW commitlog
+//!   记录字节（:1205-1207 行）→ **decode 失败整段吞掉**（:1208-1209 行
+//!   `catch (UnknownHostException e) {}`，body 保持 null 照常转发；
+//!   offset 查空 → Java 调用方 `.getSize()` NPE → 外层 catch，见
+//!   [`handle_consume_message_directly`] 注）→
+//!   `callConsumer(CONSUME_MESSAGE_DIRECTLY, request, group, clientId)`
+//!   （:1215-1216 行）。
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
 //! 本移植按 tag 直转形态落地，行号注均为 4.9.2 tag 行号。
@@ -205,7 +224,7 @@ use crate::broker::processor::with_broker_stats_manager;
 use crate::common::protocol_header::ViewBrokerStatsDataRequestHeader;
 use crate::common::stats::StatsSnapshot;
 use crate::remoting::command::{
-    CommandCustomHeader, LanguageCode, RemotingCommand, ResponseCode,
+    CommandCustomHeader, LanguageCode, RemotingCommand, RequestCode, ResponseCode,
 };
 use std::collections::BTreeMap;
 
@@ -2196,6 +2215,226 @@ pub fn handle_clone_group_offset(
     resp
 }
 
+// ---------------------------------------------------------------------------
+// 307 GET_CONSUMER_RUNNING_INFO / 309 CONSUME_MESSAGE_DIRECTLY + callConsumer
+//（AdminBrokerProcessor.java:1157-1164 / 1194-1218 / 1454-1493，4.9.2 tag）
+// ---------------------------------------------------------------------------
+
+/// Java: `callConsumer(requestCode, request, consumerGroup, clientId)`
+///（`AdminBrokerProcessor.java:1454-1493`，4.9.2 tag）—— broker 反向调用
+/// 在线 consumer 的共享编排（307/309 两路共用）。
+///
+/// - :1459 行：`createResponseCommand(null)`（占位响应，失败分支逐一改写）；
+/// - :1460 行：`consumerManager.findChannel(group, clientId)` —— 组或通道
+///   缺失 → null；
+/// - :1462-1466 行：null → `SYSTEM_ERROR "The Consumer <%s> <%s> not online"`；
+/// - :1468-1474 行：`version < V3_1_8_SNAPSHOT.ordinal()`（MQVersion.java
+///   enum 首项 ordinal 0，V3_1_8_SNAPSHOT 第 63 项 → 62）→ `SYSTEM_ERROR
+///   "The Consumer <%s> Version <%s> too low to finish, please upgrade it
+///   to V3_1_8_SNAPSHOT"`（`MQVersion.getVersionDesc` —— std-only 无枚举表，
+///   序数字串回退，broker2client.rs 偏差注同源）；
+/// - :1476-1481 行：`createRequestCommand(requestCode, null)` 新请求 →
+///   `setExtFields(request.getExtFields())` **整表拷贝** →
+///   `setBody(request.getBody())` → `callClient(channel, newRequest)`
+///   回包**原样透传**（Java 框架层 `NettyRemotingAbstract` 以请求 opaque
+///   覆写响应 opaque —— 此处显式 `resp.opaque = request.opaque` 配对）；
+/// - :1482-1486 行 `RemotingTimeoutException` → `CONSUME_MSG_TIMEOUT` +
+///   `"consumer <%s> <%s> Timeout: %s"`；:1487-1492 行 `Exception` →
+///   `SYSTEM_ERROR + "invoke consumer <%s> <%s> Exception: %s"`
+///   （exceptionSimpleDesc = 类名 + 首栈帧）。
+///
+/// **OUR DEVIATION（超时面不可达）**：Rust `call_client` 以 `Err(String)`
+/// 承载 Java 三类发送异常（send/timeout/interrupt，见 broker2client.rs
+/// `call_client` 注），io::Result 无类型分层 —— `Err` 统一落 :1487-1492
+/// 行 Exception 面（CONSUME_MSG_TIMEOUT 207 码不可达）。测试发送器
+/// 同步应答，语义等价。
+fn call_consumer<S: CheckSender>(
+    client: &Broker2Client<S>,
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request_code: RequestCode,
+    group: &str,
+    client_id: &str,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1459 行占位响应。
+    let mut response = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    // Java :1460 行 findChannel。
+    let channel = ctx.consumer_manager.find_channel(group, client_id);
+    // Java :1462-1466 行 not online。
+    let Some((channel_addr, version)) = channel else {
+        response.code = ResponseCode::SystemError as i32;
+        response.remark = Some(format!(
+            "The Consumer <{}> <{}> not online",
+            group, client_id
+        ));
+        return response;
+    };
+    // Java :1468-1474 行版本门。
+    if version < crate::broker::broker2client::MQ_VERSION_V3_1_8_SNAPSHOT_ORDINAL {
+        response.code = ResponseCode::SystemError as i32;
+        response.remark = Some(format!(
+            "The Consumer <{}> Version <{}> too low to finish, please upgrade it to V3_1_8_SNAPSHOT",
+            client_id,
+            crate::broker::broker2client::version_desc(version),
+        ));
+        return response;
+    }
+    // Java :1476-1481 行新请求组装 + callClient 透传。
+    let mut new_request = RemotingCommand::create_request(request_code);
+    // Java :1478 行 setExtFields 整表拷贝。
+    for (k, v) in &request.ext_fields {
+        new_request.ext_fields.insert(k.clone(), v.clone());
+    }
+    // Java :1479 行 setBody。
+    new_request.body = request.body.clone();
+    match client.call_client(&channel_addr, new_request) {
+        // 回包原样透传；opaque 按框架层配对语义覆写为本次请求 opaque
+        //（NettyRemotingAbstract setOpaque :239/:249 行）。
+        Ok(resp) => {
+            let mut relayed = resp;
+            relayed.opaque = request.opaque;
+            relayed
+        }
+        // Java :1482-1492 行异常面（Err 统一落 Exception 分支 —— 偏差见函数注）。
+        Err(e) => {
+            response.code = ResponseCode::SystemError as i32;
+            response.remark = Some(format!(
+                "invoke consumer <{}> <{}> Exception: {}",
+                group, client_id, e
+            ));
+            response
+        }
+    }
+}
+
+/// Java: `getConsumerRunningInfo`
+///（`AdminBrokerProcessor.java:1157-1164`，4.9.2 tag；分发 `:212-213 行`
+/// case）。
+///
+/// - :1159-1160 行：`GetConsumerRunningInfoRequestHeader` 解码（`@CFNotNull
+///   consumerGroup/clientId`）→ 失败 `SYSTEM_ERROR` 直落（仓内 315/317/321
+///   惯例：decode 异常同归宿）；
+/// - :1162-1163 行：`callConsumer(GET_CONSUMER_RUNNING_INFO, request,
+///   group, clientId)` —— 编排见 [`call_consumer`] 注；consumer 侧回包
+///   （ConsumerRunningInfo encode）原样透传，此处不组装。
+pub fn handle_get_consumer_running_info<S: CheckSender>(
+    client: &Broker2Client<S>,
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1159-1160 行 header 解码（Err → SYSTEM_ERROR 直落）。
+    let header = match crate::common::protocol_header::GetConsumerRunningInfoRequestHeader::from_ext_fields(request)
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :1162-1163 行 callConsumer。
+    call_consumer(
+        client,
+        ctx,
+        RequestCode::GetConsumerRunningInfo,
+        &header.consumer_group,
+        &header.client_id,
+        request,
+    )
+}
+
+/// Java: `consumeMessageDirectly`
+///（`AdminBrokerProcessor.java:1194-1218`，4.9.2 tag；分发 `:216-217 行`
+/// case）。
+///
+/// - :1196-1197 行：`ConsumeMessageDirectlyResultRequestHeader` 解码 →
+///   失败 `SYSTEM_ERROR` 直落；
+/// - :1199 行：**brokerName 无条件覆写** —— `request.getExtFields().put(
+///   "brokerName", brokerConfig.getBrokerName())`，admin 下发 ext 里的
+///   brokerName 原样被冲（callConsumer 整表拷贝后即带本 broker 名）；
+/// - :1200-1213 行：`decodeMessageId(msgId)` → `selectOneMessageByOffset
+///   (offset)` → body 取 **RAW commitlog 记录字节**（`new byte[size]` +
+///   buffer get，非 decode 后消息）→ **`catch (UnknownHostException e) {}`
+///   整段吞掉**（body 保持 null 照常转发）→ `finally` release。
+///   Rust 对位：`decode_message_id` Err（严格 hex/端口界/长度 —— Java
+///   `string2bytes` 逐字符 `(byte)"0123456789ABCDEF".indexOf(c)` 非 hex
+///   出 -1 垃圾字节不抛错、错长抛 `StringIndexOutOfBoundsException`
+///   不被 UnknownHostException 捕获 → 外层 catch；**此处按
+///   UnknownHostException 面统一吞掉继续转发 —— OUR DEVIATION**，见
+///   [`call_consumer`] 所在文件头 309 注）；
+/// - offset 查空（`selectOneMessageByOffset` null）→ Java :1205 行调用方
+///   `.getSize()` 拆引用 NPE → 外层 catch → `SYSTEM_ERROR`。Rust `None`
+///   分支显式落同码，remark 取 `exceptionSimpleDesc` 确定性投影
+///   `"java.lang.NullPointerException"`（308 波 NPE 面同款）；
+/// - :1215-1216 行：`callConsumer(CONSUME_MESSAGE_DIRECTLY, request,
+///   group, clientId)`。
+pub fn handle_consume_message_directly<S: CheckSender>(
+    client: &Broker2Client<S>,
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    broker_name: &str,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1196-1197 行 header 解码（Err → SYSTEM_ERROR 直落）。
+    let header = match crate::common::protocol_header::ConsumeMessageDirectlyResultRequestHeader::from_ext_fields(request)
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :1199/:1207 行**就地改写** request（ext put brokerName +
+    // setBody）—— Rust `&RemotingCommand` 不可变入参，取 clone 改写后
+    // 下传（处理器单线程持有请求，无并发读者，语义等价）。
+    let mut request = request.clone();
+    // Java :1199 行 brokerName 无条件覆写。
+    request.set_ext_field("brokerName", broker_name);
+    // Java :1200-1213 行 decode + 取 RAW body（UnknownHostException 面
+    // 统一吞掉 —— 偏差见函数注；消息不可寻址是唯一 UnknownHostException 源）。
+    if let Some(msg_id) = header.msg_id.as_deref() {
+        match crate::common::message::MessageDecoder::decode_message_id(msg_id) {
+            // Java :1202 行 decodeMessageId 命中 → :1203 行按 offset 查
+            // commitlog 记录（null → :1205 行 NPE 面）。
+            Ok(message_id) => match store.commit_log.get_message(message_id.offset) {
+                Some(ext) => {
+                    // Java :1205-1207 行 body = RAW 记录字节。Rust 对位：
+                    // encode_with_compress(false) 保 store_size（TOTALSIZE
+                    // 回环，Wave C4 教训）。
+                    let inner = crate::common::message::MessageExtBrokerInner::from_ext(ext);
+                    request.body = Some(crate::common::message::MessageDecoder::encode(&inner));
+                }
+                None => {
+                    // offset 查空 → Java `.getSize()` NPE → 外层 catch 面。
+                    let mut resp = RemotingCommand::create_response(
+                        ResponseCode::SystemError,
+                        request.opaque,
+                    );
+                    resp.remark = Some("java.lang.NullPointerException".to_string());
+                    return resp;
+                }
+            },
+            // Java :1208-1209 行 catch (UnknownHostException) {} —— 吞掉，
+            // body 保持 null 照常转发。
+            Err(_) => {}
+        }
+    }
+    // Java :1215-1216 行 callConsumer（msgId 缺失 → Java getMsgId() null →
+    // decodeMessageId 抛 NPE-ish → UnknownHostException 面不命中 → 外层
+    // catch；Rust 按 null msgId 直落吞掉分支，转发语义一致 —— 偏差已注）。
+    call_consumer(
+        client,
+        ctx,
+        RequestCode::ConsumeMessageDirectly,
+        &header.consumer_group,
+        header.client_id.as_deref().unwrap_or(""),
+        &request,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2277,6 +2516,15 @@ mod tests {
                 oneway: Mutex::new(Vec::new()),
                 sync_handler: Mutex::new(None),
             }
+        }
+
+        /// 注册 sync 应答回调（307/309 反向调用注入用；直锁赋值的历史形
+        /// 2755 行保留不动）。
+        fn set_sync_handler(
+            &self,
+            f: impl Fn(&str, &RemotingCommand) -> Result<RemotingCommand, String> + Send + Sync + 'static,
+        ) {
+            *self.sync_handler.lock().unwrap() = Some(Arc::new(f));
         }
     }
 
@@ -4574,6 +4822,368 @@ mod tests {
         assert_eq!(resp.code, RC::SystemError as i32);
         assert_eq!(resp.opaque, 630);
         assert_eq!(resp.remark.as_deref(), Some("destGroup is null"));
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // --- 307 GET_CONSUMER_RUNNING_INFO / 309 CONSUME_MESSAGE_DIRECTLY
+    //（AdminBrokerProcessor.java:1157-1164 / 1194-1218 / callConsumer
+    // 1454-1493 行）---
+
+    /// 307/309 共用装配：全新 ctx + 临时 store（同 327 corr_deps 形）。
+    fn running_deps(
+        tag: &str,
+    ) -> (
+        crate::broker::client_manager::ClientManageContext,
+        crate::store::default_message_store::DefaultMessageStore,
+        std::path::PathBuf,
+    ) {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin328_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        (ctx, store, dir)
+    }
+
+    /// Java :1462-1466 行 findChannel null → SYSTEM_ERROR +
+    /// `"The Consumer <%s> <%s> not online"`（组缺席与组在而通道缺席两形）。
+    #[test]
+    fn running_info_consumer_not_online() {
+        let (ctx, store, dir) = running_deps("r307_off");
+        let sender = Arc::new(FakeAdminSender::new());
+        let client = Broker2Client::with_sender(sender.clone());
+        // 组整体缺席。
+        let req = admin_request(
+            RequestCode::GetConsumerRunningInfo,
+            &[("consumerGroup", "OffG"), ("clientId", "cid-x")],
+            631,
+        );
+        let resp = handle_get_consumer_running_info(&client, &ctx, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 631);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The Consumer <OffG> <cid-x> not online")
+        );
+        // 组在而 clientId 不在（ConsumerGroupInfo.java:55-63 遍历不命中）。
+        ctx.consumer_manager.register_consumer("OnG", "cid-on");
+        let req2 = admin_request(
+            RequestCode::GetConsumerRunningInfo,
+            &[("consumerGroup", "OnG"), ("clientId", "cid-other")],
+            632,
+        );
+        let resp2 = handle_get_consumer_running_info(&client, &ctx, &req2);
+        assert_eq!(resp2.code, RC::SystemError as i32);
+        assert_eq!(
+            resp2.remark.as_deref(),
+            Some("The Consumer <OnG> <cid-other> not online")
+        );
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1468-1474 行版本门：version < 62 → SYSTEM_ERROR +
+    /// `"The Consumer <%s> Version <%s> too low to finish, please upgrade
+    /// it to V3_1_8_SNAPSHOT"`（getVersionDesc 序数回退形态）。
+    #[test]
+    fn running_info_version_too_low() {
+        let (ctx, store, dir) = running_deps("r307_ver");
+        let sender = Arc::new(FakeAdminSender::new());
+        let client = Broker2Client::with_sender(sender.clone());
+        // 心跳真实链路注册 version=28（V3_0_7_SNAPSHOT，< 62）。
+        let body = br#"{"clientID":"cid-low","consumerDataSet":[{"groupName":"LowG","subscriptionDataSet":[],"unitMode":false}]}"#;
+        let mut hb = RemotingCommand::create_request(RequestCode::HeartBeat);
+        hb.body = Some(body.to_vec());
+        hb.version = 28;
+        assert_eq!(
+            crate::broker::client_manager::client_manage_processor(&ctx, &hb).code,
+            ResponseCode::Success as i32
+        );
+        let req = admin_request(
+            RequestCode::GetConsumerRunningInfo,
+            &[("consumerGroup", "LowG"), ("clientId", "cid-low")],
+            633,
+        );
+        let resp = handle_get_consumer_running_info(&client, &ctx, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 633);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The Consumer <cid-low> Version <28> too low to finish, please upgrade it to V3_1_8_SNAPSHOT")
+        );
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1476-1481 行快乐路径：通道在（version 77 ≥ 62）→ 新请求
+    /// requestCode 307 + **整表 ext 拷贝** + body 拷贝 → callClient 透传 →
+    /// 回包原样返回且 opaque 按框架层语义配对（NettyRemotingAbstract
+    /// setOpaque :239/:249 行覆写）。
+    #[test]
+    fn running_info_happy_path_ext_copy_and_opaque_pairing() {
+        let (ctx, store, dir) = running_deps("r307_happy");
+        let sender = Arc::new(FakeAdminSender::new());
+        // sync 回调：核验转发请求形态（requestCode 307 + ext 整表 + body），
+        // 回包 code 77 / body b"echo" / opaque 故意错值 999（核配对覆写）。
+        sender.set_sync_handler(|addr, req| {
+            assert_eq!(addr, "10.0.0.9:32811");
+            assert_eq!(req.code, RequestCode::GetConsumerRunningInfo as i32);
+            assert_eq!(req.ext_fields.get("consumerGroup").map(String::as_str), Some("RunG"));
+            assert_eq!(req.ext_fields.get("clientId").map(String::as_str), Some("cid-run"));
+            assert_eq!(req.ext_fields.get("jstackEnable").map(String::as_str), Some("true"));
+            assert_eq!(req.body.as_deref(), Some(b"admin-body".as_slice()));
+            let mut resp = RemotingCommand::create_response(RC::Success, 999);
+            resp.code = 77;
+            resp.body = Some(b"echo".to_vec());
+            Ok(resp)
+        });
+        let client = Broker2Client::with_sender(sender.clone());
+        // 心跳注册 version=77（≥ 62 门恒过）+ clientAddr（回连地址）。
+        let body = br#"{"clientID":"cid-run","consumerDataSet":[{"groupName":"RunG","subscriptionDataSet":[],"unitMode":false}]}"#;
+        let mut hb = RemotingCommand::create_request(RequestCode::HeartBeat);
+        hb.body = Some(body.to_vec());
+        hb.version = 77;
+        hb.set_ext_field("clientAddr", "10.0.0.9:32811");
+        assert_eq!(
+            crate::broker::client_manager::client_manage_processor(&ctx, &hb).code,
+            ResponseCode::Success as i32
+        );
+        let mut req = admin_request(
+            RequestCode::GetConsumerRunningInfo,
+            &[("consumerGroup", "RunG"), ("clientId", "cid-run"), ("jstackEnable", "true")],
+            634,
+        );
+        req.body = Some(b"admin-body".to_vec());
+        let resp = handle_get_consumer_running_info(&client, &ctx, &req);
+        // 回包原样透传（code 77 / body echo）+ opaque 配对覆写。
+        assert_eq!(resp.code, 77);
+        assert_eq!(resp.body.as_deref(), Some(b"echo".as_slice()));
+        assert_eq!(resp.opaque, 634);
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1487-1492 行 callClient Exception 面：sender Err →
+    /// `SYSTEM_ERROR + "invoke consumer <%s> <%s> Exception: %s"`。
+    ///（:1482-1486 行 RemotingTimeoutException 面 Rust 不可达 —— 偏差见
+    /// call_consumer 函数注。）
+    #[test]
+    fn running_info_call_client_error() {
+        let (ctx, store, dir) = running_deps("r307_err");
+        let sender = Arc::new(FakeAdminSender::new());
+        sender.set_sync_handler(|_addr, _req| Err("connect refused".to_string()));
+        let client = Broker2Client::with_sender(sender.clone());
+        let body = br#"{"clientID":"cid-err","consumerDataSet":[{"groupName":"ErrG","subscriptionDataSet":[],"unitMode":false}]}"#;
+        let mut hb = RemotingCommand::create_request(RequestCode::HeartBeat);
+        hb.body = Some(body.to_vec());
+        hb.version = 77;
+        hb.set_ext_field("clientAddr", "10.0.0.9:32812");
+        assert_eq!(
+            crate::broker::client_manager::client_manage_processor(&ctx, &hb).code,
+            ResponseCode::Success as i32
+        );
+        let req = admin_request(
+            RequestCode::GetConsumerRunningInfo,
+            &[("consumerGroup", "ErrG"), ("clientId", "cid-err")],
+            635,
+        );
+        let resp = handle_get_consumer_running_info(&client, &ctx, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 635);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("invoke consumer <ErrG> <cid-err> Exception: connect refused")
+        );
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1159-1160 行 header 解码：@CFNotNull consumerGroup/clientId
+    /// 缺键 → decode 异常 → SYSTEM_ERROR 直落（remark = decode 消息）。
+    #[test]
+    fn running_info_header_decode_error() {
+        let (ctx, store, dir) = running_deps("r307_hdr");
+        let sender = Arc::new(FakeAdminSender::new());
+        let client = Broker2Client::with_sender(sender.clone());
+        // 仅填 consumerGroup，clientId 缺键（不复用全参构造器 —— 327 波教训）。
+        let mut req = RemotingCommand::create_request(RequestCode::GetConsumerRunningInfo);
+        req.set_ext_field("consumerGroup", "G307");
+        req.opaque = 636;
+        let resp = handle_get_consumer_running_info(&client, &ctx, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 636);
+        assert_eq!(resp.remark.as_deref(), Some("clientId is null"));
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1202-1207 行快乐路径：真消息落盘 → create_message_id 造
+    /// msgId → brokerName 覆写 + body 取 RAW commitlog 字节（encode
+    /// TOTALSIZE 回环）→ callConsumer 透传 → 消费侧核 ext brokerName
+    /// 已冲 + body == MessageDecoder::encode 形。
+    #[test]
+    fn consume_directly_happy_path_raw_body() {
+        let (ctx, store, dir) = running_deps("r309_happy");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("R309T");
+        cfg.write_queue_nums = 1;
+        cfg.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        put_one_message(&store, "R309T", 0, b"raw-309");
+        // 消息物理 offset → msgId（storehost 即 put 时的 127.0.0.1:10911）。
+        let offset = store.get_max_offset_in_queue("R309T", 0) - 1;
+        let ext = store.commit_log.get_message(offset).expect("消息在档");
+        let msg_id = crate::common::message::MessageDecoder::create_message_id(
+            &ext.store_socket_addr(),
+            offset,
+        );
+        let raw = {
+            let inner = crate::common::message::MessageExtBrokerInner::from_ext(ext);
+            crate::common::message::MessageDecoder::encode(&inner)
+        };
+        // 心跳注册通道（version 77 ≥ 62）。
+        let sender = Arc::new(FakeAdminSender::new());
+        sender.set_sync_handler(move |addr, req| {
+            assert_eq!(addr, "10.0.0.9:32813");
+            assert_eq!(req.code, RequestCode::ConsumeMessageDirectly as i32);
+            // Java :1199 行 brokerName 无条件覆写（admin 下发原值被冲）。
+            assert_eq!(req.ext_fields.get("brokerName").map(String::as_str), Some("broker-a"));
+            // Java :1205-1207 行 body = RAW 记录字节。
+            assert_eq!(req.body.as_deref(), Some(raw.as_slice()));
+            let resp = RemotingCommand::create_response(RC::Success, 888);
+            Ok(resp)
+        });
+        let client = Broker2Client::with_sender(sender.clone());
+        let body = br#"{"clientID":"cid-cd","consumerDataSet":[{"groupName":"CdG","subscriptionDataSet":[],"unitMode":false}]}"#;
+        let mut hb = RemotingCommand::create_request(RequestCode::HeartBeat);
+        hb.body = Some(body.to_vec());
+        hb.version = 77;
+        hb.set_ext_field("clientAddr", "10.0.0.9:32813");
+        assert_eq!(
+            crate::broker::client_manager::client_manage_processor(&ctx, &hb).code,
+            ResponseCode::Success as i32
+        );
+        let req = admin_request(
+            RequestCode::ConsumeMessageDirectly,
+            &[
+                ("consumerGroup", "CdG"),
+                ("clientId", "cid-cd"),
+                ("msgId", msg_id.as_str()),
+                ("brokerName", "from-admin"),
+            ],
+            637,
+        );
+        let resp = handle_consume_message_directly(&client, &ctx, &store, "broker-a", &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 637);
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1208-1209 行 `catch (UnknownHostException e) {}` 吞掉面：
+    /// msgId 非 hex（decode Err）→ body 保持 null 照常转发 → callConsumer
+    /// 正常走（在线 + 版本足 → 透传回包）。
+    #[test]
+    fn consume_directly_decode_id_fail_swallows_and_relays() {
+        let (ctx, store, dir) = running_deps("r309_badid");
+        let sender = Arc::new(FakeAdminSender::new());
+        sender.set_sync_handler(move |_addr, req| {
+            assert_eq!(req.code, RequestCode::ConsumeMessageDirectly as i32);
+            assert!(req.body.is_none(), "decode 吞掉后 body 保持 null");
+            Ok(RemotingCommand::create_response(RC::Success, 0))
+        });
+        let client = Broker2Client::with_sender(sender.clone());
+        let body = br#"{"clientID":"cid-bid","consumerDataSet":[{"groupName":"BidG","subscriptionDataSet":[],"unitMode":false}]}"#;
+        let mut hb = RemotingCommand::create_request(RequestCode::HeartBeat);
+        hb.body = Some(body.to_vec());
+        hb.version = 77;
+        hb.set_ext_field("clientAddr", "10.0.0.9:32814");
+        assert_eq!(
+            crate::broker::client_manager::client_manage_processor(&ctx, &hb).code,
+            ResponseCode::Success as i32
+        );
+        let req = admin_request(
+            RequestCode::ConsumeMessageDirectly,
+            &[
+                ("consumerGroup", "BidG"),
+                ("clientId", "cid-bid"),
+                ("msgId", "NOTHEXNOTHEXNOTHEXNOTHEXNOTHEXNOTHEXN"),
+            ],
+            638,
+        );
+        let resp = handle_consume_message_directly(&client, &ctx, &store, "broker-a", &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 638);
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1203 行 selectOneMessageByOffset null → :1205 行 `.getSize()`
+    /// 拆引用 NPE → 外层 catch → SYSTEM_ERROR + exceptionSimpleDesc 确定性
+    /// 投影（308 波 NPE 面同款）。
+    #[test]
+    fn consume_directly_offset_null_npe_equivalent() {
+        let (ctx, store, dir) = running_deps("r309_npe");
+        let sender = Arc::new(FakeAdminSender::new());
+        let client = Broker2Client::with_sender(sender.clone());
+        // 合法 msgId 形但 offset 指向空 commitlog（0x0000000000000064=100）。
+        let msg_id = crate::common::message::MessageDecoder::create_message_id(
+            &std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::new(127, 0, 0, 1),
+                10911,
+            )),
+            100,
+        );
+        let req = admin_request(
+            RequestCode::ConsumeMessageDirectly,
+            &[
+                ("consumerGroup", "NpeG"),
+                ("clientId", "cid-npe"),
+                ("msgId", msg_id.as_str()),
+            ],
+            639,
+        );
+        let resp = handle_consume_message_directly(&client, &ctx, &store, "broker-a", &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 639);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("java.lang.NullPointerException"),
+            "exceptionSimpleDesc 确定性投影"
+        );
+        drop(ctx);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1196-1197 行 header 解码：@CFNotNull consumerGroup 缺键 →
+    /// SYSTEM_ERROR 直落。
+    #[test]
+    fn consume_directly_header_decode_error() {
+        let (ctx, store, dir) = running_deps("r309_hdr");
+        let sender = Arc::new(FakeAdminSender::new());
+        let client = Broker2Client::with_sender(sender.clone());
+        let mut req = RemotingCommand::create_request(RequestCode::ConsumeMessageDirectly);
+        req.set_ext_field("clientId", "cid-h");
+        req.opaque = 640;
+        let resp = handle_consume_message_directly(&client, &ctx, &store, "broker-a", &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 640);
+        assert_eq!(resp.remark.as_deref(), Some("consumerGroup is null"));
         drop(ctx);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

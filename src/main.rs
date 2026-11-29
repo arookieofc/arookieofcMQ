@@ -21,8 +21,9 @@ use std::time::Duration;
 
 use arookieofcMQ::broker::admin_processor::{
     handle_clean_expired_consume_queue, handle_clean_unused_topic, handle_clone_group_offset,
-    handle_get_all_consumer_offset, handle_get_all_delay_offset, handle_get_broker_consume_stats,
-    handle_get_consume_stats, handle_get_consumer_connection_list, handle_get_consumer_status,
+    handle_consume_message_directly, handle_get_all_consumer_offset, handle_get_all_delay_offset,
+    handle_get_broker_consume_stats, handle_get_consume_stats, handle_get_consumer_connection_list,
+    handle_get_consumer_running_info, handle_get_consumer_status,
     handle_get_producer_connection_list, handle_get_system_topic_list_from_broker,
     handle_query_consume_queue, handle_query_consume_time_span, handle_query_correction_offset,
     handle_query_topic_consume_by_who, handle_reset_offset, handle_view_broker_stats_data,
@@ -388,6 +389,29 @@ fn main() {
         broker.register_processor(
             RequestCode::CloneGroupOffset,
             Arc::new(move |req| handle_clone_group_offset(&cc314, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :212-219 行）307/309 →
+        // getConsumerRunningInfo / consumeMessageDirectly：两码终经 callConsumer
+        // 反向调用在线 consumer（findChannel 缺席 → not online；版本门
+        // V3_1_8_SNAPSHOT=62；新请求整表拷贝 ext + body 经 callClient 透传，
+        // 回包 opaque 按框架层语义配对）。309 先 brokerName ext 无条件覆写 +
+        // decodeMessageId → selectOneMessageByOffset 取 RAW commitlog 字节
+        // 入 body（decode 失败吞掉照常转发）。状态源 client_ctx（通道表活
+        // 实例），309 存储注入（commitlog 直查）。
+        let ac307 = admin_client.clone();
+        let cc307 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::GetConsumerRunningInfo,
+            Arc::new(move |req| handle_get_consumer_running_info(&ac307, &cc307, req)),
+        );
+        let ac309 = admin_client.clone();
+        let cc309 = client_ctx.clone();
+        let st309 = ctx.message_store.clone();
+        broker.register_processor(
+            RequestCode::ConsumeMessageDirectly,
+            Arc::new(move |req| {
+                handle_consume_message_directly(&ac309, &cc309, &st309, "broker-a", req)
+            }),
         );
     }
     let br = broker.clone();

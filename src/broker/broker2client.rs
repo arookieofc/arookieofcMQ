@@ -247,6 +247,12 @@ impl<S: CheckSender> NotifySender for Broker2Client<S> {
 ///（与 `namesrv::processor` 的 `V3_0_11=37` 自洽）。
 pub const MQ_VERSION_V3_0_7_SNAPSHOT_ORDINAL: i32 = 28;
 
+/// Java: `MQVersion.Version.V3_1_8_SNAPSHOT.ordinal()`（callConsumer 1466 行
+/// 版本门，4.9.2 tag）。`MQVersion.java:41` enum 起、`:42` 首项 ordinal 0
+/// 起逐项计数，V3_1_8_SNAPSHOT 为第 63 项 → ordinal 62（V3_0_7_SNAPSHOT=28
+/// 同源自洽）。
+pub const MQ_VERSION_V3_1_8_SNAPSHOT_ORDINAL: i32 = 62;
+
 /// broker 回连 consumer 的通道快照（Java: `Channel + ClientChannelInfo{clientId, version}`）。
 /// `version` 对齐 `ClientChannelInfo#getVersion()`（`RemotingCommand` 协议版本号，
 /// 即 `MQVersion` 序数）；`channel_addr` 为 std-only 回连地址（见文件头通道形态注）。
@@ -349,11 +355,13 @@ fn is_blank(s: &str) -> bool {
     s.trim().is_empty()
 }
 
-/// Java: `MQVersion.getVersionDesc(version)`（reset 195 行 / getStatus 254 行 remark 用）。
-/// std-only 无 `MQVersion` 枚举表（`MQVersion.java` 不在参考快照内）——此处回退为
-/// 序数字串（`"the client does not support this feature. version=" + version`），
-/// 待枚举表落地后替换（偏差已注）。
-fn version_desc(version: i32) -> String {
+/// Java: `MQVersion.getVersionDesc(version)`（reset 195 行 / getStatus 254 行
+/// remark 用；callConsumer 1472 行版本过门 remark 用）。std-only 无 `MQVersion`
+/// 枚举表（`MQVersion.java` 不在参考快照内）——此处回退为序数字串
+///（`"the client does not support this feature. version=" + version`），
+/// 待枚举表落地后替换（偏差已注）。跨模块（admin_processor callConsumer）共用，
+/// 提升 pub。
+pub fn version_desc(version: i32) -> String {
     version.to_string()
 }
 
