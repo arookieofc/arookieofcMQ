@@ -531,14 +531,38 @@ pub struct ConsumerConnectionSnapshot {
     pub client_addr: Option<String>,
 }
 
+/// Java: 204 `Connection` 投影条目（同 322 `Connection` POJO 形态：
+/// Connection.java:22-26 的 clientId/language/version/clientAddr）。
+/// 数据源为 `ProducerManager` 通道条目：`client_id` 承载回连地址串
+///（注册偏差见 `ProducerChannelEntry` 注），`client_addr` 与之同值 ——
+/// Java 侧两者来源不同（clientId vs `parseChannelRemoteAddr`），std-only
+/// 心跳注册时以 clientAddr 优先、缺失回落 clientId 一并填入。
+pub struct ProducerConnectionSnapshot {
+    pub client_id: String,
+    /// Java: `ClientChannelInfo.language`（心跳协议头；None = Java null）
+    pub language: Option<LanguageCode>,
+    /// Java: `ClientChannelInfo.version`（int）
+    pub version: i32,
+    /// Java: `parseChannelRemoteAddr(channel)`
+    pub client_addr: String,
+}
+
 /// Java: `ProducerManager` 的通道条目（`ClientChannelInfo` 的 std-only 形态）。
 /// Java 侧以 Netty `Channel` 为键另有 `clientChannelTable: clientId → Channel`
 /// 回查表；此处值为回连地址串（注册时 `clientAddr` 优先、缺失回落 clientId，
 /// 见 `heart_beat_with_body`），`last_update_timestamp` 对齐
 /// `ClientChannelInfo#getLastUpdateTimestamp`（scan/refresh 用）。
+///
+/// `language`/`version` 对齐 `ClientChannelInfo` 同名字段——Java 心跳构造
+/// **单个** `ClientChannelInfo` 供 consumer/producer 两侧注册
+///（ClientManageProcessor.java:78-82），204 连接列表从条目回读三元。
 #[derive(Debug, Clone)]
 struct ProducerChannelEntry {
     addr: String,
+    /// Java: `ClientChannelInfo.language`（心跳协议头；None = Java null）
+    language: Option<LanguageCode>,
+    /// Java: `ClientChannelInfo.version`（int）
+    version: i32,
     last_update_timestamp: i64,
 }
 
@@ -561,9 +585,16 @@ impl ProducerManager {
         Self::default()
     }
 
-    /// Java: registerProducer —— 会话表幂等（同 clientId 重复注册只刷新
-    /// `lastUpdateTimestamp`，ProducerManager.java:112-114）。
-    pub fn register_producer(&self, group: &str, client_id: &str) {
+    /// Java: registerProducer（ProducerManager.java:94-114）—— 会话表幂等：
+    /// 命中（同通道）**只**刷新 `lastUpdateTimestamp`（112-114 行，不回写
+    /// language/version 等）；未命中 put + log "new producer connected"。
+    pub fn register_producer(
+        &self,
+        group: &str,
+        client_id: &str,
+        language: Option<LanguageCode>,
+        version: i32,
+    ) {
         let mut table = self.producer_table.lock().unwrap();
         let channels = table.entry(group.to_string()).or_default();
         match channels.iter_mut().find(|e| e.addr == client_id) {
@@ -573,6 +604,8 @@ impl ProducerManager {
             None => {
                 channels.push(ProducerChannelEntry {
                     addr: client_id.to_string(),
+                    language,
+                    version,
                     last_update_timestamp: now_millis(),
                 });
             }
@@ -586,6 +619,41 @@ impl ProducerManager {
             channels.retain(|e| e.addr != client_id);
             if channels.is_empty() {
                 table.remove(group);
+            }
+        }
+    }
+
+    /// Java: 204 `getProducerConnectionList` 数据源 ——
+    /// `groupChannelTable.get(producerGroup)`（AdminBrokerProcessor.java:832）。
+    /// `None` = 组键不存在（Java null，上层回 SYSTEM_ERROR）；
+    /// `Some(vec)` 含空表（Java 命中但 channelTable 空 → SUCCESS + `[]`）。
+    /// 条目三元对齐 `ClientChannelInfo`；`client_addr` 即注册地址
+    ///（`parseChannelRemoteAddr` 投影，见条目注）。
+    pub fn get_producer_connections(&self, group: &str) -> Option<Vec<ProducerConnectionSnapshot>> {
+        let table = self.producer_table.lock().unwrap();
+        table.get(group).map(|channels| {
+            channels
+                .iter()
+                .map(|e| ProducerConnectionSnapshot {
+                    client_id: e.addr.clone(),
+                    language: e.language,
+                    version: e.version,
+                    client_addr: e.addr.clone(),
+                })
+                .collect()
+        })
+    }
+
+    /// 测试辅助：置旧通道时间戳（供 scan_not_active_channel 摘除路径构造 ——
+    /// 组键保留、条目摘除，对齐 Java 外层空组不删语义）。
+    #[cfg(test)]
+    pub fn age_producer_channels_for_test(&self, group: &str, addr: &str, age_millis: i64) {
+        let mut table = self.producer_table.lock().unwrap();
+        if let Some(channels) = table.get_mut(group) {
+            for e in channels.iter_mut() {
+                if e.addr == addr {
+                    e.last_update_timestamp = now_millis() - age_millis;
+                }
             }
         }
     }
@@ -2557,10 +2625,12 @@ fn heart_beat(ctx: &ClientManageContext, request: &RemotingCommand) -> RemotingC
             ctx.consumer_manager.register_consumer(group, client_id);
         }
     }
-    // Java: producerDataSet 逐个 registerProducer
+    // Java: producerDataSet 逐个 registerProducer（ext 回落路径无协议头
+    // language/version 可取 —— ClientChannelInfo 未知三元，None/0）
     if let Some(groups) = request.get_ext_field("producerGroup") {
         for group in groups.split(',').filter(|g| !g.is_empty()) {
-            ctx.producer_manager.register_producer(group, client_id);
+            ctx.producer_manager
+                .register_producer(group, client_id, None, 0);
         }
     }
     RemotingCommand::create_response(ResponseCode::Success, request.opaque)
@@ -2651,7 +2721,14 @@ fn heart_beat_with_body(
         } else {
             channel_addr
         };
-        ctx.producer_manager.register_producer(producer_group, addr);
+        // Java 心跳构造单个 ClientChannelInfo（ClientManageProcessor.java:78-82，
+        // language/version 取自协议头）供 consumer/producer 两侧注册
+        ctx.producer_manager.register_producer(
+            producer_group,
+            addr,
+            Some(request.language),
+            request.version as i32,
+        );
     }
     RemotingCommand::create_response(ResponseCode::Success, request.opaque)
 }

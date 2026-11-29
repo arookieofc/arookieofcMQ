@@ -80,6 +80,31 @@
 //!   `Connection` 字母序 `clientAddr/clientId/language?/version`（version
 //!   primitive 恒写含 0）；`subscriptionTable` 键序 = 迭代序（无默认排序），
 //!   值经 `SubscriptionData` TAG 重建。
+//! - code 204 → `getProducerConnectionList`（`AdminBrokerProcessor.java:184-185
+//!   行 case` + `:824-856 行`，4.9.2 tag）：`GetProducerConnectionListRequestHeader`
+//!   解码（:827-828 行，`@CFNotNull` producerGroup 缺键 → decode 异常 →
+//!   SYSTEM_ERROR 直落）→ `getGroupChannelTable().get(producerGroup)`
+//!   （:831-832 行，**仅 null 判**）→ 组键缺失 → `SYSTEM_ERROR` +
+//!   `"the producer group[%s] not exist"` 直返（:853-855 行，**非**
+//!   322 的 CONSUMER_NOT_ONLINE）→ 命中（含空表）→ 逐通道 `Connection`
+//!   （:837-841 行，POJO 与 322 同形）→ `setBody(encode())` + `SUCCESS` +
+//!   remark null（:846-849 行）。线字节：`{"connectionSet":[...]}` 恒写
+//!   （空出 `[]`）；`Connection` 字母序 `clientAddr/clientId/language?/version`。
+//! - code 208 → `getConsumeStats`（`AdminBrokerProcessor.java:188-189 行 case`
+//!   + `:858-935 行`，4.9.2 tag）：`GetConsumeStatsRequestHeader` 解码
+//!   （:861-862 行，`@CFNotNull` consumerGroup + 可选 topic；Err →
+//!   SYSTEM_ERROR 直落）→ `ConsumeStats` 在 topic 循环**外**建（:864 行，
+//!   offsetTable/consumeTps 跨 topic 累加）→ `UtilAll.isBlank(topic)`
+//!   （:867-871 行；null/空/全空白 → `whichTopicByConsumer(group)`，否则单
+//!   topic）→ 逐 topic 双守卫（selectTopicConfig null → warn + continue
+//!   :875-878；订阅守卫 :884-888 warn + continue）→ 逐**读**队列
+//!   `OffsetWrapper`（brokerOffset/consumerOffset `<0→0` 箝位 :899-908；
+//!   `timeOffset = consumerOffset-1 ≥ 0` 查时间戳 `>0` 才写 :913-919）→
+//!   `consumeTps = tpsGroupGetNums + 已累值`（:924-927）→
+//!   `setBody(裸 ConsumeStats.encode())` + `SUCCESS` + remark null
+//!   （:930-934 行；无 317 的 brokerAddr/totalDiff 包装；无 isOrder 门控）。
+//!   线字节复用 317 [`encode_consume_stats`]（`consumeTps` 走 Ryu double
+//!   线形；`offsetTable` 裸键对象字面量）。
 //!
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
@@ -1206,6 +1231,241 @@ pub fn handle_get_consumer_connection_list(
     }
     // Java :807-811 行 setBody(encode()) + SUCCESS + setRemark(null)。
     resp.body = Some(encode_consumer_connection_body(&body));
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// 204 GET_PRODUCER_CONNECTION_LIST（Java :184-185 行 case + :824-856 行
+// getProducerConnectionList，4.9.2 tag）
+// ---------------------------------------------------------------------------
+
+/// Java: `ProducerConnection.encode()` 线形（fastjson 1.2.83）——
+/// 单 bean 字段 `connectionSet`（`HashSet<Connection>`，ProducerConnection.java
+/// 全文）恒写（空出 `[]`）；内层 `Connection` POJO 与 322 完全同形
+///（字母序 `clientAddr/clientId/language?/version`，version primitive 恒写
+/// 含 0，language 枚举 null 不写）——复用 [`TransportConnection`] 载体。
+/// Java 无 equals/hashCode → HashSet 以对象身份去重，本移植通道键即
+/// 回连地址串（同组不可能重复），语义一致。
+fn encode_producer_connection_body(connection_set: &[TransportConnection]) -> Vec<u8> {
+    let mut s = String::from("{\"connectionSet\":[");
+    for (i, c) in connection_set.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        // Connection 字母序：clientAddr/clientId/language?/version（同 322）。
+        s.push_str(&format!("{{\"clientAddr\":\"{}\",", json_escape(&c.client_addr)));
+        s.push_str(&format!("\"clientId\":\"{}\"", json_escape(&c.client_id)));
+        if let Some(l) = &c.language {
+            s.push_str(&format!(",\"language\":\"{}\"", l.name()));
+        }
+        s.push_str(&format!(",\"version\":{}}}", c.version));
+    }
+    s.push_str("]}");
+    s.into_bytes()
+}
+
+/// Java: `getProducerConnectionList`（`AdminBrokerProcessor.java:824-856`，
+/// 4.9.2 tag）。签名取 Java 装配侧所需面：生产者会话表（std-only 无
+/// BrokerController，`Arc<ClientManageContext>` 注入，见 main.rs 装配）。
+///
+/// - :826 行：`createResponseCommand(null)`；
+/// - :827-828 行：`GetProducerConnectionListRequestHeader` 解码
+///   （`@CFNotNull` producerGroup 缺键 → `decodeCommandCustomHeader` 抛
+///   `RemotingCommandException` —— 分发层 catch 后 SYSTEM_ERROR 直落，
+///   仓内 315/317/321/322 同款）；
+/// - :831-832 行：`getGroupChannelTable().get(producerGroup)` —— **仅 null 判**：
+///   组键缺失 → `SYSTEM_ERROR(1)` + remark `"the producer group[%s] not exist"`
+///   （:853-855 行直返；**非** 322 的 CONSUMER_NOT_ONLINE）；
+/// - :833-851 行：命中（含空表）→ 逐通道 `Connection`（:837-841 行
+///   clientId/language/version + `parseChannelRemoteAddr` 的 clientAddr）→
+///   `setBody(encode())` + `SUCCESS` + `setRemark(null)`（:846-849 行）。
+pub fn handle_get_producer_connection_list(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :827-828 行 header 解码（Err → SYSTEM_ERROR 直落）。
+    let header = match
+        crate::common::protocol_header::GetProducerConnectionListRequestHeader::from_ext_fields(request)
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :831-832 行组表 null → SYSTEM_ERROR + remark 直返（:853-855 行）。
+    let Some(channels) = ctx
+        .producer_manager
+        .get_producer_connections(&header.producer_group)
+    else {
+        let mut resp =
+            RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        resp.remark = Some(format!(
+            "the producer group[{}] not exist",
+            header.producer_group
+        ));
+        return resp;
+    };
+    // Java :830 行 ProducerConnection bodydata + :835-843 行逐通道 Connection。
+    let mut connection_set: Vec<TransportConnection> = Vec::with_capacity(channels.len());
+    for info in &channels {
+        connection_set.push(TransportConnection {
+            client_id: info.client_id.clone(),
+            client_addr: info.client_addr.clone(),
+            language: info.language,
+            version: info.version,
+        });
+    }
+    // Java :846-849 行 setBody(encode()) + SUCCESS + setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.body = Some(encode_producer_connection_body(&connection_set));
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// 208 GET_CONSUME_STATS（Java :188-189 行 case + :858-935 行
+// getConsumeStats，4.9.2 tag）
+// ---------------------------------------------------------------------------
+
+/// Java: `getConsumeStats`（`AdminBrokerProcessor.java:858-935`，4.9.2 tag）。
+/// 签名取 Java 装配侧所需面：位点管理器 + 消费订阅 + topic 配置 + 消息存储 +
+/// 统计管理器 + brokerName（std-only 无 BrokerController，
+/// `Arc<ClientManageContext>` + `Arc<DefaultMessageStore>` 注入，见 main.rs
+/// 装配）。与 317（`fetchAllConsumeStatsInBroker`）同源不同形的三处：
+/// ① :864 行 `ConsumeStats` 在 topic 循环**外**建 —— offsetTable/consumeTps
+/// **跨 topic 累加**（317 组内每 topic 一份）；② :891 行循环上界
+/// `getReadQueueNums()`（317 为 writeQueueNums）；③ :930 行 body 是**裸
+/// `ConsumeStats.encode()`**（317 为 brokerAddr + ConsumeStatsList 包装）。
+/// 无 isOrder 门控（317 :1335-1337 行的 `isOrder && !isOrder()` 不在此处）。
+///
+/// - :860-862 行：header 解码（`@CFNotNull` consumerGroup 缺键 → decode 异常
+///   → SYSTEM_ERROR 直落，仓内同款）；
+/// - :866-871 行：topic 选择 —— `UtilAll.isBlank(topic)`（null/空/全空白，
+///   `UtilAll.java:393-402` 逐字符 `Character.isWhitespace`）→
+///   `whichTopicByConsumer(group)`，否则单 topic 集合；
+/// - :873-928 行：逐 topic 双守卫（selectTopicConfig null → warn + continue
+///   :875-878；`findSubscriptionData==null && findSubscriptionDataCount>0` →
+///   warn + continue :884-888）→ 逐**读**队列 `OffsetWrapper`（箝位/时间戳
+///   条件写 :899-919）→ `consumeTps = tpsGroupGetNums + 已累值`（:924-927）；
+/// - :930-934 行：`setBody(encode())` + `SUCCESS` + `setRemark(null)`。
+///
+/// OUR DEVIATION（HashSet 迭代序）：Java `HashSet<String> topics` 无序迭代，
+/// 跨 topic 的 consumeTps 浮点累加对迭代序敏感；此处排序取确定性（输出面
+/// offsetTable 键为 BTreeMap 有序，B2 约定，不受迭代序影响）。
+pub fn handle_get_consume_stats(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    broker_name: &str,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :861-862 行 header 解码（Err → SYSTEM_ERROR 直落）。
+    let header = match crate::common::protocol_header::GetConsumeStatsRequestHeader::from_ext_fields(request)
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :864 行 ConsumeStats 在 topic 循环外建（跨 topic 累加）。
+    let mut consume_stats = TransportConsumeStats::default();
+    // Java :866-871 行 topic 选择：isBlank → whichTopicByConsumer，否则单 topic。
+    // UtilAll.isBlank：null / 空 / 全 `Character.isWhitespace` 均真。
+    let mut topics: Vec<String> = match header.topic.as_deref() {
+        Some(t) if !t.trim().is_empty() => vec![t.to_string()],
+        _ => {
+            let mut selected: Vec<String> = ctx
+                .consumer_offset_manager
+                .which_topic_by_consumer(&header.consumer_group)
+                .into_iter()
+                .collect();
+            selected.sort();
+            selected
+        }
+    };
+    topics.sort_unstable();
+    // Java :873 行 for (String topic : topics)。
+    for topic in &topics {
+        // Java :874 行 selectTopicConfig；:875-878 行 null → warn + continue。
+        let topic_config = ctx.topic_config_manager.select_topic_config(topic);
+        let Some(topic_config) = topic_config else {
+            eprintln!("consumeStats, topic config not exist, {}", topic);
+            continue;
+        };
+        // Java :880-889 行订阅守卫：findSubscriptionData == null 且
+        // findSubscriptionDataCount > 0 → warn + continue。
+        {
+            let find_subscription_data =
+                ctx.consumer_manager
+                    .find_subscription_data(&header.consumer_group, topic);
+            if find_subscription_data.is_none()
+                && ctx
+                    .consumer_manager
+                    .find_subscription_data_count(&header.consumer_group)
+                    > 0
+            {
+                eprintln!(
+                    "consumeStats, the consumer group[{}], topic[{}] not exist",
+                    header.consumer_group, topic
+                );
+                continue;
+            }
+        }
+        // Java :891 行 for (i < topicConfig.getReadQueueNums())。
+        for i in 0..topic_config.read_queue_nums {
+            // Java :892-895 行 MessageQueue 三 setter。
+            let mq = TransportMessageQueue {
+                topic: topic.clone(),
+                broker_name: broker_name.to_string(),
+                queue_id: i,
+            };
+            // Java :897 行 OffsetWrapper = new。
+            let mut offset_wrapper = TransportOffsetWrapper::default();
+            // Java :899-901 行 brokerOffset < 0 → 0。
+            let mut broker_offset = store.get_max_offset_in_queue(topic, i);
+            if broker_offset < 0 {
+                broker_offset = 0;
+            }
+            // Java :903-908 行 consumerOffset < 0 → 0。
+            let mut consumer_offset = ctx.consumer_offset_manager.query_offset(
+                &header.consumer_group,
+                topic,
+                i,
+            );
+            if consumer_offset < 0 {
+                consumer_offset = 0;
+            }
+            // Java :910-911 行两 setter。
+            offset_wrapper.broker_offset = broker_offset;
+            offset_wrapper.consumer_offset = consumer_offset;
+            // Java :913-919 行 timeOffset ≥ 0 时查时间戳，>0 才 set。
+            let time_offset = consumer_offset - 1;
+            if time_offset >= 0 {
+                let last_timestamp =
+                    store.get_message_store_timestamp(topic, i, time_offset);
+                if last_timestamp > 0 {
+                    offset_wrapper.last_timestamp = last_timestamp;
+                }
+            }
+            // Java :921 行 offsetTable.put。
+            consume_stats.offset_table.insert(mq, offset_wrapper);
+        }
+        // Java :924-927 行 consumeTps = tpsGroupGetNums(group, topic) 后
+        // `+= consumeStats.getConsumeTps()`（循环外建 → 跨 topic 累加）。
+        let mut consume_tps = with_broker_stats_manager(|m| {
+            m.tps_group_get_nums(&header.consumer_group, topic)
+        });
+        consume_tps += consume_stats.consume_tps;
+        consume_stats.consume_tps = consume_tps;
+    }
+    // Java :930-934 行 setBody(consumeStats.encode())（裸 ConsumeStats，无
+    // brokerAddr/totalDiff 包装）+ SUCCESS + setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.body = Some(encode_consume_stats(&consume_stats).into_bytes());
     resp
 }
 
@@ -2389,5 +2649,334 @@ mod tests {
         let end = wire.find("],\"consumeFromWhere\"").unwrap();
         let set = &wire[start..end];
         assert_eq!(set.matches("\"clientId\":").count(), 2, "set={}", set);
+    }
+
+    // --- 204 GET_PRODUCER_CONNECTION_LIST（AdminBrokerProcessor.java:824-856 行） ---
+
+    /// 204 请求构造：producerGroup 单字段。
+    fn producer_conn_request(group: Option<&str>, opaque: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::GetProducerConnectionList);
+        if let Some(g) = group {
+            req.set_ext_field("producerGroup", g);
+        }
+        req.opaque = opaque;
+        req
+    }
+
+    /// 生产者注册（真心跳 body 路径 —— ClientManageProcessor.java:78-82 行
+    /// 单 ClientChannelInfo 双侧注册；language/version 自协议头透传）。
+    fn register_producer_online(
+        ctx: &crate::broker::client_manager::ClientManageContext,
+        group: &str,
+        client_id: &str,
+        addr: &str,
+    ) {
+        let body = format!(
+            "{{\"clientID\":\"{}\",\"producerDataSet\":[{{\"groupName\":\"{}\"}}]}}",
+            client_id, group
+        );
+        let mut req = RemotingCommand::create_request(RequestCode::HeartBeat);
+        req.language = crate::remoting::command::LanguageCode::Cpp;
+        req.version = 77;
+        req.set_ext_field("clientAddr", addr);
+        req.body = Some(body.into_bytes());
+        assert_eq!(
+            crate::broker::client_manager::client_manage_processor(ctx, &req).code,
+            ResponseCode::Success as i32
+        );
+    }
+
+    /// Java :853-855 行组表 null → SYSTEM_ERROR(1) + remark
+    /// `"the producer group[%s] not exist"`（**非** 322 的 CONSUMER_NOT_ONLINE），
+    /// 无 body。
+    #[test]
+    fn producer_conn_group_not_exist_system_error() {
+        let ctx = conn_ctx();
+        let resp =
+            handle_get_producer_connection_list(&ctx, &producer_conn_request(Some("OffG"), 401));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 401);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("the producer group[OffG] not exist")
+        );
+        assert!(resp.body.is_none());
+    }
+
+    /// Java :827-828 行 header 解码：`@CFNotNull` producerGroup 缺键 →
+    /// decode 异常 → SYSTEM_ERROR 直落，remark = decode 消息（仓内同款）。
+    #[test]
+    fn producer_conn_header_decode_error_system_error() {
+        let ctx = conn_ctx();
+        let resp = handle_get_producer_connection_list(&ctx, &producer_conn_request(None, 402));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 402);
+        assert_eq!(resp.remark.as_deref(), Some("producerGroup is null"));
+        assert!(resp.body.is_none());
+    }
+
+    /// Java :833-851 行命中（含空表）→ SUCCESS + `{"connectionSet":[]}` +
+    /// remark null。空表形可达面：`scan_not_active_channel` 摘条目**不删
+    /// 空组**（与 Java 外层 `groupChannelTable` 语义一致）—— 经时间戳置旧
+    /// + scan 构造「组键在、channelTable 空」。unregister 则空组即删（走
+    /// not-exist 分支，见 not_exist 测试）。
+    #[test]
+    fn producer_conn_group_hit_empty_set_success() {
+        let ctx = conn_ctx();
+        register_producer_online(&ctx, "EmptyG", "cid-pe", "10.0.0.5:5100");
+        // 置旧时间戳（now - ts > 120s）→ scan 摘条目、保留空组键。
+        ctx.producer_manager.age_producer_channels_for_test("EmptyG", "10.0.0.5:5100", 121_000);
+        let removed = ctx.producer_manager.scan_not_active_channel();
+        assert_eq!(removed, vec![("EmptyG".to_string(), "10.0.0.5:5100".to_string())]);
+        let resp =
+            handle_get_producer_connection_list(&ctx, &producer_conn_request(Some("EmptyG"), 403));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 403);
+        assert!(resp.remark.is_none(), "SUCCESS 后 setRemark(null)");
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(wire, "{\"connectionSet\":[]}");
+    }
+
+    /// Java :835-849 行 happy path：逐通道 Connection
+    ///（clientAddr/clientId/language/version 字母序 + 恒写 version，三元自
+    /// 心跳协议头透传）→ SUCCESS + body。线形 = `{"connectionSet":[...]}`。
+    #[test]
+    fn producer_conn_group_hit_happy_path() {
+        let ctx = conn_ctx();
+        register_producer_online(&ctx, "OnPG", "cid-pon", "10.0.0.9:30111");
+        let resp =
+            handle_get_producer_connection_list(&ctx, &producer_conn_request(Some("OnPG"), 404));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 404);
+        assert!(resp.remark.is_none());
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        // 外层恒写单字段 + Connection 字母序（语言/版本自协议头）。
+        assert_eq!(
+            wire,
+            "{\"connectionSet\":[{\"clientAddr\":\"10.0.0.9:30111\",\"clientId\":\"10.0.0.9:30111\",\"language\":\"CPP\",\"version\":77}]}"
+        );
+    }
+
+    /// 多通道成员面：两 client 注册同组（clientAddr ext 各异 → 回连地址各异），
+    /// 条目数 = 注册数，member 断言。
+    #[test]
+    fn producer_conn_multi_channel_membership() {
+        let ctx = conn_ctx();
+        register_producer_online(&ctx, "MultiPG", "cid-pm1", "10.0.0.1:1111");
+        register_producer_online(&ctx, "MultiPG", "cid-pm2", "10.0.0.2:2222");
+        let resp = handle_get_producer_connection_list(
+            &ctx,
+            &producer_conn_request(Some("MultiPG"), 405),
+        );
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert!(wire.contains("\"clientId\":\"10.0.0.1:1111\""), "wire={}", wire);
+        assert!(wire.contains("\"clientId\":\"10.0.0.2:2222\""), "wire={}", wire);
+        let start = wire.find("\"connectionSet\":[").unwrap();
+        let set = &wire[start..];
+        assert_eq!(set.matches("\"clientId\":").count(), 2, "set={}", set);
+    }
+
+    // --- 208 GET_CONSUME_STATS（AdminBrokerProcessor.java:858-935 行） ---
+
+    /// 208 请求构造：consumerGroup（@CFNotNull）+ topic（可选）。
+    fn consume_stats_req2(group: Option<&str>, topic: Option<&str>, opaque: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::GetConsumeStats);
+        if let Some(g) = group {
+            req.set_ext_field("consumerGroup", g);
+        }
+        if let Some(t) = topic {
+            req.set_ext_field("topic", t);
+        }
+        req.opaque = opaque;
+        req
+    }
+
+    /// 208 装配：全新 ClientManageContext + 临时 store（317 同款，dir 调用方清理）。
+    fn consume_stats_deps2(
+        tag: &str,
+    ) -> (
+        crate::broker::client_manager::ClientManageContext,
+        crate::store::default_message_store::DefaultMessageStore,
+        std::path::PathBuf,
+    ) {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin208_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        (ctx, store, dir)
+    }
+
+    /// Java :861-862 行 header 解码：`@CFNotNull` consumerGroup 缺键 →
+    /// decode 异常 → SYSTEM_ERROR 直落，remark = decode 消息。
+    #[test]
+    fn consume_stats2_header_decode_error_system_error() {
+        let (ctx, store, dir) = consume_stats_deps2("hdr");
+        let resp = handle_get_consume_stats(&ctx, &store, "broker-a", &consume_stats_req2(None, None, 501));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 501);
+        assert_eq!(resp.remark.as_deref(), Some("consumerGroup is null"));
+        assert!(resp.body.is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :869-871 行显式 topic → 单 topic 集合（不走 whichTopicByConsumer）；
+    /// :891 行循环上界 = **readQueueNums**（写队列数不设界）→ 值面对位。
+    #[test]
+    fn consume_stats2_explicit_topic_read_queue_bound() {
+        let (ctx, store, dir) = consume_stats_deps2("explicit");
+        // 读 2 写 4：循环须以读队列 2 为界（317 写界形态则出 4 队列）。
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("RdT");
+        cfg.write_queue_nums = 4;
+        cfg.read_queue_nums = 2;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        ctx.consumer_offset_manager.commit_offset("", "RdG", "RdT", 0, 1);
+        ctx.consumer_offset_manager.commit_offset("", "RdG", "RdT", 1, 2);
+
+        let resp = handle_get_consume_stats(&ctx, &store, "broker-a",
+            &consume_stats_req2(Some("RdG"), Some("RdT"), 502));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 502);
+        assert!(resp.remark.is_none());
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        // 裸 ConsumeStats 线形（无 brokerAddr/totalDiff 包装）+ consumeTps 0.0。
+        assert!(wire.starts_with("{\"consumeTps\":0.0,\"offsetTable\":{"), "wire={}", wire);
+        // 恰 2 条目（读界）且 queueId 0/1 对位。
+        assert!(wire.contains("{\"brokerName\":\"broker-a\",\"queueId\":0,\"topic\":\"RdT\"}:{\"brokerOffset\":0,\"consumerOffset\":1,\"lastTimestamp\":0}"), "wire={}", wire);
+        assert!(wire.contains("{\"brokerName\":\"broker-a\",\"queueId\":1,\"topic\":\"RdT\"}:{\"brokerOffset\":0,\"consumerOffset\":2,\"lastTimestamp\":0}"), "wire={}", wire);
+        assert_eq!(wire.matches("\"topic\":\"RdT\"").count(), 2, "wire={}", wire);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :867-871 行 isBlank topic（缺键）→ `whichTopicByConsumer(group)`
+    /// 多 topic 展开 + 裸 body 跨 topic 累加（:864 行 ConsumeStats 循环外建）。
+    #[test]
+    fn consume_stats2_blank_topic_which_topic_by_consumer_multi() {
+        let (ctx, store, dir) = consume_stats_deps2("blank");
+        let mut cfg1 = crate::broker::client_manager::TopicConfig::new("BkT1");
+        cfg1.write_queue_nums = 1;
+        cfg1.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg1);
+        let mut cfg2 = crate::broker::client_manager::TopicConfig::new("BkT2");
+        cfg2.write_queue_nums = 1;
+        cfg2.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg2);
+        // whichTopicByConsumer 的数据源 = 位点表键（组挂两 topic）。
+        ctx.consumer_offset_manager.commit_offset("", "BkG", "BkT1", 0, 1);
+        ctx.consumer_offset_manager.commit_offset("", "BkG", "BkT2", 0, 2);
+
+        let resp = handle_get_consume_stats(&ctx, &store, "broker-a",
+            &consume_stats_req2(Some("BkG"), None, 503));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        // 跨 topic 单 body：两 topic 队列同入 offsetTable（无组名包装）。
+        assert!(wire.contains("\"topic\":\"BkT1\""), "wire={}", wire);
+        assert!(wire.contains("\"topic\":\"BkT2\""), "wire={}", wire);
+        assert_eq!(wire.matches("\"topic\":\"BkT").count(), 2, "wire={}", wire);
+        // 外层无 brokerAddr/consumeStatsList 键（裸 ConsumeStats）。
+        assert!(!wire.contains("brokerAddr"), "wire={}", wire);
+        assert!(!wire.contains("totalDiff"), "wire={}", wire);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :875-878 行 topic 配置缺失 → warn + continue（该 topic 不入
+    /// offsetTable，body 仍 SUCCESS）。
+    #[test]
+    fn consume_stats2_missing_topic_config_skips() {
+        let (ctx, store, dir) = consume_stats_deps2("notpc");
+        // 显式 topic 无配置 → 守卫滤除；无其它 topic → 空表 body。
+        let resp = handle_get_consume_stats(&ctx, &store, "broker-a",
+            &consume_stats_req2(Some("NcG"), Some("NoCfgT"), 504));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(wire, "{\"consumeTps\":0.0,\"offsetTable\":{}}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :884-888 行订阅守卫：组有订阅（count>0）但该 topic 未订 →
+    /// warn + continue。
+    #[test]
+    fn consume_stats2_subscription_guard_skips_unsubscribed_topic() {
+        let (ctx, store, dir) = consume_stats_deps2("guard");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("Gd208T");
+        cfg.write_queue_nums = 1;
+        cfg.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        // 组订阅 OtherT，显式查 Gd208T → 守卫滤除。
+        let mut subs = std::collections::HashMap::new();
+        subs.insert("OtherT".to_string(), ("TagA".to_string(), 1i64));
+        ctx.consumer_manager
+            .register_consumer_with_subscription("GdG", "cid-g1", "",
+                None, 0, None, None, None, &subs);
+        ctx.consumer_offset_manager.commit_offset("", "GdG", "Gd208T", 0, 5);
+
+        let resp = handle_get_consume_stats(&ctx, &store, "broker-a",
+            &consume_stats_req2(Some("GdG"), Some("Gd208T"), 505));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(wire, "{\"consumeTps\":0.0,\"offsetTable\":{}}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 端到端值面：落盘消息 → brokerOffset/lastTimestamp 实取；tps 播种
+    ///（tpsGroupGetNums minute tps）+ :930 行裸 encode。
+    #[test]
+    fn consume_stats2_end_to_end_values_with_tps() {
+        let (ctx, store, dir) = consume_stats_deps2("e2e");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("E208T");
+        cfg.write_queue_nums = 1;
+        cfg.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        let mut subs = std::collections::HashMap::new();
+        subs.insert("E208T".to_string(), ("TagA".to_string(), 1i64));
+        ctx.consumer_manager
+            .register_consumer_with_subscription("E208G", "cid-e2", "",
+                None, 0, None, None, None, &subs);
+        // 落盘 2 条 → brokerOffset=2；消费位点 1 → timeOffset=0 查首条时间戳。
+        for i in 0..2 {
+            let host = std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+            let mut ext = crate::common::message::MessageExt::new("E208T", format!("b{}", i).into_bytes(), host);
+            ext.queue_id = 0;
+            let mut inner = crate::common::message::MessageExtBrokerInner::from_ext(ext);
+            store.put_message(&mut inner);
+        }
+        store.dispatch_commit_log();
+        ctx.consumer_offset_manager.commit_offset("", "E208G", "E208T", 0, 1);
+        // tps 播种：minute span 10s → 5/10 = 0.5（wave-stats 教训：调用方驱动采样）。
+        with_broker_stats_manager(|m| {
+            m.inc_group_get_nums("E208G", "E208T", 5);
+            m.sampling_tick_all_for_test();
+        });
+
+        let resp = handle_get_consume_stats(&ctx, &store, "broker-a",
+            &consume_stats_req2(Some("E208G"), Some("E208T"), 506));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 506);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        let ts0 = store.get_message_store_timestamp("E208T", 0, 0);
+        assert!(ts0 > 1_700_000_000_000, "ts0={}", ts0);
+        // 裸 ConsumeStats：consumeTps 0.5（tpsGroupGetNums 累加形）+ 单队列条目。
+        assert_eq!(
+            wire,
+            format!(
+                "{{\"consumeTps\":0.5,\"offsetTable\":{{{{\"brokerName\":\"broker-a\",\"queueId\":0,\"topic\":\"E208T\"}}:{{\"brokerOffset\":2,\"consumerOffset\":1,\"lastTimestamp\":{}}}}}}}",
+                ts0
+            )
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

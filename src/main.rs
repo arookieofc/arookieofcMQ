@@ -20,8 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arookieofcMQ::broker::admin_processor::{
-    handle_get_broker_consume_stats, handle_get_consumer_connection_list,
-    handle_get_consumer_status, handle_query_consume_queue, handle_reset_offset,
+    handle_get_broker_consume_stats, handle_get_consume_stats,
+    handle_get_consumer_connection_list, handle_get_consumer_status,
+    handle_get_producer_connection_list, handle_query_consume_queue, handle_reset_offset,
     handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
@@ -297,6 +298,26 @@ fn main() {
             RequestCode::GetConsumerConnectionList,
             Arc::new(move |req| handle_get_consumer_connection_list(&cc322, req)),
         );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :184-185 行）204 →
+        // getProducerConnectionList：组表 null 判（缺 → SYSTEM_ERROR）→
+        // 逐通道 Connection encode 成 body。状态源取 client_ctx
+        //（producerManager 活实例），无存储依赖。
+        let cc204 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::GetProducerConnectionList,
+            Arc::new(move |req| handle_get_producer_connection_list(&cc204, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :188-189 行）208 →
+        // getConsumeStats：ConsumeStats 循环外建（跨 topic 累加）+ isBlank
+        // topic 选择 + 逐读队列 OffsetWrapper + tpsGroupGetNums，裸
+        // ConsumeStats encode 成 body。状态源取 client_ctx（位点/订阅/topic
+        // 配置/统计活实例），存储注入同 317。
+        let st208 = ctx.message_store.clone();
+        let cc208 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::GetConsumeStats,
+            Arc::new(move |req| handle_get_consume_stats(&cc208, &st208, "broker-a", req)),
+        );
     }
     let br = broker.clone();
     std::thread::spawn(move || br.run());
@@ -554,7 +575,7 @@ fn main() {
     // broker 侧回查链（Java: BrokerController.getProducerManager /
     // getTransactionalMessageService，通道以 client 回查地址注册）
     let demo_pm = Arc::new(arookieofcMQ::broker::client_manager::ProducerManager::new());
-    demo_pm.register_producer("PID_TXN", &client_39_addr);
+    demo_pm.register_producer("PID_TXN", &client_39_addr, None, 0);
     let demo_svc = Arc::new(
         arookieofcMQ::store::transaction::TransactionalMessageService::new(
             ctx.message_store.clone(),

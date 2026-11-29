@@ -432,7 +432,7 @@ mod tests {
         store: &Arc<DefaultMessageStore>,
     ) -> TransactionalMessageCheckListener<Arc<FakeSender>> {
         let pm = Arc::new(ProducerManager::new());
-        pm.register_producer("PID_TXN", "127.0.0.1:19999");
+        pm.register_producer("PID_TXN", "127.0.0.1:19999", None, 0);
         let svc = Arc::new(TransactionalMessageService::new(store.clone(), "broker-a"));
         let b2c = Broker2Client::with_sender(sender);
         TransactionalMessageCheckListener::with_sender(pm, svc, b2c)
