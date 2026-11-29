@@ -120,6 +120,22 @@
 //!   包装 `{"offsetTable":{"1":100,...}}`，级别键升序）→ 非空 `setBody` +
 //!   `SUCCESS + remark null`（:980-1007 行）；空 → `SYSTEM_ERROR +
 //!   "No delay offset in this broker"`（:985-990 行）。
+//! - code 300 → `queryTopicConsumeByWho`（`AdminBrokerProcessor.java:200-201
+//!   行 case` + `:1028-1047 行`，4.9.2 tag）：header 解码（单 `topic`
+//!   @CFNotNull；Err → SYSTEM_ERROR 直落）→ 订阅表组集
+//!   `queryTopicConsumeByWho`（:1036 行）∪ 位点表组集 `whichGroupByTopic`
+//!   （:1038 行；:1039-1041 行 non-empty addAll）→ `GroupList.encode()`
+//!   成 body（`{"groupList":[…]}`，HashSet 排序写出 —— OUR DEVIATION）+
+//!   `SUCCESS + remark null`（:1048-1050 行）；无其余失败分支。
+//! - code 303 → `queryConsumeTimeSpan`（`AdminBrokerProcessor.java:204-205
+//!   行 case` + `:1068-1123 行`，4.9.2 tag）：header 解码（topic+group 双
+//!   @CFNotNull）→ `selectTopicConfig` null → `TOPIC_NOT_EXIST + remark
+//!   "topic[%s] not exist"`（:1078-1082 行）→ 逐**写**队列（:1085 行
+//!   writeQueueNums 界，与 208 读队列界差异）`QueueTimeSpan`（min/max/
+//!   consume/delay 四 long + `get*Str` 三派生键恒写，`yyyy-MM-dd#HH:mm:ss:SSS`
+//!   格式 —— 偏差：UTC 替 Java 本地时区）→
+//!   `QueryConsumeTimeSpanBody.encode()` 成 body + `SUCCESS + remark null`
+//!   （:1125-1127 行）。
 //!
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
@@ -584,6 +600,90 @@ pub struct TransportConsumeStatsList {
     pub total_diff: i64,
 }
 
+/// Java: `org.apache.rocketmq.common.protocol.body.QueueTimeSpan`
+///（`QueueTimeSpan.java` 全文：四 `long` 原始字段（`minTimeStamp`/
+/// `maxTimeStamp`/`consumeTimeStamp`/`delayTime` 初值 0）+ `MessageQueue`
+/// + 三个派生 `get*TimeStampStr` getter —— fastjson 把 getter 一并当
+/// 属性序列化，故线字节含 `*Str` 三键）。
+#[derive(Debug, Clone, Default)]
+pub struct TransportQueueTimeSpan {
+    /// Java: `messageQueue`
+    pub message_queue: Option<TransportMessageQueue>,
+    /// Java: `minTimeStamp`（初值 0）
+    pub min_time_stamp: i64,
+    /// Java: `maxTimeStamp`（初值 0）
+    pub max_time_stamp: i64,
+    /// Java: `consumeTimeStamp`（初值 0）
+    pub consume_time_stamp: i64,
+    /// Java: `delayTime`（初值 0）
+    pub delay_time: i64,
+}
+
+impl TransportQueueTimeSpan {
+    /// Java: `getMinTimeStampStr()` —— `UtilAll.formatDate(new Date(minTimeStamp),
+    /// YYYY_MM_DD_HH_MM_SS_SSS)`。
+    pub fn min_time_stamp_str(&self) -> String {
+        format_yyyy_mm_dd_hash_hh_mm_ss_sss(self.min_time_stamp)
+    }
+
+    /// Java: `getMaxTimeStampStr()`。
+    pub fn max_time_stamp_str(&self) -> String {
+        format_yyyy_mm_dd_hash_hh_mm_ss_sss(self.max_time_stamp)
+    }
+
+    /// Java: `getConsumeTimeStampStr()`。
+    pub fn consume_time_stamp_str(&self) -> String {
+        format_yyyy_mm_dd_hash_hh_mm_ss_sss(self.consume_time_stamp)
+    }
+}
+
+/// Java: `org.apache.rocketmq.common.protocol.body.QueryConsumeTimeSpanBody`
+///（`QueryConsumeTimeSpanBody.java` 全文：`List<QueueTimeSpan>
+/// consumeTimeSpanSet` + getter/setter，extends RemotingSerializable）。
+#[derive(Debug, Clone, Default)]
+pub struct TransportQueryConsumeTimeSpanBody {
+    /// Java: `consumeTimeSpanSet`（字段初始化器 `new ArrayList<>()`）
+    pub consume_time_span_set: Vec<TransportQueueTimeSpan>,
+}
+
+/// Java: `UtilAll.YYYY_MM_DD_HH_MM_SS_SSS = "yyyy-MM-dd#HH:mm:ss:SSS"`
+///（`UtilAll.java:51` 行，`SimpleDateFormat` 语义）—— `#` 分隔、毫秒段
+/// `:SSS`。偏差：Java `SimpleDateFormat` 用 broker 本地时区，本机 std-only
+/// 取 UTC（同 `time_millis_to_human_string_2` 的偏差注记，processor.rs 惯例）；
+/// `div_euclid/rem_euclid` 负毫秒（pre-epoch）仍产出正确日期。
+fn format_yyyy_mm_dd_hash_hh_mm_ss_sss(millis: i64) -> String {
+    let secs = millis.div_euclid(1000);
+    let ms = millis.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02}#{:02}:{:02}:{:02}:{:03}",
+        y,
+        m,
+        d,
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60,
+        ms
+    )
+}
+
+/// 儒略日数 → (年, 月, 日)（Howard Hinnant civil_from_days 算法）。
+/// 跨层独立本地副本（315 波约定：与 processor.rs/message.rs 的私有副本同形）。
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 /// Java: `MapSerializer.java:227-238`（fastjson 1.2.83）—— 非字符串 bean 键走
 /// `serializer.write(entryKey)`，输出**裸 JSON 对象字面量**（键名无引号包裹，
 /// 非严格 JSON；fastjson 宽容解析）。bean 内字段按 fastjson ASCII 字母序，
@@ -661,6 +761,67 @@ fn encode_consume_stats_list(list: &TransportConsumeStatsList) -> Vec<u8> {
         list.total_diff
     )
     .into_bytes()
+}
+
+/// Java: `QueueTimeSpan.encode()` 线形 —— fastjson 把 bean 的 getter 一并当
+/// 属性序列化，5 字段 + 3 个 `get*TimeStampStr` 派生键，字母序
+/// `consumeTimeStamp/consumeTimeStampStr/delayTime/maxTimeStamp/maxTimeStampStr/
+/// messageQueue/minTimeStamp/minTimeStampStr`；四 `long` 原始类型恒写（含 0）。
+/// `messageQueue` 内 bean 字母序 `brokerName/queueId/topic`（标准带引号键形，
+/// 非 MapSerializer 裸键——它是 bean 属性非 map 键）。
+fn encode_queue_time_span(ts: &TransportQueueTimeSpan) -> String {
+    let mq = ts.message_queue.as_ref();
+    let mq_wire = match mq {
+        Some(m) => format!(
+            "{{\"brokerName\":\"{}\",\"queueId\":{},\"topic\":\"{}\"}}",
+            json_escape(&m.broker_name),
+            m.queue_id,
+            json_escape(&m.topic)
+        ),
+        // Java 侧字段未赋值时 fastjson 对 null 引用写 `"messageQueue":null`。
+        None => "null".to_string(),
+    };
+    format!(
+        concat!(
+            "{{\"consumeTimeStamp\":{},\"consumeTimeStampStr\":\"{}\",",
+            "\"delayTime\":{},\"maxTimeStamp\":{},\"maxTimeStampStr\":\"{}\",",
+            "\"messageQueue\":{},\"minTimeStamp\":{},\"minTimeStampStr\":\"{}\"}}"
+        ),
+        ts.consume_time_stamp,
+        json_escape(&ts.consume_time_stamp_str()),
+        ts.delay_time,
+        ts.max_time_stamp,
+        json_escape(&ts.max_time_stamp_str()),
+        mq_wire,
+        ts.min_time_stamp,
+        json_escape(&ts.min_time_stamp_str()),
+    )
+}
+
+/// Java: `QueryConsumeTimeSpanBody.encode()` 线形 —— 字段字母序
+/// `consumeTimeSpanSet`，列表逐项 [`encode_queue_time_span`]。
+fn encode_query_consume_time_span_body(body: &TransportQueryConsumeTimeSpanBody) -> Vec<u8> {
+    let items = body
+        .consume_time_span_set
+        .iter()
+        .map(encode_queue_time_span)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"consumeTimeSpanSet\":[{}]}}", items).into_bytes()
+}
+
+/// Java: `GroupList.encode()` 线形 —— 字段字母序 `groupList`，
+/// `HashSet<String>` 元素 fastjson ASCII 序（Java HashSet 无序，排序收口
+/// 保证确定性 —— OUR DEVIATION，同 323 波 tps 排序约定；单元素/单组常态无差）。
+fn encode_group_list_body(groups: &std::collections::HashSet<String>) -> Vec<u8> {
+    let mut sorted: Vec<&String> = groups.iter().collect();
+    sorted.sort();
+    let items = sorted
+        .iter()
+        .map(|g| format!("\"{}\"", json_escape(g)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"groupList\":[{}]}}", items).into_bytes()
 }
 
 /// Java: `fetchAllConsumeStatsInBroker`
@@ -1551,6 +1712,137 @@ pub fn handle_get_all_delay_offset(
         resp.remark = Some("No delay offset in this broker".to_string());
         resp
     }
+}
+
+/// Java: `queryTopicConsumeByWho`
+///（`AdminBrokerProcessor.java:1028-1047`，4.9.2 tag；分发 `:200-201 行` case）。
+/// 无失败分支除 header 解码：订阅表组集 + 位点表组集合并，`GroupList.encode()`
+/// 成 body（编码器见 [`encode_group_list_body`]）。
+pub fn handle_query_topic_consume_by_who(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1031-1034 行 header 解码（Err → SYSTEM_ERROR 直落，315/317 惯例）。
+    let header =
+        match crate::common::protocol_header::QueryTopicConsumeByWhoRequestHeader::from_ext_fields(
+            request,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some(e);
+                return resp;
+            }
+        };
+    // Java :1036 行 ConsumerManager#queryTopicConsumeByWho（订阅表命中组集）。
+    let mut groups = ctx.consumer_manager.query_topic_consume_by_who(&header.topic);
+    // Java :1038 行 whichGroupByTopic（位点表命中组集）；:1039-1041 行
+    // non-null + non-empty → addAll（Rust 侧空集 all 或跳过，同形）。
+    let group_in_offset = ctx
+        .consumer_offset_manager
+        .which_group_by_topic(&header.topic);
+    if !group_in_offset.is_empty() {
+        groups.extend(group_in_offset);
+    }
+    // Java :1043-1046 行 GroupList + encode + setBody；
+    // :1048-1050 行 SUCCESS + setRemark(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.body = Some(encode_group_list_body(&groups));
+    resp.remark = None;
+    resp
+}
+
+/// Java: `queryConsumeTimeSpan`
+///（`AdminBrokerProcessor.java:1068-1123`，4.9.2 tag；分发 `:204-205 行` case）。
+/// 队列循环界是 **writeQueueNums**（与 208 的 readQueueNums 不同，注释钉死）；
+/// `delayTime` 仅 `consumerOffset < maxBrokerOffset` 时写（其余恒 0 原始字段
+/// 恒写）；`nextTime` 为 -1（空 store）时 `delayTime = now + 1`（Java 忠实
+/// 回绕面，保留不箝位）。
+pub fn handle_query_consume_time_span(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    broker_name: &str,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1070-1073 行 header 解码（topic/group 双 @CFNotNull）。
+    let header =
+        match crate::common::protocol_header::QueryConsumeTimeSpanRequestHeader::from_ext_fields(
+            request,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some(e);
+                return resp;
+            }
+        };
+    let topic = &header.topic;
+    // Java :1075-1077 行 selectTopicConfig；:1078-1082 行 null →
+    // TOPIC_NOT_EXIST + remark `"topic[%s] not exist"` 直返。
+    let Some(topic_config) = ctx.topic_config_manager.select_topic_config(topic) else {
+        let mut resp =
+            RemotingCommand::create_response(ResponseCode::TopicNotExist, request.opaque);
+        resp.remark = Some(format!("topic[{}] not exist", topic));
+        return resp;
+    };
+    // Java :1084 行 List<QueueTimeSpan> timeSpanSet。
+    let mut time_span_set: Vec<TransportQueueTimeSpan> = Vec::new();
+    // Java :1085 行 for (int i = 0; i < topicConfig.getWriteQueueNums(); i++)
+    // —— **写**队列界（208 用读队列，差异点）。
+    for i in 0..topic_config.write_queue_nums {
+        let mut time_span = TransportQueueTimeSpan::default();
+        // Java :1086-1092 行 MessageQueue(topic, brokerName, i) + setMessageQueue。
+        time_span.message_queue = Some(TransportMessageQueue {
+            topic: topic.clone(),
+            broker_name: broker_name.to_string(),
+            queue_id: i,
+        });
+        // Java :1094-1095 行 minTime = getEarliestMessageTime(topic, i)。
+        time_span.min_time_stamp = store.get_earliest_message_time(topic, i);
+        // Java :1097-1099 行 max = getMaxOffsetInQueue；maxTime =
+        // getMessageStoreTimeStamp(topic, i, max - 1)。
+        let max = store.get_max_offset_in_queue(topic, i);
+        let max_time = store.get_message_store_timestamp(topic, i, max - 1);
+        time_span.max_time_stamp = max_time;
+        // Java :1101-1109 行 consumerOffset = queryOffset(group, topic, i)；
+        // > 0 → consumeTime = getMessageStoreTimeStamp(…, consumerOffset - 1)；
+        // 否则 consumeTime = minTime（缺失位点 -1 落 else 分支）。
+        let consumer_offset = ctx
+            .consumer_offset_manager
+            .query_offset(&header.group, topic, i);
+        let consume_time = if consumer_offset > 0 {
+            store.get_message_store_timestamp(topic, i, consumer_offset - 1)
+        } else {
+            time_span.min_time_stamp
+        };
+        time_span.consume_time_stamp = consume_time;
+        // Java :1111-1117 行 maxBrokerOffset 二次查询；consumerOffset <
+        // maxBrokerOffset → delayTime = now - getMessageStoreTimeStamp(…,
+        // consumerOffset)（nextTime 可能 -1 → now+1，Java 忠实形态）。
+        let max_broker_offset = store.get_max_offset_in_queue(topic, i);
+        if consumer_offset < max_broker_offset {
+            let next_time = store.get_message_store_timestamp(topic, i, consumer_offset);
+            time_span.delay_time =
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0)
+                    .wrapping_sub(next_time);
+        }
+        // Java :1118 行 timeSpanSet.add(timeSpan)。
+        time_span_set.push(time_span);
+    }
+    // Java :1120-1122 行 QueryConsumeTimeSpanBody + encode + setBody；
+    // :1125-1127 行 SUCCESS + setRemark(null)。
+    let body = TransportQueryConsumeTimeSpanBody {
+        consume_time_span_set: time_span_set,
+    };
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.body = Some(encode_query_consume_time_span_body(&body));
+    resp.remark = None;
+    resp
 }
 
 #[cfg(test)]
@@ -3176,6 +3468,211 @@ mod tests {
             assert_eq!(svc.delay_offset_for_test(1), Some(100));
             assert_eq!(svc.delay_offset_for_test(3), None);
         }
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // --- 300 queryTopicConsumeByWho（AdminBrokerProcessor.java:1028-1047 行） ---
+
+    /// 300 请求构造：topic 单字段。
+    fn who_request(topic: Option<&str>, opaque: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::QueryTopicConsumeByWho);
+        if let Some(t) = topic {
+            req.set_ext_field("topic", t);
+        }
+        req.opaque = opaque;
+        req
+    }
+
+    /// Java :1031-1034 行 header 解码缺 topic → decode Err → SYSTEM_ERROR
+    /// 直落（remark `"topic is null"`）。
+    #[test]
+    fn who_header_decode_error_system_error() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let resp = handle_query_topic_consume_by_who(&ctx, &who_request(None, 605));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 605);
+        assert_eq!(resp.remark.as_deref(), Some("topic is null"));
+        assert!(resp.body.is_none());
+    }
+
+    /// Java :1036-1041 行组集合并：仅订阅表命中 / 仅位点表命中 / 双侧命中
+    /// 去重 → `{"groupList":[…]}`（排序写出）。
+    #[test]
+    fn who_group_union_from_subs_and_offsets() {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        // 仅订阅表：SubOnlyG 订阅 WhoT。
+        let mut subs = std::collections::HashMap::new();
+        subs.insert("WhoT".to_string(), ("TagA".to_string(), 1i64));
+        ctx.consumer_manager
+            .register_consumer_with_subscription("SubOnlyG", "cid-1", "",
+                None, 0, None, None, None, &subs);
+        // 仅位点表：OffOnlyG 提交过 WhoT 位点。
+        ctx.consumer_offset_manager.commit_offset("", "OffOnlyG", "WhoT", 0, 1);
+        // 双侧命中：BothG 订阅 + 提交（去重后单条）。
+        ctx.consumer_manager
+            .register_consumer_with_subscription("BothG", "cid-2", "",
+                None, 0, None, None, None, &subs);
+        ctx.consumer_offset_manager.commit_offset("", "BothG", "WhoT", 0, 2);
+
+        let resp = handle_query_topic_consume_by_who(&ctx, &who_request(Some("WhoT"), 606));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.remark.is_none(), "命中 remark null");
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(wire, "{\"groupList\":[\"BothG\",\"OffOnlyG\",\"SubOnlyG\"]}");
+
+        // 无任何命中（topic 无订阅无位点）→ 空列表 `[]`（317 波裸键线形先例）。
+        let resp_none = handle_query_topic_consume_by_who(&ctx, &who_request(Some("NoWho"), 607));
+        assert_eq!(resp_none.code, RC::Success as i32);
+        let wire_none = String::from_utf8(resp_none.body.unwrap()).unwrap();
+        assert_eq!(wire_none, "{\"groupList\":[]}");
+    }
+
+    // --- 303 queryConsumeTimeSpan（AdminBrokerProcessor.java:1068-1123 行） ---
+
+    /// 303 请求构造：topic + group 双字段。
+    fn span_request(topic: Option<&str>, group: Option<&str>, opaque: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::QueryConsumeTimeSpan);
+        if let Some(t) = topic {
+            req.set_ext_field("topic", t);
+        }
+        if let Some(g) = group {
+            req.set_ext_field("group", g);
+        }
+        req.opaque = opaque;
+        req
+    }
+
+    /// 装配 303 依赖：全新 ClientManageContext + 临时 store（同 321 fixture）。
+    fn span_deps(
+        tag: &str,
+    ) -> (
+        crate::broker::client_manager::ClientManageContext,
+        crate::store::default_message_store::DefaultMessageStore,
+        std::path::PathBuf,
+    ) {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin325_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        (ctx, store, dir)
+    }
+
+    /// Java :1070-1073 行 header 解码（双 @CFNotNull）缺 topic/group →
+    /// SYSTEM_ERROR 直落。
+    #[test]
+    fn span_header_decode_error_system_error() {
+        let (ctx, store, dir) = span_deps("hdr");
+        let resp = handle_query_consume_time_span(&ctx, &store, "broker-a", &span_request(None, Some("G"), 608));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("topic is null"));
+        let resp2 = handle_query_consume_time_span(&ctx, &store, "broker-a",
+            &span_request(Some("T"), None, 609));
+        assert_eq!(resp2.code, RC::SystemError as i32);
+        assert_eq!(resp2.remark.as_deref(), Some("group is null"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1075-1082 行 selectTopicConfig null → TOPIC_NOT_EXIST +
+    /// remark `"topic[%s] not exist"` 直返，无 body。
+    #[test]
+    fn span_topic_not_exist() {
+        let (ctx, store, dir) = span_deps("notopic");
+        let resp = handle_query_consume_time_span(&ctx, &store, "broker-a",
+            &span_request(Some("NoT"), Some("G"), 610));
+        assert_eq!(resp.code, RC::TopicNotExist as i32);
+        assert_eq!(resp.opaque, 610);
+        assert_eq!(resp.remark.as_deref(), Some("topic[NoT] not exist"));
+        assert!(resp.body.is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 快乐路径：写队列 2 + 落盘消息 + 组位点 1 → 逐写队列 QueueTimeSpan
+    /// 线形核验（8 键字母序、messageQueue 内字母序、*Str `#` 格式、
+    /// delayTime ≥ 0 有消息面）。
+    #[test]
+    fn span_happy_path_wire_and_values() {
+        let (ctx, store, dir) = span_deps("happy");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("SpanT");
+        cfg.write_queue_nums = 2;
+        cfg.read_queue_nums = 2;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        // 仅 queue0 落盘 2 条 → queue1 min/max 时间戳 -1（空队列面）。
+        put_one_message(&store, "SpanT", 0, b"span-0");
+        put_one_message(&store, "SpanT", 0, b"span-1");
+        // 组位点：queue0 = 1（消费 1 条）。
+        ctx.consumer_offset_manager.commit_offset("", "SpanG", "SpanT", 0, 1);
+
+        let resp = handle_query_consume_time_span(&ctx, &store, "broker-a",
+            &span_request(Some("SpanT"), Some("SpanG"), 611));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.remark.is_none(), "命中 remark null");
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        // 写队列界 2 → 两个 QueueTimeSpan 项。
+        assert_eq!(wire.matches("\"consumeTimeStamp\":").count(), 2, "wire={}", wire);
+        // queue0 项：messageQueue 字母序 + min/max/consume 恒写 + *Str 格式。
+        let q0 = wire
+            .split("},{")
+            .find(|s| s.contains("\"queueId\":0"))
+            .expect("queue0 项");
+        assert!(q0.contains("{\"brokerName\":\"broker-a\",\"queueId\":0,\"topic\":\"SpanT\"}"), "wire={}", wire);
+        assert!(q0.contains("\"minTimeStamp\":"), "wire={}", wire);
+        // max=2 → maxTime = offset1 时间戳（真实毫秒，非 -1）；Str 同源年份 2xxx。
+        assert!(!q0.contains("\"maxTimeStamp\":-1"), "max=2 → 真实时间戳: wire={}", wire);
+        assert!(q0.contains("\"maxTimeStampStr\":\"20"), "wire={}", wire);
+        assert!(q0.contains("\"consumeTimeStamp\":"), "wire={}", wire);
+        // *Str 派生键存在且 `#` 分隔（yyyy-MM-dd#HH:mm:ss:SSS）。
+        let str_keys = q0.matches("Str\":\"").count();
+        assert_eq!(str_keys, 3, "三个 *Str 键: wire={}", wire);
+        assert!(q0.contains("Str\":\"2"), "pre-epoch/正日期都含 `#`: wire={}", wire);
+        // queue1（空队列）：min/max 时间戳 -1 → Str 为负日期（pre-epoch，
+        // div_euclid 产出 1969 日期形态）。
+        let q1 = wire
+            .split("},{")
+            .find(|s| s.contains("\"queueId\":1"))
+            .expect("queue1 项");
+        assert!(q1.contains("\"minTimeStamp\":-1"), "wire={}", wire);
+        assert!(q1.contains("\"maxTimeStamp\":-1"), "wire={}", wire);
+        assert!(q1.contains("Str\":\"1969-"), "负毫秒 pre-epoch 日期: wire={}", wire);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1101-1117 行位点分支面：无位点（-1）→ consumeTime = minTime；
+    /// delayTime 仅 consumerOffset < maxBrokerOffset 时写（非负守卫面）。
+    #[test]
+    fn span_offset_branches() {
+        let (ctx, store, dir) = span_deps("br");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("BrT");
+        cfg.write_queue_nums = 1;
+        cfg.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        put_one_message(&store, "BrT", 0, b"br-0");
+
+        // 无位点：queryOffset -1 → consumeTime = minTime 分支；0 < max=1 →
+        // delayTime 写入（nextTime = queue0 offset0 时间戳 > 0 → delay ≥ 0）。
+        let resp = handle_query_consume_time_span(&ctx, &store, "broker-a",
+            &span_request(Some("BrT"), Some("NoOffG"), 612));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert!(wire.contains("\"consumeTimeStampStr\""), "wire={}", wire);
+
+        // 有位点 1：consumeTime = getMessageStoreTimeStamp(…, 0)；1 = max →
+        // 不写 delayTime（恒 0）。
+        ctx.consumer_offset_manager.commit_offset("", "OffG", "BrT", 0, 1);
+        let resp2 = handle_query_consume_time_span(&ctx, &store, "broker-a",
+            &span_request(Some("BrT"), Some("OffG"), 613));
+        let wire2 = String::from_utf8(resp2.body.unwrap()).unwrap();
+        assert!(wire2.contains("\"delayTime\":0,"), "offset==max → delayTime 恒 0: wire={}", wire2);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

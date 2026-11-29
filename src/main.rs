@@ -22,8 +22,8 @@ use std::time::Duration;
 use arookieofcMQ::broker::admin_processor::{
     handle_get_all_consumer_offset, handle_get_all_delay_offset, handle_get_broker_consume_stats,
     handle_get_consume_stats, handle_get_consumer_connection_list, handle_get_consumer_status,
-    handle_get_producer_connection_list, handle_query_consume_queue, handle_reset_offset,
-    handle_view_broker_stats_data,
+    handle_get_producer_connection_list, handle_query_consume_queue, handle_query_consume_time_span,
+    handle_query_topic_consume_by_who, handle_reset_offset, handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::client_manager::{
@@ -332,6 +332,23 @@ fn main() {
         broker.register_processor(
             RequestCode::GetAllDelayOffset,
             Arc::new(move |req| handle_get_all_delay_offset(&st45, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :200-205 行）300/303 →
+        // queryTopicConsumeByWho / queryConsumeTimeSpan：300 订阅表 ∪ 位点表
+        // 组集 → GroupList body；303 逐写队列 QueueTimeSpan（TOPIC_NOT_EXIST
+        // 分支）。状态源 client_ctx（订阅/位点/topic 配置活实例）+ 存储注入。
+        let cc300 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::QueryTopicConsumeByWho,
+            Arc::new(move |req| handle_query_topic_consume_by_who(&cc300, req)),
+        );
+        let st303 = ctx.message_store.clone();
+        let cc303 = client_ctx.clone();
+        broker.register_processor(
+            RequestCode::QueryConsumeTimeSpan,
+            Arc::new(move |req| {
+                handle_query_consume_time_span(&cc303, &st303, "broker-a", req)
+            }),
         );
     }
     let br = broker.clone();
