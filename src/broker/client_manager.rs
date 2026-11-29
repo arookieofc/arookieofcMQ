@@ -240,6 +240,35 @@ impl ConsumerManager {
         r1 || r2
     }
 
+    /// Java: `ConsumerManager#findChannel(consumerGroup, clientId)`
+    ///（`ConsumerManager.java:47-53`：consumerTable.get(group) → null 返回 null
+    /// → `consumerGroupInfo.findChannel(clientId)`；`ConsumerGroupInfo.java:55-63`
+    /// 遍历 channelInfoTable 按 clientId 匹配）→ `callConsumer`（AdminBrokerProcessor
+    /// :1458 行）反向调用前的通道寻址。
+    /// 返回 (回连地址, version)：version 取 channel 表项（心跳协议头透传）；
+    /// 地址取 `channel_addrs`（OUR DEVIATION 地址表，缺失记 `""` —— Java 侧
+    /// channel 对象本就恒在，std-only 以空串承"无已知地址"，调用方发包即失败）。
+    /// 组或通道缺失 → `None`（Java null 对位）。
+    pub fn find_channel(&self, group: &str, client_id: &str) -> Option<(String, i32)> {
+        let version = {
+            let table = self.consumer_table.lock().unwrap();
+            let info = table.get(group)?;
+            info.channel_info_table
+                .lock()
+                .unwrap()
+                .get(client_id)
+                .map(|c| c.version)?
+        };
+        let addr = self
+            .channel_addrs
+            .lock()
+            .unwrap()
+            .get(client_id)
+            .cloned()
+            .unwrap_or_default();
+        Some((addr, version))
+    }
+
     /// changed-notify 下发快照：组内成员 (clientId, channelAddr?)。
     /// Java: `ConsumerGroupInfo#getAllChannel`（notify 逐 channel 下发目标）。
     /// 地址缺失（无 `clientAddr` 心跳）时 `None`，调用方跳过该成员。
