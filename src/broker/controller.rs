@@ -67,13 +67,14 @@ use crate::namesrv::route::RegisterBrokerResult;
 // RebalanceLockManager —— 对齐 client/rebalance/RebalanceLockManager.java 全文件
 // ---------------------------------------------------------------------------
 
-/// Java: `RebalanceLockManager.java:28-30`
+/// Java: `RebalanceLockManager.java:32-33`
 /// `REBALANCE_LOCK_MAX_LIVE_TIME = 60000`（`rocketmq.broker.rebalance.lockMaxLiveTime`
 /// 系统属性覆盖；std-only 无系统属性源，取常量，见 deviations）。
 pub const REBALANCE_LOCK_MAX_LIVE_TIME_MILLIS: i64 = 60_000;
 
 /// Java: `LockEntry`（`clientId` + `lastUpdateTimestamp`；
-/// `isLocked(clientId)` = 归属一致；`isExpired()` = 超过 maxLiveTime）。
+/// `isLocked(clientId)` = 归属一致 **且未过期**（RebalanceLockManager.java:254-257
+/// 行 `eq && !isExpired()`）；`isExpired()` = 超过 maxLiveTime）。
 #[derive(Debug, Clone)]
 struct LockEntry {
     client_id: String,
@@ -81,8 +82,11 @@ struct LockEntry {
 }
 
 impl LockEntry {
-    fn is_locked(&self, client_id: &str) -> bool {
-        self.client_id == client_id
+    /// Java: `isLocked(clientId)`（:254-257 行）—— 归属一致 && 未过期。
+    /// 41/42 波保真修正：此前缺 `!isExpired` 与 Java 不齐（过期同归属在
+    /// manager `is_locked`/`try_lock` 的持有快路径上误判 true）。
+    fn is_locked(&self, client_id: &str, now_millis: i64) -> bool {
+        self.client_id == client_id && !self.is_expired(now_millis)
     }
 
     fn is_expired(&self, now_millis: i64) -> bool {
@@ -99,7 +103,7 @@ pub struct RebalanceLockManager {
 }
 
 impl RebalanceLockManager {
-    /// 空锁表构造（Java: 字段初始化器 new，22-25 行）。
+    /// 空锁表构造（Java: 字段初始化器 new，35-36 行 mqLockTable）。
     pub fn new() -> Self {
         Self::default()
     }
@@ -115,7 +119,7 @@ impl RebalanceLockManager {
             client_id: client_id.to_string(),
             last_update_millis: now,
         });
-        if entry.is_locked(client_id) {
+        if entry.is_locked(client_id, now) {
             entry.last_update_millis = now;
             return true;
         }
@@ -133,7 +137,7 @@ impl RebalanceLockManager {
         let mut table = self.table.lock().unwrap();
         let key = (group.to_string(), mq.clone());
         if let Some(entry) = table.get_mut(&key) {
-            if entry.is_locked(client_id) {
+            if entry.is_locked(client_id, now) {
                 entry.last_update_millis = now;
                 return true;
             }
@@ -169,7 +173,7 @@ impl RebalanceLockManager {
                 client_id: client_id.to_string(),
                 last_update_millis: now,
             });
-            if entry.is_locked(client_id) {
+            if entry.is_locked(client_id, now) {
                 entry.last_update_millis = now;
                 locked.push(mq);
                 continue;
@@ -185,19 +189,49 @@ impl RebalanceLockManager {
         locked
     }
 
-    /// Java: `unlockBatch(group, mqs, clientId)` —— 仅摘除归属一致的条目。
+    /// Java: `unlockBatch(group, mqs, clientId)`（192-232 行）—— 仅摘除
+    /// 归属一致的条目。保真面（41/42 波修正）：Java 判定是
+    /// `lockEntry.getClientId().equals(clientId)`（:201 行）**纯归属相等，
+    /// 不查过期** —— 过期条目同样被摘除（对偶 254 行 isLocked 的
+    /// `&& !isExpired()` 只作用于 tryLock/isLocked 持有面）。此前复用
+    /// `is_locked` 会在补上过期判定后错摘语义，故此处独立判 clientId。
     pub fn unlock_batch(&self, group: &str, mqs: &[MessageQueue], client_id: &str) {
         let mut table = self.table.lock().unwrap();
         for mq in mqs {
             let key = (group.to_string(), mq.clone());
             let owned = table
                 .get(&key)
-                .map(|e| e.is_locked(client_id))
+                .map(|e| e.client_id == client_id)
                 .unwrap_or(false);
             if owned {
                 table.remove(&key);
             }
         }
+    }
+
+    /// 测试播种面（仅 cfg(test) 可见；wave-17 惯例"播种面 = 断言面"）：
+    /// 直插指定时间戳的表项，模拟过期条目 —— Java 无对应面。
+    #[cfg(test)]
+    pub fn test_only_seed(
+        &self,
+        group: &str,
+        mq: &MessageQueue,
+        client_id: &str,
+        last_update_millis: i64,
+    ) {
+        self.table.lock().unwrap().insert(
+            (group.to_string(), mq.clone()),
+            LockEntry {
+                client_id: client_id.to_string(),
+                last_update_millis,
+            },
+        );
+    }
+
+    /// 测试清点面（仅 cfg(test) 可见）：锁表是否为空（失败路径零副作用断言）。
+    #[cfg(test)]
+    pub fn test_only_is_empty(&self) -> bool {
+        self.table.lock().unwrap().is_empty()
     }
 }
 
@@ -1097,15 +1131,38 @@ mod tests {
         let _s = serial();
         let m = RebalanceLockManager::new();
         let q = mq("T", 0);
-        m.table.lock().unwrap().insert(
-            ("G".to_string(), q.clone()),
-            LockEntry {
-                client_id: "old".to_string(),
-                last_update_millis: now_millis() - REBALANCE_LOCK_MAX_LIVE_TIME_MILLIS - 1,
-            },
+        m.test_only_seed(
+            "G",
+            &q,
+            "old",
+            now_millis() - REBALANCE_LOCK_MAX_LIVE_TIME_MILLIS - 1,
         );
         assert!(m.try_lock("G", &q, "new"));
         assert!(m.is_locked("G", &q, "new"));
+    }
+
+    /// 41/42 保真面：unlockBatch 判定是纯归属相等（:201 行
+    /// `lockEntry.getClientId().equals(clientId)`），**不查过期** —— 过期
+    /// 条目同样被摘除（对偶 isLocked :254-257 行的 `&& !isExpired()` 只
+    /// 作用于持有面）。此对称点此前缺测。
+    #[test]
+    fn rebalance_unlock_batch_removes_expired_owned_entry() {
+        let _s = serial();
+        let m = RebalanceLockManager::new();
+        let q = mq("T", 3);
+        m.test_only_seed(
+            "G",
+            &q,
+            "stale",
+            now_millis() - REBALANCE_LOCK_MAX_LIVE_TIME_MILLIS - 1,
+        );
+        // 过期条目在持有面上不可 isLocked（:254-257 行 && !isExpired）。
+        assert!(!m.is_locked("G", &q, "stale"));
+        // 但 unlockBatch :201 行纯 clientId 相等 → 仍摘除。
+        m.unlock_batch("G", &[q.clone()], "stale");
+        assert!(m.test_only_is_empty(), "过期条目 unlockBatch 仍被摘除");
+        // 空槽他人可立即取。
+        assert!(m.try_lock("G", &q, "fresh"));
     }
 
     /// FilterServerManager（FilterServerManager.java:38-166）：注册/过期/缺口/拼命令。

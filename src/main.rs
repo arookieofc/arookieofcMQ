@@ -30,7 +30,8 @@ use arookieofcMQ::broker::admin_processor::{
     handle_get_system_topic_list_from_broker, handle_get_earliest_msg_storetime,
     handle_get_max_offset, handle_get_min_offset, handle_query_consume_queue,
     handle_query_consume_time_span, handle_query_correction_offset,
-    handle_query_topic_consume_by_who, handle_reset_offset, handle_search_offset_by_timestamp,
+    handle_query_topic_consume_by_who, handle_lock_batch_mq, handle_reset_offset,
+    handle_search_offset_by_timestamp, handle_unlock_batch_mq,
     handle_update_and_create_topic, handle_update_broker_config, handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
@@ -556,6 +557,20 @@ fn main() {
             Arc::new(move |req| {
                 handle_get_broker_runtime_info(&st28, &rt_cfg, req)
             }),
+        );
+        // Java: BrokerController.java:129 行字段 rebalanceLockManager =
+        // new RebalanceLockManager()（:1015 行 getter）—— 41/42
+        // lockBatchMQ/unlockBatchMQ 的后端；Rust 侧共享单例 Arc。
+        let rlm = Arc::new(arookieofcMQ::broker::controller::RebalanceLockManager::new());
+        let rlm41 = rlm.clone();
+        broker.register_processor(
+            RequestCode::LockBatchMq,
+            Arc::new(move |req| handle_lock_batch_mq(&rlm41, req)),
+        );
+        let rlm42 = rlm.clone();
+        broker.register_processor(
+            RequestCode::UnlockBatchMq,
+            Arc::new(move |req| handle_unlock_batch_mq(&rlm42, req)),
         );
     }
     let br = broker.clone();

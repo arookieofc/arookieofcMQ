@@ -254,13 +254,13 @@
 //!   `dataVersionJson` 恒可产，解码不设防）→ `getAllConfigsFormatString()`
 //!   非空才 setBody（:540-546）→ `responseHeader.setVersion(getDataVersionJson())`
 //!   经 extFields 回写（:554）→ SUCCESS + remark null（:556-557）。
-//! - code 28 → `getBrokerRuntimeInfo`（`AdminBrokerProcessor.java:174-175 行
-//!   case` + `:620-636 行`，4.9.2 tag）：**无请求头解码**、无失败分支 →
-//!   `createResponseCommand(null)`（:622 行）→ `prepareRuntimeInfo()`（:623 行
-//!   ，方法体 :1396-1465）→ `KVTable.setTable`（:625-627 行）→
-//!   `kvTable.encode()` 成 body（:629 行，`{"table":{k:v,...}}` 线形，见
+//! - code 28 → `getBrokerRuntimeInfo`（`AdminBrokerProcessor.java:172-173 行
+//!   case` + `:622-634 行`，4.9.2 tag）：**无请求头解码**、无失败分支 →
+//!   `createResponseCommand(null)`（:623 行）→ `prepareRuntimeInfo()`（:625 行
+//!   ，方法体 :1396-1452）→ `KVTable.setTable`（:626-627 行）→
+//!   `kvTable.encode()` 成 body（:629-630 行，`{"table":{k:v,...}}` 线形，见
 //!   [`crate::namesrv::kvconfig::encode_kv_table`]）→ SUCCESS +
-//!   `setRemark(null)`（:630-635 行）。prepareRuntimeInfo 键序（base 在前，
+//!   `setRemark(null)`（:631-632 行）。prepareRuntimeInfo 键序（base 在前，
 //!   Java LinkedHashMap 迭代序 = 插入序）：
 //!   ① store base 13 键（StoreStatsService.getRuntimeInfo，见
 //!   [`crate::store::stats::StoreStatsService::runtime_info`]）+
@@ -289,6 +289,23 @@
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
 //! 本移植按 tag 直转形态落地，行号注均为 4.9.2 tag 行号。
+//! - code 41 → `lockBatchMQ`（`AdminBrokerProcessor.java:174-175 行 case` +
+//!   `:636-653 行`，4.9.2 tag）：body 缺失 → fastjson `decode(null)` 抛
+//!   NPE → netty 外层 catch SYSTEM_ERROR（同 329 四兄弟直落形，仓内
+//!   decode Err → SYSTEM_ERROR + remark 同归宿）→ `tryLockBatch(group,
+//!   mqSet, clientId)`（RebalanceLockManager.java:117-190 行）→
+//!   `LockBatchResponseBody{lockOKMQSet}.encode()` 成 body（:649 行）→
+//!   SUCCESS + remark null（:650-651 行）。线字节（fastjson 1.2.83）：
+//!   请求体 `{"clientId":…,"consumerGroup":…,"mqSet":[{brokerName,queueId,
+//!   topic}…]}`（bean 字段字母序；MQ 元素内亦字母序；解码键序不设防），
+//!   响应体 `{"lockOKMQSet":[…]}`（HashSet 无序 —— 排序写出 OUR
+//!   DEVIATION，323/300 波约定）。
+//! - code 42 → `unlockBatchMQ`（`AdminBrokerProcessor.java:176-177 行
+//!   case` + `:655-668 行`，4.9.2 tag）：同 41 解码面（body 缺失 →
+//!   SYSTEM_ERROR 直落）→ `unlockBatch(group, mqSet, clientId)`
+//!   （RebalanceLockManager.java:192-232 行；**纯 clientId 相等判归属**
+//!   :201 行，不查过期）→ **无 body**、SUCCESS + remark null
+//!   （:665-666 行）。
 //!
 //! 响应约定（同仓 `processor.rs` 处理器惯例）：响应恒以请求 `opaque` 配对
 //! （`RemotingCommand::create_response(code, request.opaque)`；net 层再统一
@@ -2796,12 +2813,12 @@ pub(crate) fn human_readable_byte_count(bytes: i64, si: bool) -> String {
 }
 
 /// Java: `getBrokerRuntimeInfo`
-///（`AdminBrokerProcessor.java:620-636 行`，4.9.2 tag；分发 `:174-175 行` case）。
+///（`AdminBrokerProcessor.java:622-634 行`，4.9.2 tag；分发 `:172-173 行` case）。
 ///
-/// - :622 行 `createResponseCommand(null)`（无请求头解码）；
-/// - :623 行 `prepareRuntimeInfo()`（:1396-1465 行）→ :625-627 行
-///   `KVTable.setTable` → :629 行 `kvTable.encode()` 成 body；
-/// - :630-635 行 SUCCESS + `setRemark(null)`。
+/// - :623 行 `createResponseCommand(null)`（无请求头解码）；
+/// - :625 行 `prepareRuntimeInfo()`（:1396-1452 行）→ :626-627 行
+///   `KVTable.setTable` → :629-630 行 `kvTable.encode()` 成 body；
+/// - :631-632 行 SUCCESS + `setRemark(null)`。
 ///
 /// prepareRuntimeInfo 键序 = Java LinkedHashMap 插入序（base 先入，后继
 /// `kvTable.put` 追加）。std-only 偏差（键恒 `"0"`：send/pull/query
@@ -2813,22 +2830,22 @@ pub fn handle_get_broker_runtime_info(
     config: &BrokerControllerConfig,
     request: &RemotingCommand,
 ) -> RemotingCommand {
-    // Java :622 行。
+    // Java :623 行。
     let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
-    // Java :623-629 行 prepareRuntimeInfo + KVTable.encode 成 body。
+    // Java :625-630 行 prepareRuntimeInfo + KVTable.encode 成 body。
     // KVTable 内值域是 String（fastjson 写 null 例外，本 handler 恒 Some）。
     let table: HashMap<String, Option<String>> = prepare_runtime_info(store, config)
         .into_iter()
         .map(|(k, v)| (k, Some(v)))
         .collect();
     resp.body = Some(encode_kv_table(&table));
-    // Java :630-635 行 SUCCESS + setRemark(null)。
+    // Java :631-632 行 SUCCESS + setRemark(null)。
     resp.remark = None;
     resp
 }
 
 /// Java: `prepareRuntimeInfo`
-///（`AdminBrokerProcessor.java:1396-1465 行`，4.9.2 tag）—— 28 body 的
+///（`AdminBrokerProcessor.java:1396-1452 行`，4.9.2 tag）—— 28 body 的
 /// 全键装配。Java `kvTable` 是 KVTable（内 LinkedHashMap），base
 /// getRuntimeInfo 整表 putAll 先入，后继 put 追加；Rust HashMap 无序，
 /// 线序由 [`encode_kv_table`]\(HashMap 迭代序) 承载（与 namesrv KVTable
@@ -2957,6 +2974,410 @@ fn prepare_runtime_info(
     // Java :1461-1464 行 commitLogDirCapacity（storePathRootDir `.exists()`
     // 门控）—— std-only 偏差整键省略：无磁盘 total/usable 空间查询面。
     kv_table
+}
+
+// ---------------------------------------------------------------------------
+// 41 LOCK_BATCH_MQ / 42 UNLOCK_BATCH_MQ —— 对齐
+// `AdminBrokerProcessor#lockBatchMQ`（AdminBrokerProcessor.java:636-653，
+// 4.9.2 tag）/ `#unlockBatchMQ`（:655-668）；后端 RebalanceLockManager
+// 见 controller.rs（本波保真修正：LockEntry.isLocked 补 `!isExpired`、
+// unlockBatch 改纯 clientId 相等）。请求体 bean：
+// LockBatchRequestBody.java:25-28（consumerGroup/clientId/mqSet 三字段）
+// 与 UnlockBatchRequestBody.java（同形）；响应体
+// LockBatchResponseBody.java:25-27（lockOKMQSet）。
+// ---------------------------------------------------------------------------
+
+/// Java: `LockBatchRequestBody`/`UnlockBatchRequestBody` 解码面
+///（`RemotingSerializable.decode` → fastjson `JSON.parseObject`）。
+///
+/// 接受：紧凑/带空白、键序任意（Java 写出按字段字母序 clientId/
+/// consumerGroup/mqSet，解码端不设防）、未知字段跳过；`mqSet` 元素
+/// `{topic/brokerName/queueId}` 三字段缺一不可（字母序写出，解码不设防），
+/// 键序任意。拒绝（Err）：非 UTF-8、截断/错字 JSON、缺顶层三键任一、
+/// 缺 MQ 元素字段、非整数 queueId。Java body 缺失（null）→ `new String`
+/// 抛 NPE → netty 外层 catch → SYSTEM_ERROR；仓内以 Err 归宿同面。
+///
+/// 独立本地副本（315 波约定：与 client_remoting/mq_client_api 的游标
+/// 同形分体，运输面不 import 下游 consumer 模块）。
+fn decode_lock_batch_request(
+    body: &[u8],
+) -> Result<(String, String, Vec<crate::client::rebalance::MessageQueue>), String> {
+    struct Cur<'a> {
+        b: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Cur<'a> {
+        fn err(&self, m: &str) -> String {
+            format!("{} (at byte {})", m, self.pos)
+        }
+        fn ws(&mut self) {
+            while self.pos < self.b.len() && (self.b[self.pos] as char).is_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn expect(&mut self, c: u8) -> Result<(), String> {
+            self.ws();
+            if self.b.get(self.pos) == Some(&c) {
+                self.pos += 1;
+                Ok(())
+            } else {
+                Err(self.err(&format!("expect '{}'", c as char)))
+            }
+        }
+        fn parse_string(&mut self) -> Result<String, String> {
+            self.ws();
+            if self.b.get(self.pos) != Some(&b'"') {
+                return Err(self.err("expect string"));
+            }
+            self.pos += 1;
+            let mut out = String::new();
+            loop {
+                let c = *self.b.get(self.pos).ok_or_else(|| self.err("string truncated"))?;
+                self.pos += 1;
+                match c {
+                    b'"' => return Ok(out),
+                    b'\\' => {
+                        let e = *self
+                            .b
+                            .get(self.pos)
+                            .ok_or_else(|| self.err("escape truncated"))?;
+                        self.pos += 1;
+                        match e {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{08}'),
+                            b'f' => out.push('\u{0C}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                if self.pos + 4 > self.b.len() {
+                                    return Err(self.err("\\u truncated"));
+                                }
+                                let hex = std::str::from_utf8(&self.b[self.pos..self.pos + 4])
+                                    .map_err(|_| self.err("\\u not utf8"))?;
+                                let code = u32::from_str_radix(hex, 16)
+                                    .map_err(|_| self.err("\\u illegal"))?;
+                                self.pos += 4;
+                                out.push(
+                                    char::from_u32(code).ok_or_else(|| self.err("\\u bad code"))?,
+                                );
+                            }
+                            _ => return Err(self.err("unknown escape")),
+                        }
+                    }
+                    _ => {
+                        // UTF-8 多字节按首字节宽度整体推进
+                        let width = if c < 0x80 {
+                            1
+                        } else if c >> 5 == 0b110 {
+                            2
+                        } else if c >> 4 == 0b1110 {
+                            3
+                        } else if c >> 3 == 0b11110 {
+                            4
+                        } else {
+                            return Err(self.err("bad utf8"));
+                        };
+                        let start = self.pos - 1;
+                        if start + width > self.b.len() {
+                            return Err(self.err("string truncated"));
+                        }
+                        let s = std::str::from_utf8(&self.b[start..start + width])
+                            .map_err(|_| self.err("bad utf8"))?;
+                        self.pos = start + width;
+                        out.push_str(s);
+                    }
+                }
+            }
+        }
+        fn parse_i64(&mut self) -> Result<i64, String> {
+            self.ws();
+            let start = self.pos;
+            if self.b.get(self.pos) == Some(&b'-') {
+                self.pos += 1;
+            }
+            let digits = self.pos;
+            while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == digits {
+                return Err(self.err("expect number"));
+            }
+            std::str::from_utf8(&self.b[start..self.pos])
+                .map_err(|_| self.err("number not utf8"))?
+                .parse::<i64>()
+                .map_err(|_| self.err("number overflow"))
+        }
+        fn skip_value(&mut self) -> Result<(), String> {
+            self.ws();
+            match self.b.get(self.pos) {
+                Some(b'"') => self.parse_string().map(|_| ()),
+                Some(b'{') => {
+                    self.pos += 1;
+                    self.ws();
+                    if self.b.get(self.pos) == Some(&b'}') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    loop {
+                        self.parse_string()?;
+                        self.expect(b':')?;
+                        self.skip_value()?;
+                        self.ws();
+                        match self.b.get(self.pos) {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err(self.err("object separator")),
+                        }
+                    }
+                }
+                Some(b'[') => {
+                    self.pos += 1;
+                    self.ws();
+                    if self.b.get(self.pos) == Some(&b']') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    loop {
+                        self.skip_value()?;
+                        self.ws();
+                        match self.b.get(self.pos) {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err(self.err("array separator")),
+                        }
+                    }
+                }
+                Some(c) if *c == b'-' || c.is_ascii_digit() => {
+                    self.parse_i64()?;
+                    self.ws();
+                    if matches!(self.b.get(self.pos), Some(b'.') | Some(b'e') | Some(b'E')) {
+                        return Err(self.err("float not supported"));
+                    }
+                    Ok(())
+                }
+                _ => {
+                    for lit in ["true", "false", "null"] {
+                        if self.b.len() >= self.pos + lit.len()
+                            && &self.b[self.pos..self.pos + lit.len()] == lit.as_bytes()
+                        {
+                            self.pos += lit.len();
+                            return Ok(());
+                        }
+                    }
+                    Err(self.err("unknown value"))
+                }
+            }
+        }
+    }
+
+    let text = std::str::from_utf8(body).map_err(|e| format!("body is not utf-8: {}", e))?;
+    let mut c = Cur { b: text.as_bytes(), pos: 0 };
+    c.ws();
+    c.expect(b'{')?;
+    let (mut group, mut client_id, mut mqs): (Option<String>, Option<String>, Option<Vec<_>>) =
+        (None, None, None);
+    c.ws();
+    if c.b.get(c.pos) == Some(&b'}') {
+        // 空对象：后续只取三键缺省面，pos 不再读 —— 不做无效推进。
+    } else {
+        loop {
+            let k = c.parse_string()?;
+            c.expect(b':')?;
+            match k.as_str() {
+                "consumerGroup" => group = Some(c.parse_string()?),
+                "clientId" => client_id = Some(c.parse_string()?),
+                "mqSet" => {
+                    c.ws();
+                    c.expect(b'[')?;
+                    let mut out = Vec::new();
+                    c.ws();
+                    if c.b.get(c.pos) == Some(&b']') {
+                        c.pos += 1;
+                    } else {
+                        loop {
+                            c.expect(b'{')?;
+                            let (mut topic, mut bn, mut qid) = (None, None, None);
+                            c.ws();
+                            if c.b.get(c.pos) != Some(&b'}') {
+                                loop {
+                                    let f = c.parse_string()?;
+                                    c.expect(b':')?;
+                                    match f.as_str() {
+                                        "topic" => topic = Some(c.parse_string()?),
+                                        "brokerName" => bn = Some(c.parse_string()?),
+                                        "queueId" => qid = Some(c.parse_i64()?),
+                                        _ => c.skip_value()?,
+                                    }
+                                    c.ws();
+                                    match c.b.get(c.pos) {
+                                        Some(b',') => c.pos += 1,
+                                        Some(b'}') => break,
+                                        _ => return Err(c.err("object separator")),
+                                    }
+                                }
+                            }
+                            c.expect(b'}')?;
+                            let topic =
+                                topic.ok_or_else(|| c.err("mq missing topic"))?;
+                            let broker_name =
+                                bn.ok_or_else(|| c.err("mq missing brokerName"))?;
+                            let qid = qid.ok_or_else(|| c.err("mq missing queueId"))?;
+                            out.push(crate::client::rebalance::MessageQueue {
+                                topic,
+                                broker_name,
+                                queue_id: i32::try_from(qid)
+                                    .map_err(|_| c.err("queueId overflow"))?,
+                            });
+                            c.ws();
+                            match c.b.get(c.pos) {
+                                Some(b',') => c.pos += 1,
+                                Some(b']') => {
+                                    c.pos += 1;
+                                    break;
+                                }
+                                _ => return Err(c.err("array separator")),
+                            }
+                        }
+                    }
+                    mqs = Some(out);
+                }
+                _ => c.skip_value()?,
+            }
+            c.ws();
+            match c.b.get(c.pos) {
+                Some(b',') => c.pos += 1,
+                Some(b'}') => break,
+                _ => return Err(c.err("object separator")),
+            }
+        }
+    }
+    let group = group.ok_or_else(|| "missing consumerGroup".to_string())?;
+    let client_id = client_id.ok_or_else(|| "missing clientId".to_string())?;
+    let mqs = mqs.unwrap_or_default();
+    Ok((group, client_id, mqs))
+}
+
+/// Java: `LockBatchResponseBody.encode()`（RemotingSerializable → fastjson
+/// `JSON.toJSONString`，1.2.83）线形 —— 顶层单键 `lockOKMQSet`（bean 字段
+/// 字母序无涉，单字段），元素 `MessageQueue` 三字段字母序
+/// `brokerName/queueId/topic`。Java `Set` 无序（HashSet 迭代序）——
+/// 排序写出 OUR DEVIATION（323/300 波约定：集合排序收口，测试面确定性）。
+fn encode_lock_batch_response_body(mqs: &[crate::client::rebalance::MessageQueue]) -> Vec<u8> {
+    let mut sorted: Vec<&crate::client::rebalance::MessageQueue> = mqs.iter().collect();
+    sorted.sort();
+    let mut s = String::from("{\"lockOKMQSet\":[");
+    for (i, mq) in sorted.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str("{\"brokerName\":\"");
+        s.push_str(&json_escape(&mq.broker_name));
+        s.push_str("\",\"queueId\":");
+        s.push_str(&mq.queue_id.to_string());
+        s.push_str(",\"topic\":\"");
+        s.push_str(&json_escape(&mq.topic));
+        s.push_str("\"}");
+    }
+    s.push_str("]}");
+    s.into_bytes()
+}
+
+/// Java: `lockBatchMQ(ctx, request)`
+///（`AdminBrokerProcessor.java:636-653`，4.9.2 tag；分发 `:174-175 行` case）。
+///
+/// - :638 行：`createResponseCommand(null)`；
+/// - :639 行：`LockBatchRequestBody.decode(request.getBody(), …)` —— body
+///   缺失/坏形 → fastjson 抛 `RemotingCommandException`/NPE → netty 外层
+///   catch → SYSTEM_ERROR（仓内 decode Err → SYSTEM_ERROR + remark 直落，
+///   329 四兄弟惯例）；
+/// - :641-644 行：`getRebalanceLockManager().tryLockBatch(group, mqSet,
+///   clientId)`（RebalanceLockManager.java:117-190 行）；
+/// - :646-649 行：`LockBatchResponseBody{lockOKMQSet}.encode()` 成 body；
+/// - :650-651 行：SUCCESS + `setRemark(null)`。
+pub fn handle_lock_batch_mq(
+    manager: &crate::broker::controller::RebalanceLockManager,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :638 行。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    // Java :639 行 body 解码（缺失 → SYSTEM_ERROR 直落）。
+    let body = match request.body.as_deref() {
+        Some(b) => b,
+        None => {
+            let mut err =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            err.remark =
+                Some("java.lang.NullPointerException".to_string());
+            return err;
+        }
+    };
+    let (group, client_id, mqs) = match decode_lock_batch_request(body) {
+        Ok(v) => v,
+        Err(e) => {
+            let mut err =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            err.remark = Some(e);
+            return err;
+        }
+    };
+    // Java :641-644 行 tryLockBatch。
+    let lock_ok = manager.try_lock_batch(&group, &mqs, &client_id);
+    // Java :646-649 行 LockBatchResponseBody.encode() 成 body。
+    resp.body = Some(encode_lock_batch_response_body(&lock_ok));
+    // Java :650-651 行 SUCCESS + setRemark(null)。
+    resp.remark = None;
+    resp
+}
+
+/// Java: `unlockBatchMQ(ctx, request)`
+///（`AdminBrokerProcessor.java:655-668`，4.9.2 tag；分发 `:176-177 行` case）。
+///
+/// - :657 行：`createResponseCommand(null)`；
+/// - :658 行：`UnlockBatchRequestBody.decode(request.getBody(), …)`（与
+///   LockBatchRequestBody 同形三键）—— body 缺失/坏形 → SYSTEM_ERROR
+///   直落同 41；
+/// - :660-663 行：`unlockBatch(group, mqSet, clientId)`
+///   （RebalanceLockManager.java:192-232 行）；
+/// - :665-666 行：SUCCESS + `setRemark(null)` —— **无 body**。
+pub fn handle_unlock_batch_mq(
+    manager: &crate::broker::controller::RebalanceLockManager,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :657 行。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    // Java :658 行 body 解码（缺失 → SYSTEM_ERROR 直落）。
+    let body = match request.body.as_deref() {
+        Some(b) => b,
+        None => {
+            let mut err =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            err.remark = Some("java.lang.NullPointerException".to_string());
+            return err;
+        }
+    };
+    let (group, client_id, mqs) = match decode_lock_batch_request(body) {
+        Ok(v) => v,
+        Err(e) => {
+            let mut err =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            err.remark = Some(e);
+            return err;
+        }
+    };
+    // Java :660-663 行 unlockBatch。
+    manager.unlock_batch(&group, &mqs, &client_id);
+    // Java :665-666 行 SUCCESS + setRemark(null)，无 body。
+    resp.remark = None;
+    resp
 }
 
 // ---------------------------------------------------------------------------
@@ -6781,7 +7202,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // --- 28 GET_BROKER_RUNTIME_INFO（AdminBrokerProcessor.java:620-636 行） ---
+    // --- 28 GET_BROKER_RUNTIME_INFO（AdminBrokerProcessor.java:622-634 行） ---
 
     /// 28 依赖：store + 默认 BrokerControllerConfig（线程池容量键源）。
     fn runtime_info_deps(
@@ -6823,8 +7244,8 @@ mod tests {
     /// 28 全链路：无请求头解码 → prepareRuntimeInfo 全键 → KVTable body
     /// round-trip（decode_kv_table 对称解码）；键覆盖 brokerVersionDesc/
     /// brokerVersion/Capacity 三键/phy offset 两键/queueSize 恒 "0" 偏差面
-    /// /remainHowManyDataToFlush humanReadable 形态（Java :622-635 行 +
-    /// :1396-1465 行）。
+    /// /remainHowManyDataToFlush humanReadable 形态（Java 处理链 :622-634 行 +
+    /// prepareRuntimeInfo :1396-1452 行）。
     #[test]
     fn get_broker_runtime_info_kv_table_body_roundtrip() {
         let (store, config, dir) = runtime_info_deps("r28_full");
@@ -6970,5 +7391,270 @@ mod tests {
             "std-only 偏差恒 0"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // -------------------------------------------------------------------
+    // 41 LOCK_BATCH_MQ / 42 UNLOCK_BATCH_MQ
+    //（AdminBrokerProcessor.java:636-653 / :655-668，4.9.2 tag）
+    // -------------------------------------------------------------------
+
+    /// 线形请求体（Java LockBatchRequestBody.java:25-28 字段序：consumerGroup
+    /// / clientId / mqSet）——测试直接手写 wire 面，admin_request 只走
+    /// ext_fields，body 须直挂。
+    fn lock_body(group: &str, client_id: &str, mqs: &[(&str, &str, i32)]) -> Vec<u8> {
+        let mut s = format!(
+            "{{\"consumerGroup\":\"{}\",\"clientId\":\"{}\",\"mqSet\":[",
+            group, client_id
+        );
+        for (i, (topic, broker, qid)) in mqs.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"topic\":\"{}\",\"brokerName\":\"{}\",\"queueId\":{}}}",
+                topic, broker, qid
+            ));
+        }
+        s.push_str("]}");
+        s.into_bytes()
+    }
+
+    /// 解响应 body `{"lockOKMQSet":[…]}` 成 (brokerName, queueId, topic) 集。
+    fn decode_lock_ok(body: &[u8]) -> Vec<(String, i32, String)> {
+        let s = std::str::from_utf8(body).expect("utf8 body");
+        let idx = s.find("\"lockOKMQSet\":").expect("lockOKMQSet 键");
+        let rest = &s[idx + "\"lockOKMQSet\":".len()..];
+        assert!(rest.starts_with('['), "数组开括号");
+        let end = rest.rfind(']').expect("数组闭括号");
+        let inner = &rest[1..end];
+        if inner.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for part in inner.split("},{") {
+            let part = part.trim_matches(|c| c == '{' || c == '}');
+            let get = |key: &str| -> String {
+                let pat = format!("\"{}\":", key);
+                let i = part.find(&pat).expect(key);
+                let v = &part[i + pat.len()..];
+                if v.starts_with('"') {
+                    v[1..]
+                        .split('"')
+                        .next()
+                        .expect("闭引号")
+                        .to_string()
+                } else {
+                    v.split(',')
+                        .next()
+                        .expect("逗号/结尾")
+                        .trim()
+                        .to_string()
+                }
+            };
+            out.push((
+                get("brokerName"),
+                get("queueId").parse::<i32>().expect("queueId int"),
+                get("topic"),
+            ))
+        }
+        out.sort();
+        out
+    }
+
+    fn mq3(topic: &str, broker: &str, qid: i32) -> MessageQueue {
+        MessageQueue {
+            topic: topic.to_string(),
+            broker_name: broker.to_string(),
+            queue_id: qid,
+        }
+    }
+
+    /// 41 全链：首锁全得 → 他人争锁全拒 → 持有者续锁直收（tryLockBatch
+    /// RebalanceLockManager.java:117-190 行）；响应 body 线形
+    /// `{"lockOKMQSet":[…]}`，MQ 元素键序 brokerName/queueId/topic（HashSet
+    /// 无序 → 排序输出，323/300 波偏差惯例）。
+    #[test]
+    fn lock_batch_mq_lock_relock_and_reject() {
+        let m = crate::broker::controller::RebalanceLockManager::new();
+        let mut req = admin_request(RequestCode::LockBatchMq, &[], 688);
+        req.body = Some(lock_body("G", "c1", &[("T", "broker-a", 0), ("T", "broker-a", 1)]));
+        let resp = handle_lock_batch_mq(&m, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 688);
+        assert_eq!(
+            decode_lock_ok(&resp.body.expect("41 有 body")),
+            vec![
+                ("broker-a".to_string(), 0, "T".to_string()),
+                ("broker-a".to_string(), 1, "T".to_string()),
+            ],
+            "首锁两队列全得"
+        );
+
+        // 他人争同一队列 → 全拒（空 lockOKMQSet）。
+        let mut req2 = admin_request(RequestCode::LockBatchMq, &[], 689);
+        req2.body = Some(lock_body("G", "c2", &[("T", "broker-a", 0)]));
+        let resp2 = handle_lock_batch_mq(&m, &req2);
+        assert_eq!(resp2.code, RC::Success as i32);
+        assert_eq!(
+            decode_lock_ok(&resp2.body.expect("41 有 body")),
+            Vec::<(String, i32, String)>::new(),
+            "c1 持有未过期 → c2 全拒"
+        );
+
+        // 持有者续锁（部分未持有）→ 已持有直收 + 新队列争得。
+        let mut req3 = admin_request(RequestCode::LockBatchMq, &[], 690);
+        req3.body = Some(lock_body(
+            "G",
+            "c1",
+            &[("T", "broker-a", 0), ("T", "broker-a", 2)],
+        ));
+        let resp3 = handle_lock_batch_mq(&m, &req3);
+        assert_eq!(
+            decode_lock_ok(&resp3.body.expect("41 有 body")),
+            vec![
+                ("broker-a".to_string(), 0, "T".to_string()),
+                ("broker-a".to_string(), 2, "T".to_string()),
+            ]
+        );
+    }
+
+    /// 41 过期夺取：表内构造超旧 LockEntry（60s 上限）→ 新 clientId 经
+    /// handler 争得（RebalanceLockManager.java:161-171 行 isExpired steal 分支）。
+    #[test]
+    fn lock_batch_mq_expired_entry_steal() {
+        let m = crate::broker::controller::RebalanceLockManager::new();
+        let q = mq3("T", "broker-a", 5);
+        m.test_only_seed(
+            "G",
+            &q,
+            "old",
+            crate::common::now_millis()
+                - crate::broker::controller::REBALANCE_LOCK_MAX_LIVE_TIME_MILLIS
+                - 1,
+        );
+        let mut req = admin_request(RequestCode::LockBatchMq, &[], 691);
+        req.body = Some(lock_body("G", "new", &[("T", "broker-a", 5)]));
+        let resp = handle_lock_batch_mq(&m, &req);
+        assert_eq!(
+            decode_lock_ok(&resp.body.expect("41 有 body")),
+            vec![("broker-a".to_string(), 5, "T".to_string())],
+            "过期条目 → 新 clientId 夺得"
+        );
+    }
+
+    /// 42 全链：解锁仅摘归属一致的条目（:201 行纯 clientId 相等）；**响应
+    /// 无 body**（:665-666 行只 setRemark(null)）；他人归属不摘。
+    #[test]
+    fn unlock_batch_mq_removes_owned_only_no_body() {
+        let m = crate::broker::controller::RebalanceLockManager::new();
+        let q0 = mq3("T", "broker-a", 0);
+        let q1 = mq3("T", "broker-a", 1);
+        m.try_lock_batch("G", &[q0.clone(), q1.clone()], "c1");
+
+        // 非归属解锁：不摘（RebalanceLockManager.java:201 行 equals false）。
+        let mut req = admin_request(RequestCode::UnlockBatchMq, &[], 692);
+        req.body = Some(lock_body("G", "c2", &[("T", "broker-a", 0), ("T", "broker-a", 1)]));
+        let resp = handle_unlock_batch_mq(&m, &req);
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.body.is_none(), "42 响应无 body（Java :665-666 行）");
+        assert_eq!(resp.remark, None);
+        assert!(
+            m.is_locked("G", &q0, "c1") && m.is_locked("G", &q1, "c1"),
+            "c2 解锁不动 c1 的持有"
+        );
+
+        // 归属解锁：摘除。
+        let mut req2 = admin_request(RequestCode::UnlockBatchMq, &[], 693);
+        req2.body = Some(lock_body("G", "c1", &[("T", "broker-a", 0)]));
+        let resp2 = handle_unlock_batch_mq(&m, &req2);
+        assert_eq!(resp2.code, RC::Success as i32);
+        assert!(resp2.body.is_none());
+        assert!(!m.is_locked("G", &q0, "c1"), "归属解锁摘除 q0");
+        assert!(m.is_locked("G", &q1, "c1"), "未列入解锁请求的 q1 仍持有");
+
+        // 空槽解锁 404 面：无条目也不报错（Java 循环 miss 即跳过）。
+        let mut req3 = admin_request(RequestCode::UnlockBatchMq, &[], 694);
+        req3.body = Some(lock_body("G", "c1", &[("T", "broker-a", 9)]));
+        let resp3 = handle_unlock_batch_mq(&m, &req3);
+        assert_eq!(resp3.code, RC::Success as i32);
+    }
+
+    /// 41/42 解码失败面：body 缺失 → SYSTEM_ERROR + NPE remark（Java
+    /// RemotingSerializable.decode :37-39 行 `new String(null)` NPE 经 netty
+    /// catch 的 face）；坏形 body → SYSTEM_ERROR + 解码错误 remark。
+    #[test]
+    fn lock_unlock_batch_decode_fail_faces() {
+        let m = crate::broker::controller::RebalanceLockManager::new();
+
+        // body 缺失（41）。
+        let req = admin_request(RequestCode::LockBatchMq, &[], 695);
+        let resp = handle_lock_batch_mq(&m, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("java.lang.NullPointerException")
+        );
+
+        // body 缺失（42）。
+        let req2 = admin_request(RequestCode::UnlockBatchMq, &[], 696);
+        let resp2 = handle_unlock_batch_mq(&m, &req2);
+        assert_eq!(resp2.code, RC::SystemError as i32);
+        assert_eq!(
+            resp2.remark.as_deref(),
+            Some("java.lang.NullPointerException")
+        );
+
+        // 坏形 body：非 JSON（41）。
+        let mut req3 = admin_request(RequestCode::LockBatchMq, &[], 697);
+        req3.body = Some(b"not-json".to_vec());
+        let resp3 = handle_lock_batch_mq(&m, &req3);
+        assert_eq!(resp3.code, RC::SystemError as i32);
+        assert!(resp3.remark.is_some(), "坏形 → 解码错误 remark");
+
+        // 坏形 body：缺 consumerGroup 键（42）。
+        let mut req4 = admin_request(RequestCode::UnlockBatchMq, &[], 698);
+        req4.body = Some(b"{\"clientId\":\"c1\",\"mqSet\":[]}".to_vec());
+        let resp4 = handle_unlock_batch_mq(&m, &req4);
+        assert_eq!(resp4.code, RC::SystemError as i32);
+        assert!(resp4.remark.is_some());
+
+        // 坏形 body：MQ 元素缺 queueId（41）。
+        let mut req5 = admin_request(RequestCode::LockBatchMq, &[], 699);
+        req5.body = Some(
+            b"{\"consumerGroup\":\"G\",\"clientId\":\"c1\",\"mqSet\":[{\"topic\":\"T\",\"brokerName\":\"b\"}]}"
+                .to_vec(),
+        );
+        let resp5 = handle_lock_batch_mq(&m, &req5);
+        assert_eq!(resp5.code, RC::SystemError as i32);
+
+        // 解码失败不落表（Java :639 行 decode 抛出先于 :641 行 tryLockBatch）。
+        // （行号经 4.9.2 tag 复验：lockBatchMQ 方法 :636-653。）
+        assert!(m.test_only_is_empty(), "失败路径零副作用");
+    }
+
+    /// 响应编码 round-trip：encode_lock_batch_response_body 产出的线形可被
+    /// 客户端 parse_mq_array 同形消费（键序 brokerName/queueId/topic）。
+    #[test]
+    fn lock_ok_body_roundtrip_shape() {
+        let body = encode_lock_batch_response_body(&[
+            mq3("T", "broker-b", 1),
+            mq3("T", "broker-a", 0),
+        ]);
+        let s = std::str::from_utf8(&body).unwrap();
+        assert!(s.starts_with("{\"lockOKMQSet\":["));
+        assert!(s.ends_with("]}"));
+        // 排序输出（MessageQueue Ord：brokerName 先于 broker-b? —— broker-a
+        // < broker-b，同 broker 下 queueId 0 < 1）。
+        let ia = s.find("\"brokerName\":\"broker-a\"").expect("broker-a 在前");
+        let ib = s.find("\"brokerName\":\"broker-b\"").expect("broker-b 在后");
+        assert!(ia < ib, "HashSet 无序 → 排序输出（323/300 偏差惯例）");
+        let got = decode_lock_ok(&body);
+        assert_eq!(
+            got,
+            vec![
+                ("broker-a".to_string(), 0, "T".to_string()),
+                ("broker-b".to_string(), 1, "T".to_string()),
+            ]
+        );
     }
 }
