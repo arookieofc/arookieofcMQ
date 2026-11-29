@@ -45,6 +45,28 @@
 //!   consumerOffset/lastTimestamp`、`ConsumeStats` 的 `consumeTps/offsetTable`、
 //!   `ConsumeStatsList` 的 `brokerAddr/consumeStatsList/totalDiff`）；
 //!   Java `long/double` 原始字段恒写（含 0）。
+//! - code 321 → `queryConsumeQueue`（`AdminBrokerProcessor.java:224-225 行 case`
+//!   + `:1495-1573 行`，4.9.2 tag）：`QueryConsumeQueueRequestHeader` 解码
+//!   （:1497-1499，Err → SYSTEM_ERROR）→ `getConsumeQueue`（**纯查不建**，
+//!   `DefaultMessageStore.java:1535-1541`）null → `SYSTEM_ERROR` +
+//!   `"%d@%s is not exist!"` 直返（:1503-1512）→ SUCCESS（:1513）→
+//!   max/minQueueIndex（`ConsumeQueue.java:561-563` / `:375-377`，:1515-1518）→
+//!   带 group 时 `findSubscriptionData`（离线 → filterData =
+//!   `"%s@%s is not online!"` :1526-1528；在线 → 回显 SubscriptionData +
+//!   filterData = `"null"`（ConsumerFilterData 恒无，fastjson null 出
+//!   `"null"` 串恒写线 :1529-1531）→ `getIndexBuffer(index)` null → 仅 remark
+//!   `"Index %d of %d@%s is not exist!"`，code 保持 SUCCESS（:1537-1540）→
+//!   逐 20 字节单元读 `physicOffset/physicSize/tagsCode`（:1542-1549），
+//!   `isExtAddr`（`tagsCode ≤ -2147483649`，`ConsumeQueueExt.java:98-99`）
+//!   分支 getExt 恒 null → `msg = "Cq extend not exist!addr: " + tagsCode`
+//!   （:1572-1574），两分支均入列（:1551-1553/:1576）→
+//!   `setQueueData + setBody(encode())`（:1566-1567 行体 :1578-1581）。线字节
+//!   （fastjson 1.2.83）：外层字母序 `filterData?/maxQueueIndex/minQueueIndex/
+//!   queueData/subscriptionData?`；`ConsumeQueueData` 字母序 `bitMap?/eval/
+//!   extendDataJson?/msg?/physicOffset/physicSize/tagsCode`；`queueData` 恒写
+//!   （空出 `[]`）；循环上界 `i < count * 20`（Java int 乘法回绕，count ≤ 0 →
+//!   空列表）。偏差：ExpressionMessageFilter（:1533-1535）仅服务 ext 单元
+//!   eval 判定，本移植无 ext 文件不可达 → 不装配。
 //!
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
@@ -733,6 +755,257 @@ pub fn handle_get_broker_consume_stats(
     // Java :1390-1392 行 setBody(encode()) + SUCCESS + setRemark(null)。
     let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
     resp.body = Some(encode_consume_stats_list(&out));
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// 321 QUERY_CONSUME_QUEUE（Java :224-225 行 case + :1495-1573 行
+// queryConsumeQueue，4.9.2 tag）
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.common.protocol.body.ConsumeQueueData`
+///（`ConsumeQueueData.java` 全文，4.9.2 tag）—— CQ 索引单元投影：
+/// `long physicOffset / int physicSize / long tagsCode` 三 primitive +
+/// `String extendDataJson / bitMap / msg` 三可空串 + `boolean eval`。
+#[derive(Debug, Clone, Default)]
+pub struct TransportConsumeQueueData {
+    /// Java: `physicOffset`（CQ 单元 COMMITLOG 物理偏移）
+    pub physic_offset: i64,
+    /// Java: `physicSize`（CQ 单元消息大小）
+    pub physic_size: i32,
+    /// Java: `tagsCode`（tag hash 或 ext 地址）
+    pub tags_code: i64,
+    /// Java: `extendDataJson`（ext 单元 JSON；本移植无 ext 文件，恒 None）
+    pub extend_data_json: Option<String>,
+    /// Java: `bitMap`（ext 单元 filterBitMap；同上恒 None）
+    pub bit_map: Option<String>,
+    /// Java: `eval`（ExpressionMessageFilter 判定；ext 才触发，恒 false）
+    pub eval: bool,
+    /// Java: `msg`（ext 缺席时的错误串）
+    pub msg: Option<String>,
+}
+
+/// Java: `org.apache.rocketmq.common.protocol.body.QueryConsumeQueueResponseBody`
+///（`QueryConsumeQueueResponseBody.java` 全文，4.9.2 tag）：
+/// `SubscriptionData subscriptionData / String filterData /
+/// List<ConsumeQueueData> queueData / long maxQueueIndex / long minQueueIndex`。
+#[derive(Debug, Clone, Default)]
+pub struct TransportQueryConsumeQueueResponseBody {
+    /// Java: `subscriptionData`（组在线时回显订阅；离线/未带组 → None）
+    pub subscription_data_json: Option<String>,
+    /// Java: `filterData`（ConsumerFilterData JSON 或 "not online" 串）
+    pub filter_data: Option<String>,
+    /// Java: `queueData`（CQ 单元列表）
+    pub queue_data: Vec<TransportConsumeQueueData>,
+    /// Java: `maxQueueIndex`
+    pub max_queue_index: i64,
+    /// Java: `minQueueIndex`
+    pub min_queue_index: i64,
+}
+
+/// Java: `QueryConsumeQueueResponseBody.encode()` 线形（fastjson 1.2.83）——
+/// 字段字母序 `filterData?/maxQueueIndex/minQueueIndex/queueData/
+/// subscriptionData?`；可空引用 null 不写（`out.writeFieldName` 前有
+/// null 判），primitive 恒写；`queueData` 空列表 **恒写** `"queueData":[]`
+///（List 字段非 null 即写，fastjson `ListSerializer` 空集合出 `[]`）；
+/// `subscriptionData` 是 bean（非 primitive）→ null 不写、命中走
+/// `heartbeat_data::SubscriptionData#to_json`（与心跳同源同形）；
+/// `filterData` 是 String → null 不写。
+fn encode_query_consume_queue_body(body: &TransportQueryConsumeQueueResponseBody) -> Vec<u8> {
+    let mut s = String::from("{");
+    if let Some(f) = &body.filter_data {
+        s.push_str(&format!("\"filterData\":\"{}\",", json_escape(f)));
+    }
+    s.push_str(&format!("\"maxQueueIndex\":{},", body.max_queue_index));
+    s.push_str(&format!("\"minQueueIndex\":{},", body.min_queue_index));
+    let items = body
+        .queue_data
+        .iter()
+        .map(|d| {
+            // fastjson 默认字母序：bitMap/eval/extendDataJson/msg/
+            // physicOffset/physicSize/tagsCode。
+            let mut one = String::from("{");
+            if let Some(b) = &d.bit_map {
+                one.push_str(&format!("\"bitMap\":\"{}\",", json_escape(b)));
+            }
+            one.push_str(&format!("\"eval\":{},", d.eval));
+            if let Some(e) = &d.extend_data_json {
+                one.push_str(&format!(
+                    "\"extendDataJson\":\"{}\",",
+                    json_escape(e)
+                ));
+            }
+            if let Some(m) = &d.msg {
+                one.push_str(&format!("\"msg\":\"{}\",", json_escape(m)));
+            }
+            one.push_str(&format!(
+                "\"physicOffset\":{},\"physicSize\":{},\"tagsCode\":{}}}",
+                d.physic_offset, d.physic_size, d.tags_code
+            ));
+            one
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    s.push_str(&format!("\"queueData\":[{}]", items));
+    if let Some(sub) = &body.subscription_data_json {
+        s.push_str(&format!(",\"subscriptionData\":{}", sub));
+    }
+    s.push('}');
+    s.into_bytes()
+}
+
+/// Java: `queryConsumeQueue`（`AdminBrokerProcessor.java:1495-1573`，4.9.2 tag）。
+/// 签名取 Java 装配侧所需面：消息存储（CQ 查/读）+ 消费订阅 + brokerName
+///（std-only 无 BrokerController，`Arc<DefaultMessageStore>` +
+/// `Arc<ClientManageContext>` 注入，见 main.rs 装配）。
+///
+/// - :1497-1499 行：`QueryConsumeQueueRequestHeader` 解码（Err → SYSTEM_ERROR，
+///   仓内 315/317 同款直落）；
+/// - :1501 行：`createResponseCommand(null)`；
+/// - :1503-1512 行：`getConsumeQueue`（**纯查不建**，`DefaultMessageStore.java:
+///   1535-1541`）null → `SYSTEM_ERROR` + `"%d@%s is not exist!"` remark 直返；
+/// - :1513 行：SUCCESS（此后 index 越界只带 remark，code 不改 ：1544-1547）；
+/// - :1515-1518 行：body + max/minQueueIndex（`getMaxOffsetInQueue`
+///   `ConsumeQueue.java:561-563` / `getMinOffsetInQueue` :375-377）；
+/// - :1520-1535 行：`consumerGroup != null` → `findSubscriptionData`（离线 →
+///   `filterData = "%s@%s is not online!"`，无订阅回显）；在线 → 回显
+///   SubscriptionData + `filterData`：Java `JSON.toJSONString(null)`（无
+///   ConsumerFilterData）返回**串 `"null"`**，String 字段恒非 null → 恒写线；
+///   `ExpressionMessageFilter` 装配仅服务 ext 单元 eval（本移植不可达，
+///   见偏差注）；
+/// - :1537-1540 行：`getIndexBuffer(index)` null → 仅 remark 直返（code 保持
+///   SUCCESS）；
+/// - :1542-1565 行：逐 20 字节单元读 `physicOffset/physicSize/tagsCode`；
+///   `isExtAddr`（`ConsumeQueueExt.java:98-99`，`tagsCode <= MAX_ADDR
+///   （-2147483649）`）分支：ext 单元 `getExt` 无 ext 文件恒 null →
+///   `msg = "Cq extend not exist!addr: "` + tagsCode（:1572-1574）；两分支
+///   均 `queues.add`（:1551-1553/:1576）；循环上界 `result.getSize()` 且
+///   `i < count * 20`（Java int 乘法，count ≤ 0 → 0 上界 → 空列表但
+///   `queueData:[]` 恒写）；
+/// - :1566-1567 行：`setQueueData` + `setBody(body.encode())`。
+pub fn handle_query_consume_queue(
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1497-1499 行 header 解码。
+    let header = match crate::common::protocol_header::QueryConsumeQueueRequestHeader::from_ext_fields(request)
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let mut resp =
+                RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    let topic = header.topic.as_deref().unwrap_or("");
+    // Java :1503-1512 行 getConsumeQueue（纯查不建）null → SYSTEM_ERROR。
+    let Some(cq) = store.get_consume_queue(topic, header.queue_id) else {
+        let mut resp =
+            RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+        resp.remark = Some(format!("{}@{} is not exist!", header.queue_id, topic));
+        return resp;
+    };
+    // Java :1513 行 response.setCode(SUCCESS)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+
+    // Java :1515-1518 行 body + max/minQueueIndex（getMaxOffsetInQueue
+    // ConsumeQueue.java:561-563 / getMinOffsetInQueue :375-377）。两读合一
+    // 锁域 —— Rust 结构体字面量字段的临时存活到语句尾，两次 `cq.lock()`
+    // 会自死锁（std Mutex 不可重入）。
+    let (max_queue_index, min_queue_index) = {
+        let g = cq.lock().unwrap();
+        (g.max_offset_in_queue(), g.min_offset_in_queue())
+    };
+    let mut body = TransportQueryConsumeQueueResponseBody {
+        max_queue_index,
+        min_queue_index,
+        ..Default::default()
+    };
+
+    // Java :1520-1535 行组订阅回显 + 过滤器装配。
+    // deviation：Java :1533-1535 行 ExpressionMessageFilter 装配仅服务
+    // :1558-1560 行 ext 单元 eval 判定；本移植无 ext 文件（CQ 单元恒非
+    // ext 地址或 getExt 恒 null），该判定不可达 → 不装配，SQL92 编译面由
+    // 310/322 消费路径承担（`crate::common::filter::compile`）。
+    if let Some(group) = &header.consumer_group {
+        // Java :1521-1524 行 findSubscriptionData(group, topic)。
+        match ctx.consumer_manager.find_subscription_data(group, topic) {
+            None => {
+                // Java :1526-1528 行 subscriptionData == null → not online 串。
+                body.filter_data =
+                    Some(format!("{}@{} is not online!", group, topic));
+            }
+            Some((sub_string, sub_version)) => {
+                // Java :1525 行 setSubscriptionData —— broker 回显客户端心跳
+                // 注册的 SubscriptionData bean。本移植订阅表存
+                // (subString, subVersion) 精简形，读时按 TAG 语义重建
+                //（tagsSet 按 "||" 切分 / "*" → 空，同
+                // processor.rs#filter_api_build；deviation：classFilterMode/
+                // codeSet/expressionType 不入表，按 Java 字段初值重建）。
+                let mut sub = crate::common::heartbeat_data::SubscriptionData::new();
+                sub.topic = Some(topic.to_string());
+                sub.sub_string = Some(sub_string.clone());
+                sub.sub_version = sub_version;
+                if sub_string != crate::common::heartbeat_data::SubscriptionData::SUB_ALL
+                    && !sub_string.trim().is_empty()
+                {
+                    sub.tags_set = sub_string
+                        .split("||")
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                }
+                body.subscription_data_json = Some(sub.to_json());
+                // Java :1529-1531 行 ConsumerFilterData → filterData JSON：
+                // `JSON.toJSONString(filterData, true)`，filterData 为 null 时
+                // fastjson 返回 "null" 串（String 字段存它恒非 null → 恒写线）。
+                // 本移植无 ConsumerFilterManager 注册链路（processor.rs 的
+                // consumer_filter_table 仅 SQL92 无订阅标志路径快照），get 恒
+                // null → 恒 `"filterData":"null"`。
+                body.filter_data = Some("null".to_string());
+            }
+        }
+    }
+
+    // Java :1537-1540 行 getIndexBuffer(index) null → 仅 remark（code 不变）。
+    let cq_guard = cq.lock().unwrap();
+    let units = cq_guard.get_index_buffer_slice(header.index);
+    if units.is_empty() {
+        resp.remark = Some(format!(
+            "Index {} of {}@{} is not exist!",
+            header.index, header.queue_id, topic
+        ));
+        drop(cq_guard);
+        return resp;
+    }
+
+    // Java :1542-1565 行逐单元循环：上界 = buffer size 且 count*20（int 乘法
+    // 回绕，count ≤ 0 → 0）。
+    let max_units = header.count.wrapping_mul(20).max(0) as usize / 20;
+    for (idx, (physic_offset, physic_size, tags_code)) in units.iter().enumerate() {
+        if idx >= max_units {
+            break;
+        }
+        let mut one = TransportConsumeQueueData {
+            physic_offset: *physic_offset,
+            physic_size: *physic_size,
+            tags_code: *tags_code,
+            ..Default::default()
+        };
+        // Java :1550 行 isExtAddr —— tagsCode ≤ MAX_ADDR（-2147483649）即 ext
+        // 地址。本移植无 ext 文件：getExt 恒 null → msg 串（:1572-1574 行），
+        // eval/extendDataJson/bitMap 保持初值（Java :1565-1571 行仅 ext 命中
+        // 才写）。Java 两分支 :1563/:1576 行**均** `queues.add(one)`。
+        if one.tags_code <= crate::store::consume_queue::EXT_ADDR_MAX {
+            one.msg = Some(format!("Cq extend not exist!addr: {}", one.tags_code));
+        }
+        body.queue_data.push(one);
+    }
+    drop(cq_guard);
+    // Java :1566-1567 行 setQueueData + setBody(encode())。
+    resp.body = Some(encode_query_consume_queue_body(&body));
     resp
 }
 
@@ -1459,5 +1732,295 @@ mod tests {
         assert!(wire.ends_with("\"totalDiff\":0}"), "wire={}", wire);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // --- 321 QUERY_CONSUME_QUEUE（AdminBrokerProcessor.java:1495-1573 行） ---
+
+    /// 321 请求构造：五字段按 Java header 名入 ext（全无注解缺省宽容）。
+    fn query_cq_request(
+        topic: Option<&str>,
+        queue_id: i32,
+        index: i64,
+        count: i32,
+        group: Option<&str>,
+        opaque: i64,
+    ) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::QueryConsumeQueue);
+        if let Some(t) = topic {
+            req.set_ext_field("topic", t);
+        }
+        req.set_ext_field("queueId", &queue_id.to_string());
+        req.set_ext_field("index", &index.to_string());
+        req.set_ext_field("count", &count.to_string());
+        if let Some(g) = group {
+            req.set_ext_field("consumerGroup", g);
+        }
+        req.opaque = opaque;
+        req
+    }
+
+    /// 装配 321 依赖：全新 ClientManageContext + 临时 store（CQ 单文件 8 单元，
+    /// 同仓 store 测试惯例）。返回 (ctx, store, dir) —— dir 由调用方清理。
+    fn query_cq_deps(
+        tag: &str,
+    ) -> (
+        crate::broker::client_manager::ClientManageContext,
+        crate::store::default_message_store::DefaultMessageStore,
+        std::path::PathBuf,
+    ) {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin321_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        (ctx, store, dir)
+    }
+
+    /// Java :1497-1499 行 header 解码（queueId/index/count 整型字段）非法值 →
+    /// decode Err → SYSTEM_ERROR 直落（仓内 315/317 同款）。
+    #[test]
+    fn query_cq_header_decode_error_system_error() {
+        let (ctx, store, dir) = query_cq_deps("hdr");
+        let mut req = RemotingCommand::create_request(RequestCode::QueryConsumeQueue);
+        req.set_ext_field("topic", "T");
+        req.set_ext_field("queueId", "abc"); // 整型字段非法值
+        req.opaque = 91;
+        let resp = handle_query_consume_queue(&store, &ctx, &req);
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 91);
+        assert_eq!(resp.remark.as_deref(), Some("queueId format wrong"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1503-1512 行 getConsumeQueue 纯查不建 —— 队列不存在 →
+    /// SYSTEM_ERROR + `"%d@%s is not exist!"` remark 直返，无 body。
+    #[test]
+    fn query_cq_queue_not_exist() {
+        let (ctx, store, dir) = query_cq_deps("noq");
+        let resp = handle_query_consume_queue(&store, &ctx,
+            &query_cq_request(Some("NoQ"), 1, 0, 10, None, 92));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 92);
+        assert_eq!(resp.remark.as_deref(), Some("1@NoQ is not exist!"));
+        assert!(resp.body.is_none(), "无 body: code={}", resp.code);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1537-1540 行 getIndexBuffer(index) null → 仅 remark
+    /// `"Index %d of %d@%s is not exist!"`，code 保持 SUCCESS（:1513 行已设），
+    /// 无 body。索引负值（:1542 行循环前 `startIndex < 0` 同 null 形）+ 越界值。
+    #[test]
+    fn query_cq_index_not_exist_success_with_remark() {
+        let (ctx, store, dir) = query_cq_deps("noix");
+        // 先让队列存在（建档 + 落一条消息 → dispatch 建 CQ）。
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("NoIQT");
+        cfg.write_queue_nums = 1;
+        cfg.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        put_one_message(&store, "NoIQT", 0, b"x");
+
+        // index 越界（max=1 → index=5 无单元）。
+        let resp = handle_query_consume_queue(&store, &ctx,
+            &query_cq_request(Some("NoIQT"), 0, 5, 10, None, 93));
+        assert_eq!(resp.code, RC::Success as i32, "code 保持 SUCCESS");
+        assert_eq!(resp.opaque, 93);
+        assert_eq!(resp.remark.as_deref(), Some("Index 5 of 0@NoIQT is not exist!"));
+        assert!(resp.body.is_none(), "index null → 直返无 body");
+
+        // index 负值同 null 形（selectMappedBuffer(pos<0) false）。
+        let resp_neg = handle_query_consume_queue(&store, &ctx,
+            &query_cq_request(Some("NoIQT"), 0, -1, 10, None, 94));
+        assert_eq!(resp_neg.code, RC::Success as i32);
+        assert_eq!(resp_neg.remark.as_deref(), Some("Index -1 of 0@NoIQT is not exist!"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 快乐路径：落 2 条消息 → dispatch 建 CQ → 投影单元三元组 +
+    /// maxQueueIndex/minQueueIndex + wire 字段序。
+    #[test]
+    fn query_cq_happy_path_units_and_wire() {
+        let (ctx, store, dir) = query_cq_deps("happy");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("HQT");
+        cfg.write_queue_nums = 1;
+        cfg.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        put_one_message(&store, "HQT", 0, b"hello-0");
+        put_one_message(&store, "HQT", 0, b"hello-1");
+
+        let resp = handle_query_consume_queue(&store, &ctx,
+            &query_cq_request(Some("HQT"), 0, 0, 10, None, 95));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.remark.is_none(), "命中 remark null");
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        // 外层字母序 filterData?/maxQueueIndex/minQueueIndex/queueData/
+        // subscriptionData?：无组 → 无 filterData/subscriptionData 键。
+        assert!(wire.starts_with("{\"maxQueueIndex\":2,\"minQueueIndex\":0,\"queueData\":["), "wire={}", wire);
+        // 单元字段字母序 bitMap?/eval/extendDataJson?/msg?/physicOffset/
+        // physicSize/tagsCode；eval 恒 false；maxQueueIndex=2（单元数）。
+        let unit_wire = wire.trim_start_matches("{\"maxQueueIndex\":2,\"minQueueIndex\":0,\"queueData\":[");
+        assert!(unit_wire.contains("\"eval\":false,\"physicOffset\":"), "wire={}", wire);
+        // 单元数 = 2（count=10 不截）。
+        assert_eq!(unit_wire.matches("\"eval\":false").count(), 2, "wire={}", wire);
+        assert!(wire.ends_with("]}"), "wire={}", wire);
+        // 单元值与 get_index_buffer 同源核验。
+        let cq = store.get_consume_queue("HQT", 0).unwrap();
+        let g = cq.lock().unwrap();
+        let (po0, ps0, tc0) = g.get_index_buffer(0).unwrap();
+        assert!(wire.contains(&format!("\"physicOffset\":{},\"physicSize\":{},\"tagsCode\":{}", po0, ps0, tc0)), "wire={}", wire);
+        drop(g);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1542 行循环上界 `count * CQ_STORE_UNIT_SIZE`（int 乘法）——
+    /// count=1 → 仅投影 1 单元；count=0 → 上界 0 → 空列表但恒写
+    /// `"queueData":[]` 且 code SUCCESS（`queueData` List 非 null 恒写）。
+    #[test]
+    fn query_cq_count_limit_and_zero() {
+        let (ctx, store, dir) = query_cq_deps("cnt");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("CntT");
+        cfg.write_queue_nums = 1;
+        cfg.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        put_one_message(&store, "CntT", 0, b"c-0");
+        put_one_message(&store, "CntT", 0, b"c-1");
+        put_one_message(&store, "CntT", 0, b"c-2");
+
+        // count=1 → 1 单元（Java :1542 行 i < 20 截第一单元）。
+        let resp1 = handle_query_consume_queue(&store, &ctx,
+            &query_cq_request(Some("CntT"), 0, 0, 1, None, 96));
+        let wire1 = String::from_utf8(resp1.body.unwrap()).unwrap();
+        assert_eq!(wire1.matches("\"tagsCode\":").count(), 1, "wire={}", wire1);
+
+        // count=0 → 0 单元，空列表恒写 `[]`。
+        let resp0 = handle_query_consume_queue(&store, &ctx,
+            &query_cq_request(Some("CntT"), 0, 0, 0, None, 97));
+        assert_eq!(resp0.code, RC::Success as i32);
+        let wire0 = String::from_utf8(resp0.body.unwrap()).unwrap();
+        assert!(
+            wire0 == "{\"maxQueueIndex\":3,\"minQueueIndex\":0,\"queueData\":[]}",
+            "wire={}", wire0
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1520-1535 行组订阅回显：在线组 → subscriptionData 回显
+    ///（subString/subVersion/topic）+ filterData = `"null"` 串恒写线
+    ///（ConsumerFilterData 恒无，fastjson null 出 `"null"`）。
+    #[test]
+    fn query_cq_group_online_subscription_echo() {
+        let (ctx, store, dir) = query_cq_deps("sub");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("SubT");
+        cfg.write_queue_nums = 1;
+        cfg.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        put_one_message(&store, "SubT", 0, b"s-0");
+        let mut subs = std::collections::HashMap::new();
+        subs.insert("SubT".to_string(), ("TagA || TagB".to_string(), 7i64));
+        ctx.consumer_manager
+            .register_consumer_with_subscription("SubG", "cid-1", "", &subs);
+
+        let resp = handle_query_consume_queue(&store, &ctx,
+            &query_cq_request(Some("SubT"), 0, 0, 10, Some("SubG"), 98));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        // filterData = JSON.toJSONString(null) = "null" 串（恒写线）。
+        assert!(wire.contains("\"filterData\":\"null\""), "wire={}", wire);
+        // subscriptionData 回显（与心跳同源 to_json：tagsSet 按 || 切分）。
+        assert!(wire.contains("\"subString\":\"TagA || TagB\""), "wire={}", wire);
+        assert!(wire.contains("\"subVersion\":7"), "wire={}", wire);
+        assert!(wire.contains("\"topic\":\"SubT\""), "wire={}", wire);
+        assert!(wire.contains("\"tagsSet\":[\"TagA\",\"TagB\"]"), "wire={}", wire);
+        // subscriptionData 在 queueData 之后（字母序）。
+        let sub_pos = wire.find("\"subscriptionData\":").unwrap();
+        let qd_pos = wire.find("\"queueData\":").unwrap();
+        assert!(qd_pos < sub_pos, "queueData 先于 subscriptionData: wire={}", wire);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1526-1528 行组未订阅该 topic → filterData =
+    /// `"%s@%s is not online!"` 串（无 subscriptionData 键）。
+    #[test]
+    fn query_cq_group_offline_filter_data_not_online() {
+        let (ctx, store, dir) = query_cq_deps("off");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("OffT");
+        cfg.write_queue_nums = 1;
+        cfg.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        put_one_message(&store, "OffT", 0, b"o-0");
+        // OffG 注册订阅的是 OtherT，非 OffT → findSubscriptionData(OffG, OffT) null。
+        let mut subs = std::collections::HashMap::new();
+        subs.insert("OtherT".to_string(), ("TagA".to_string(), 1i64));
+        ctx.consumer_manager
+            .register_consumer_with_subscription("OffG", "cid-2", "", &subs);
+
+        let resp = handle_query_consume_queue(&store, &ctx,
+            &query_cq_request(Some("OffT"), 0, 0, 10, Some("OffG"), 99));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert!(wire.contains("\"filterData\":\"OffG@OffT is not online!\""), "wire={}", wire);
+        assert!(!wire.contains("\"subscriptionData\":"), "wire={}", wire);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :1572-1574 行 ext 地址分支：tagsCode ≤ -2147483649（`isExtAddr`
+    /// `ConsumeQueueExt.java:98-99`）且无 ext 文件 → `msg = "Cq extend not
+    /// exist!addr: " + tagsCode`，单元**仍入列**（:1576 行 add 恒执行），
+    /// eval 保持 false。直写 CQ 单元构造 ext 地址（先落一条真消息建档）。
+    #[test]
+    fn query_cq_ext_addr_unit_msgs_not_exist() {
+        let (ctx, store, dir) = query_cq_deps("ext");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("ExtT");
+        cfg.write_queue_nums = 1;
+        cfg.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        // 先落一条真消息 → dispatch 建档 + 建 CQ 队列（get_consume_queue 纯查）。
+        put_one_message(&store, "ExtT", 0, b"e-0");
+        // 再直写 ext 地址单元（tagsCode = -2147483650 ≤ MAX_ADDR = -2147483649）。
+        let cq = store.get_consume_queue("ExtT", 0).expect("put 后队列在档");
+        {
+            let g = cq.lock().unwrap();
+            assert!(g.put_message_position_index(-2147483650, 128, 96));
+        }
+        let resp = handle_query_consume_queue(&store, &ctx,
+            &query_cq_request(Some("ExtT"), 0, 0, 10, None, 100));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        // 单元 0：真消息，tagsCode 无 TAGS 属性 → 0（非 ext，无 msg 键）。
+        assert!(wire.contains("\"tagsCode\":0}"), "wire={}", wire);
+        // 单元 1：ext 地址 → msg 串（getExt 无 ext 文件恒 null）。
+        assert!(wire.contains("\"msg\":\"Cq extend not exist!addr: -2147483650\""), "wire={}", wire);
+        // 两单元均入列（Java :1551-1553/:1576 行 add 恒执行），eval 恒 false。
+        assert_eq!(wire.matches("\"eval\":false").count(), 2, "wire={}", wire);
+        assert!(!wire.contains("\"eval\":true"), "wire={}", wire);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 落单条消息进 (topic, queueId)（317 e2e 同款直写形态）。
+    fn put_one_message(
+        store: &crate::store::default_message_store::DefaultMessageStore,
+        topic: &str,
+        queue_id: i32,
+        body: &[u8],
+    ) {
+        let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+        let mut ext = crate::common::message::MessageExt::new(topic, body.to_vec(), host);
+        ext.queue_id = queue_id;
+        let mut inner = crate::common::message::MessageExtBrokerInner::from_ext(ext);
+        store.put_message(&mut inner);
+        store.dispatch_commit_log();
     }
 }
