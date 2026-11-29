@@ -33,7 +33,7 @@ use arookieofcMQ::broker::admin_processor::{
     handle_query_topic_consume_by_who, handle_lock_batch_mq, handle_reset_offset,
     handle_search_offset_by_timestamp,
     handle_delete_subscription_group, handle_get_all_subscription_group,
-    handle_unlock_batch_mq,
+    handle_get_topic_stats_info, handle_unlock_batch_mq,
     handle_update_and_create_subscription_group, handle_update_and_create_topic,
     handle_update_broker_config, handle_view_broker_stats_data,
 };
@@ -523,6 +523,17 @@ fn main() {
         broker.register_processor(
             RequestCode::DeleteSubscriptionGroup,
             Arc::new(move |req| handle_delete_subscription_group(&cc207, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :184-185 行）202 →
+        // getTopicStatsInfo：header 解码 → selectTopicConfig null →
+        // TOPIC_NOT_EXIST + remark → 逐写队列组 MessageQueue + TopicOffset
+        //（min/max 箝 0、timestamp 仅 max>0 时查 max-1）→ TopicStatsTable
+        // encode 整包回 body。状态源 client_ctx + message_store。
+        let cc202 = client_ctx.clone();
+        let st202 = ctx.message_store.clone();
+        broker.register_processor(
+            RequestCode::GetTopicStatsInfo,
+            Arc::new(move |req| handle_get_topic_stats_info(&cc202, &st202, "broker-a", req)),
         );
         // Java: AdminBrokerProcessor 分发（4.9.2 tag :160-163 行）25/26 →
         // updateBrokerConfig / getBrokerConfig：25 body 解析 Properties 后

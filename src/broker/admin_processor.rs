@@ -322,6 +322,20 @@
 //!   persist）→ removeOffset 门 → `removeOffset(group)` →
 //!   autoDeleteUnusedStats 门（Java 默认 false；Rust 恒调等价可观察面）
 //!   → SUCCESS + remark null。
+//! - code 202 → `getTopicStatsInfo`（`:184-185 行 case` + `:735-782 行`）：
+//!   header 解码（Err → SYSTEM_ERROR 直落）→ `selectTopicConfig` null →
+//!   `TOPIC_NOT_EXIST` + remark `topic[...] not exist`（:743-747 行）→
+//!   逐**写**队列（:750 行上界 `getWriteQueueNums`）组
+//!   `MessageQueue`（topic/brokerName/queueId 三 setter）+
+//!   `TopicOffset`（min/max `<0` 箝 0 :758-763 行；timestamp 仅
+//!   `max > 0` 时取 `getMessageStoreTimeStamp(topic, i, max-1)` :765-768
+//!   行，否则 0）→ `TopicStatsTable.encode()` 整包回 body + SUCCESS +
+//!   remark null（:777-781 行）。wire 面：`TopicStatsTable.java:23-33`
+//!   行（单字段 `HashMap<MessageQueue, TopicOffset> offsetTable`，
+//!   extends RemotingSerializable 无自定义序列化器 → 线形
+//!   `{"offsetTable":{…}}`）；键仍 [`encode_message_queue_key`] 裸对象
+//!   字面量，值 `TopicOffset.java:19-22` 行三 long 字母序
+//!   `lastUpdateTimestamp/maxOffset/minOffset`（fastjson bean 序）。
 //!
 //! 响应约定（同仓 `processor.rs` 处理器惯例）：响应恒以请求 `opaque` 配对
 //! （`RemotingCommand::create_response(code, request.opaque)`；net 层再统一
@@ -759,6 +773,29 @@ pub struct TransportConsumeStats {
     pub consume_tps: f64,
 }
 
+/// Java: `org.apache.rocketmq.common.admin.TopicOffset`
+///（`TopicOffset.java:19-22` 行：三 `long` 原始字段，初值 0，恒写线字节）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransportTopicOffset {
+    /// Java: `minOffset`
+    pub min_offset: i64,
+    /// Java: `maxOffset`
+    pub max_offset: i64,
+    /// Java: `lastUpdateTimestamp`
+    pub last_update_timestamp: i64,
+}
+
+/// Java: `org.apache.rocketmq.common.admin.TopicStatsTable`
+///（`TopicStatsTable.java:23-33` 行全文：单字段
+/// `HashMap<MessageQueue, TopicOffset> offsetTable`，extends
+/// RemotingSerializable 无自定义序列化器）。
+/// BTreeMap 为 D2 约定的确定性键序替身（Java HashMap 无序，测试面不依赖顺序）。
+#[derive(Debug, Clone, Default)]
+pub struct TransportTopicStatsTable {
+    /// Java: `offsetTable`
+    pub offset_table: std::collections::BTreeMap<TransportMessageQueue, TransportTopicOffset>,
+}
+
 impl TransportConsumeStats {
     /// Java: `ConsumeStats#computeTotalDiff` —— plain `+=` 逐项
     /// `brokerOffset - consumerOffset`（无箝位；wrapping 对齐 Java long 回绕，
@@ -893,6 +930,30 @@ fn encode_offset_wrapper(w: &TransportOffsetWrapper) -> String {
         "{{\"brokerOffset\":{},\"consumerOffset\":{},\"lastTimestamp\":{}}}",
         w.broker_offset, w.consumer_offset, w.last_timestamp
     )
+}
+
+/// Java: `TopicOffset` 线形 —— `TopicOffset.java:19-22` 行三 long 字段
+/// fastjson bean 字母序 `lastUpdateTimestamp/maxOffset/minOffset`，恒写（含 0）。
+fn encode_topic_offset(o: &TransportTopicOffset) -> String {
+    format!(
+        "{{\"lastUpdateTimestamp\":{},\"maxOffset\":{},\"minOffset\":{}}}",
+        o.last_update_timestamp, o.max_offset, o.min_offset
+    )
+}
+
+/// Java: `TopicStatsTable.encode()` 线形（RemotingSerializable 整包
+/// fastjson）—— 单键 `offsetTable` 包 Map（`TopicStatsTable.java:24` 行）；
+/// 条目键为 [`encode_message_queue_key`] 裸对象字面量（MapSerializer
+/// 非 bean 键形，41 波同款），值 [`encode_topic_offset`]。空表 →
+/// `"offsetTable":{}`。
+fn encode_topic_stats_table(t: &TransportTopicStatsTable) -> String {
+    let entries = t
+        .offset_table
+        .iter()
+        .map(|(mq, o)| format!("{}:{}", encode_message_queue_key(mq), encode_topic_offset(o)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"offsetTable\":{{{}}}}}", entries)
 }
 
 /// Java: `ConsumeStats.encode()` 线形 —— 字段字母序 `consumeTps/offsetTable`；
@@ -3555,6 +3616,99 @@ pub fn handle_delete_subscription_group(
     with_broker_stats_manager(|m| m.on_group_deleted(&header.group_name));
     // Java :730-731 行 SUCCESS + setRemark(null)。
     let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    resp.remark = None;
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// 202 GET_TOPIC_STATS_INFO —— 对齐 `AdminBrokerProcessor#getTopicStatsInfo`
+// ---------------------------------------------------------------------------
+
+/// Java: `getTopicStatsInfo(ctx, request)`
+///（`AdminBrokerProcessor.java:735-782`，4.9.2 tag；分发 `:184-185 行` case）。
+///
+/// - :737 行：`createResponseCommand(null)`；
+/// - :738-739 行：`GetTopicStatsInfoRequestHeader` 解码（Err → SYSTEM_ERROR
+///   直落，`@CFNotNull topic` 缺键 remark = decode 消息）；
+/// - :741-747 行：`selectTopicConfig(topic)` null → `TOPIC_NOT_EXIST` +
+///   remark `topic[...] not exist` 直返；
+/// - :749-775 行：`TopicStatsTable` 建包；循环上界 =
+///   **writeQueueNums**（:750 行，与 317 读界异）。逐队列
+///   `MessageQueue`（topic / brokerName=brokerConfig / queueId=i 三 setter
+///   :751-754 行）+ `TopicOffset`：min = `getMinOffsetInQueue` `<0` 箝 0
+///   （:757-759 行）；max = `getMaxOffsetInQueue` `<0` 箝 0（:761-763 行）；
+///   timestamp 仅 `max > 0` 时取 `getMessageStoreTimeStamp(topic, i, max-1)`
+///   （:765-768 行；查消息缺 → Rust 侧 -1 落线即 Java `getStoreTime`
+///   fallback 同面），否则 0；
+/// - :774 行：`offsetTable.put(mq, topicOffset)`；
+/// - :777-781 行：`encode()` 整包回 body + SUCCESS + `setRemark(null)`。
+///
+/// wire 面（模块 doc 202 条）：键 [`encode_message_queue_key`] 裸对象
+/// 字面量；值三 long 字母序 `lastUpdateTimestamp/maxOffset/minOffset`。
+pub fn handle_get_topic_stats_info(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    broker_name: &str,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :737 行 createResponseCommand(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+    // Java :738-739 行 header 解码（Err → SYSTEM_ERROR 直落）。
+    let header = match crate::common::protocol_header::GetTopicStatsInfoRequestHeader::from_ext_fields(
+        request,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :741-742 行 topic 取值 + selectTopicConfig。
+    let topic = header.topic.as_str();
+    let topic_config = ctx.topic_config_manager.select_topic_config(topic);
+    // Java :743-747 行 null → TOPIC_NOT_EXIST + remark 直返。
+    let Some(topic_config) = topic_config else {
+        resp.code = ResponseCode::TopicNotExist as i32;
+        resp.remark = Some(format!("topic[{}] not exist", topic));
+        return resp;
+    };
+    // Java :749 行 TopicStatsTable 建包。
+    let mut topic_stats_table = TransportTopicStatsTable::default();
+    // Java :750 行循环上界 = writeQueueNums（写队列数）。
+    for i in 0..topic_config.write_queue_nums {
+        // Java :751-754 行 MessageQueue 三 setter。
+        let mq = TransportMessageQueue {
+            topic: topic.to_string(),
+            broker_name: broker_name.to_string(),
+            queue_id: i,
+        };
+        // Java :756 行 TopicOffset = new。
+        let mut topic_offset = TransportTopicOffset::default();
+        // Java :757-759 行 min < 0 → 0。
+        let mut min = store.get_min_offset_in_queue(topic, i);
+        if min < 0 {
+            min = 0;
+        }
+        // Java :761-763 行 max < 0 → 0。
+        let mut max = store.get_max_offset_in_queue(topic, i);
+        if max < 0 {
+            max = 0;
+        }
+        // Java :765-768 行 timestamp 仅 max > 0 时取（查消息缺 → -1 落线，
+        // Java getStoreTime fallback 同面）。
+        let mut timestamp = 0;
+        if max > 0 {
+            timestamp = store.get_message_store_timestamp(topic, i, max - 1);
+        }
+        // Java :770-774 行三 setter + offsetTable.put。
+        topic_offset.min_offset = min;
+        topic_offset.max_offset = max;
+        topic_offset.last_update_timestamp = timestamp;
+        topic_stats_table.offset_table.insert(mq, topic_offset);
+    }
+    // Java :777-781 行 encode 整包回 body + SUCCESS + setRemark(null)。
+    resp.code = ResponseCode::Success as i32;
+    resp.body = Some(encode_topic_stats_table(&topic_stats_table).into_bytes());
     resp.remark = None;
     resp
 }
@@ -8130,5 +8284,172 @@ mod tests {
         let s = std::str::from_utf8(&body).unwrap();
         assert!(!s.contains("\"G9\":"), "删除后 201 wrapper 不含该组");
         assert!(s.contains(&sgc_json("TOOLS_CONSUMER")), "系统组种子保留");
+    }
+
+    // --- 202 GET_TOPIC_STATS_INFO（AdminBrokerProcessor.java:735-782 行） ---
+
+    /// 202 装配：全新 ClientManageContext + 临时 store（consume_stats_deps2
+    /// 同款，dir 调用方清理）。
+    fn topic_stats_deps(
+        tag: &str,
+    ) -> (
+        crate::broker::client_manager::ClientManageContext,
+        crate::store::default_message_store::DefaultMessageStore,
+        std::path::PathBuf,
+    ) {
+        let ctx = crate::broker::client_manager::ClientManageContext::new();
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin202_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        (ctx, store, dir)
+    }
+
+    /// Java :743-747 行：selectTopicConfig null → TOPIC_NOT_EXIST +
+    /// remark `topic[...] not exist` 直返（无 body）。
+    #[test]
+    fn topic_stats_topic_not_exist_face() {
+        let (ctx, store, dir) = topic_stats_deps("notexist");
+        let resp = handle_get_topic_stats_info(&ctx, &store, "broker-a",
+            &admin_request(RequestCode::GetTopicStatsInfo, &[("topic", "NoT")], 714));
+        assert_eq!(resp.code, RC::TopicNotExist as i32);
+        assert_eq!(resp.opaque, 714);
+        assert_eq!(resp.remark.as_deref(), Some("topic[NoT] not exist"));
+        assert!(resp.body.is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :738-739 行：`@CFNotNull` topic 缺键 → decode 异常 →
+    /// SYSTEM_ERROR 直落，remark = decode 消息。
+    #[test]
+    fn topic_stats_header_decode_error_system_error() {
+        let (ctx, store, dir) = topic_stats_deps("hdr");
+        let resp = handle_get_topic_stats_info(&ctx, &store, "broker-a",
+            &admin_request(RequestCode::GetTopicStatsInfo, &[], 715));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 715);
+        assert_eq!(resp.remark.as_deref(), Some("topic is null"));
+        assert!(resp.body.is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :749-781 行快乐路径：写 3 队列配置 → 逐队列回码（写界非读界）
+    /// → 线形逐字段对位（键裸对象字面量 + 值三 long 字母序）。空队列面：
+    /// min/max 均 0 箝位、timestamp 0（max>0 门不进）。
+    #[test]
+    fn topic_stats_happy_path_wire_shape_write_bound() {
+        let (ctx, store, dir) = topic_stats_deps("happy");
+        // 读 1 写 3：循环上界 = writeQueueNums（Java :750 行）。
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("WT");
+        cfg.write_queue_nums = 3;
+        cfg.read_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+
+        let resp = handle_get_topic_stats_info(&ctx, &store, "broker-a",
+            &admin_request(RequestCode::GetTopicStatsInfo, &[("topic", "WT")], 716));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 716);
+        assert!(resp.remark.is_none());
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(wire,
+            "{\"offsetTable\":{\
+{\"brokerName\":\"broker-a\",\"queueId\":0,\"topic\":\"WT\"}:{\"lastUpdateTimestamp\":0,\"maxOffset\":0,\"minOffset\":0},\
+{\"brokerName\":\"broker-a\",\"queueId\":1,\"topic\":\"WT\"}:{\"lastUpdateTimestamp\":0,\"maxOffset\":0,\"minOffset\":0},\
+{\"brokerName\":\"broker-a\",\"queueId\":2,\"topic\":\"WT\"}:{\"lastUpdateTimestamp\":0,\"maxOffset\":0,\"minOffset\":0}}}",
+            "wire={}", wire);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :757-768 行取数链：落盘 2 条 queue0 + 1 条 queue1 → dispatch 后
+    /// queue0 max=2/timestamp=queue0 末条（max-1=1 索引）、queue1 max=1；
+    /// queue2 无消息 max=0 → timestamp 门不进。min 侧：空 CQ → 0。
+    #[test]
+    fn topic_stats_store_backed_values_timestamp_gate() {
+        let (ctx, store, dir) = topic_stats_deps("store");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("ST");
+        cfg.write_queue_nums = 3;
+        cfg.read_queue_nums = 3;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        let host = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911);
+        for i in 0..2 {
+            let mut ext = crate::common::message::MessageExt::new("ST", format!("b{}", i).into_bytes(), host);
+            ext.queue_id = 0;
+            let mut inner = crate::common::message::MessageExtBrokerInner::from_ext(ext);
+            store.put_message(&mut inner);
+        }
+        {
+            let mut ext = crate::common::message::MessageExt::new("ST", vec![9u8], host);
+            ext.queue_id = 1;
+            let mut inner = crate::common::message::MessageExtBrokerInner::from_ext(ext);
+            store.put_message(&mut inner);
+        }
+        store.dispatch_commit_log();
+
+        let resp = handle_get_topic_stats_info(&ctx, &store, "broker-a",
+            &admin_request(RequestCode::GetTopicStatsInfo, &[("topic", "ST")], 717));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        // queue0：max=2 → timestamp = getMessageStoreTimeStamp(ST, 0, 1)
+        //（queue0 末条 storeTimestamp >0）；queue1：max=1 → 同门进
+        //（时间戳同批 >0）；queue2：max=0 → 门不进 timestamp=0。
+        let ts0 = store.get_message_store_timestamp("ST", 0, 1);
+        let ts1 = store.get_message_store_timestamp("ST", 1, 0);
+        assert!(ts0 > 0 && ts1 > 0, "ts0={} ts1={}", ts0, ts1);
+        assert!(wire.contains(
+            &format!("{{\"brokerName\":\"broker-a\",\"queueId\":0,\"topic\":\"ST\"}}:{{\"lastUpdateTimestamp\":{},\"maxOffset\":2,\"minOffset\":0}}", ts0)),
+            "wire={}", wire);
+        assert!(wire.contains(
+            &format!("{{\"brokerName\":\"broker-a\",\"queueId\":1,\"topic\":\"ST\"}}:{{\"lastUpdateTimestamp\":{},\"maxOffset\":1,\"minOffset\":0}}", ts1)),
+            "wire={}", wire);
+        assert!(wire.contains(
+            "{\"brokerName\":\"broker-a\",\"queueId\":2,\"topic\":\"ST\"}:{\"lastUpdateTimestamp\":0,\"maxOffset\":0,\"minOffset\":0}"),
+            "wire={}", wire);
+        assert_eq!(wire.matches("\"topic\":\"ST\"").count(), 3, "wire={}", wire);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :751-754 行 brokerName 面：handler 参数原样落线键（注册侧
+    /// "broker-a"，与 208 consume-stats 同形）。
+    #[test]
+    fn topic_stats_broker_name_param_lands_in_wire_keys() {
+        let (ctx, store, dir) = topic_stats_deps("bname");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("BN");
+        cfg.write_queue_nums = 1;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        let resp = handle_get_topic_stats_info(&ctx, &store, "broker-a",
+            &admin_request(RequestCode::GetTopicStatsInfo, &[("topic", "BN")], 718));
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert!(wire.contains("{\"brokerName\":\"broker-a\",\"queueId\":0,\"topic\":\"BN\"}"), "wire={}", wire);
+        assert!(!wire.contains("broker-b"), "无杂名");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java :777-781 行 wire 包装面：单键 `offsetTable` 整包；空写队列
+    /// 配置 → `"offsetTable":{}`（MapSerializer 空表形）+ SUCCESS。
+    #[test]
+    fn topic_stats_zero_write_queues_empty_offset_table() {
+        let (ctx, store, dir) = topic_stats_deps("zero");
+        let mut cfg = crate::broker::client_manager::TopicConfig::new("ZT");
+        cfg.write_queue_nums = 0;
+        ctx.topic_config_manager.update_topic_config(cfg);
+        let resp = handle_get_topic_stats_info(&ctx, &store, "broker-a",
+            &admin_request(RequestCode::GetTopicStatsInfo, &[("topic", "ZT")], 719));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.remark.is_none());
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(wire, "{\"offsetTable\":{}}", "wire={}", wire);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
