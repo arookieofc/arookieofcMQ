@@ -67,6 +67,19 @@
 //!   （空出 `[]`）；循环上界 `i < count * 20`（Java int 乘法回绕，count ≤ 0 →
 //!   空列表）。偏差：ExpressionMessageFilter（:1533-1535）仅服务 ext 单元
 //!   eval 判定，本移植无 ext 文件不可达 → 不装配。
+//! - code 322 → `getConsumerConnectionList`（`AdminBrokerProcessor.java:186-187 行
+//!   case` + `:784-823 行`，4.9.2 tag）：`GetConsumerConnectionListRequestHeader`
+//!   解码（:786-787 行，`@CFNotNull` consumerGroup 缺键 → decode 异常 →
+//!   SYSTEM_ERROR 直落）→ `getConsumerGroupInfo` null → `CONSUMER_NOT_ONLINE`
+//!   + `"the consumer group[%s] not online"`（:788-789/:820-823 行）→ 在线 →
+//!   `ConsumerConnection` 装配（三元直取 + `getSubscriptionTable().putAll`
+//!   整表 + 逐通道 `Connection`，:790-806 行）→ `setBody(encode())` +
+//!   `SUCCESS` + remark null（:807-811 行）。线字节（fastjson 1.2.83）：
+//!   外层字母序 `connectionSet/consumeFromWhere?/consumeType?/messageModel?/
+//!   subscriptionTable`（集合字段恒写，空出 `[]`/`{}`；三组级枚举 null 不写）；
+//!   `Connection` 字母序 `clientAddr/clientId/language?/version`（version
+//!   primitive 恒写含 0）；`subscriptionTable` 键序 = 迭代序（无默认排序），
+//!   值经 `SubscriptionData` TAG 重建。
 //!
 //! 4.9.2 基线注：该 tag 的 222 处理是无条件直转形态（无服务端开关、无角色门；
 //! `ResetOffsetRequestHeader` 仅 `topic/group/timestamp/isForce` 四字段）——
@@ -1009,6 +1022,193 @@ pub fn handle_query_consume_queue(
     resp
 }
 
+// ---------------------------------------------------------------------------
+// 322 GET_CONSUMER_CONNECTION_LIST（Java :186-187 行 case + :784-823 行
+// getConsumerConnectionList，4.9.2 tag）
+// ---------------------------------------------------------------------------
+
+/// Java: `org.apache.rocketmq.common.protocol.body.Connection`
+///（`Connection.java` 全文，4.9.2 tag）—— 单通道投影：
+/// `String clientId / String clientAddr / LanguageCode language / int version`。
+/// Java 无 equals/hashCode → `HashSet<Connection>` 以对象身份去重；本移植
+/// 通道键即 clientId（std-only channel 简化，见 `ClientChannelInfo` 注），
+/// 同组不可能重复，语义一致。
+#[derive(Debug, Clone, Default)]
+pub struct TransportConnection {
+    /// Java: `clientId`（心跳 clientID）
+    pub client_id: String,
+    /// Java: `clientAddr`（`RemotingHelper.parseChannelRemoteAddr(channel)`；
+    /// null channel → ""，恒非 null 恒写线）
+    pub client_addr: String,
+    /// Java: `language`（心跳协议头；None = Java null → 不写线）
+    pub language: Option<LanguageCode>,
+    /// Java: `version`（int primitive，恒写含 0）
+    pub version: i32,
+}
+
+/// Java: `org.apache.rocketmq.common.protocol.body.ConsumerConnection`
+///（`ConsumerConnection.java` 全文，4.9.2 tag）：
+/// `HashSet<Connection> connectionSet / ConcurrentMap<String,SubscriptionData>
+/// subscriptionTable / ConsumeType consumeType / MessageModel messageModel /
+/// ConsumeFromWhere consumeFromWhere`。`computeMinVersion()` 不在 322 调用面
+///（仅 getConsumerStatus 用），minVersion 不装配。
+#[derive(Debug, Clone, Default)]
+pub struct TransportConsumerConnection {
+    /// Java: `connectionSet`（HashSet；List/集合字段非 null 即写，空出 `[]`）
+    pub connection_set: Vec<TransportConnection>,
+    /// Java: `subscriptionTable`（组订阅表；Map 非 null 即写，空出 `{}`）
+    /// topic → (subString, subVersion) 精简形（读时按 TAG 语义重建
+    /// SubscriptionData，见 321 同款注）
+    pub subscription_table: Vec<(String, (String, i64))>,
+    /// Java: `consumeType`（组级三元；None = Java null → 不写线）
+    pub consume_type: Option<crate::common::heartbeat_data::ConsumeType>,
+    /// Java: `messageModel`（同上）
+    pub message_model: Option<crate::common::heartbeat_data::MessageModel>,
+    /// Java: `consumeFromWhere`（同上）
+    pub consume_from_where: Option<crate::common::heartbeat_data::ConsumeFromWhere>,
+}
+
+/// Java: `ConsumerConnection.encode()` 线形（fastjson 1.2.83）——
+/// bean 字段字母序 `connectionSet/consumeFromWhere?/consumeType?/
+/// messageModel?/subscriptionTable`；`connectionSet`（HashSet）与
+/// `subscriptionTable`（ConcurrentHashMap）是集合字段恒写（空出 `[]`/`{}`）；
+/// 三组级枚举为引用，null 不写。`Connection` 内层字母序
+/// `clientAddr/clientId/language?/version`（version 是 int primitive 恒写
+/// 含 0；language 为枚举引用 null 不写）。`subscriptionTable` 的
+/// `MapSerializer`（MapSerializer.java:227-238）键序 = 迭代序（无默认排序）
+/// → 测试须以成员断言；值是 bean → 走 `SubscriptionData#to_json`
+///（与心跳同源同形）。
+fn encode_consumer_connection_body(body: &TransportConsumerConnection) -> Vec<u8> {
+    let mut s = String::from("{");
+    // connectionSet —— 恒写（空出 []）。fastjson HashSet 走 CollectionSerializer
+    // 逐元素 write；Rust Vec 序 = 快照通道表序（Java HashMap 值序无序）。
+    s.push_str("\"connectionSet\":[");
+    for (i, c) in body.connection_set.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        // Connection 字母序：clientAddr/clientId/language?/version
+        s.push_str(&format!("{{\"clientAddr\":\"{}\",", json_escape(&c.client_addr)));
+        s.push_str(&format!("\"clientId\":\"{}\"", json_escape(&c.client_id)));
+        if let Some(l) = &c.language {
+            s.push_str(&format!(",\"language\":\"{}\"", l.name()));
+        }
+        s.push_str(&format!(",\"version\":{}}}", c.version));
+    }
+    s.push(']');
+    if let Some(v) = &body.consume_from_where {
+        s.push_str(&format!(
+            ",\"consumeFromWhere\":\"{}\"",
+            v.as_str()
+        ));
+    }
+    if let Some(v) = &body.consume_type {
+        s.push_str(&format!(",\"consumeType\":\"{}\"", v.as_str()));
+    }
+    if let Some(v) = &body.message_model {
+        s.push_str(&format!(",\"messageModel\":\"{}\"", v.as_str()));
+    }
+    // subscriptionTable —— 恒写（空出 {}）。键序 = 迭代序（无默认排序）。
+    s.push_str(",\"subscriptionTable\":{");
+    for (i, (topic, (sub_string, sub_version))) in body.subscription_table.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        // 裸键对象字面量：MapSerializer 227-238 行 `serializer.write(entryKey)`
+        //—— 键按字符串字面量写出（同 317 裸键线形）。
+        s.push_str(&format!("\"{}\":", json_escape(topic)));
+        let mut sub = crate::common::heartbeat_data::SubscriptionData::new();
+        sub.topic = Some(topic.clone());
+        sub.sub_string = Some(sub_string.clone());
+        sub.sub_version = *sub_version;
+        if sub_string != crate::common::heartbeat_data::SubscriptionData::SUB_ALL
+            && !sub_string.trim().is_empty()
+        {
+            sub.tags_set = sub_string
+                .split("||")
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+        }
+        s.push_str(&sub.to_json());
+    }
+    s.push_str("}}");
+    s.into_bytes()
+}
+
+/// Java: `getConsumerConnectionList`（`AdminBrokerProcessor.java:784-823`，
+/// 4.9.2 tag）。签名取 Java 装配侧所需面：消费会话表（std-only 无
+/// BrokerController，`Arc<ClientManageContext>` 注入，见 main.rs 装配）。
+///
+/// - :784 行：`createResponseCommand(null)`；
+/// - :786-787 行：`GetConsumerConnectionListRequestHeader` 解码
+///   （`@CFNotNull` consumerGroup 缺键 → `decodeCommandCustomHeader`
+///   抛 `RemotingCommandException("the custom field <consumerGroup> is null")`
+///   —— 分发层 `processRequest` catch 后 SYSTEM_ERROR 直落，仓内 315/317/321
+///   同款）；
+/// - :788-789 行：`getConsumerGroupInfo(group)` null → `CONSUMER_NOT_ONLINE(206)`
+///   + remark `"the consumer group[%s] not online"` 直返（:820-823 行）；
+/// - :790-810 行：组在线 → `ConsumerConnection` 逐字段装配：
+///   `setConsumeFromWhere/setConsumeType/setMessageModel`（:791-793 行组级
+///   三元直取）→ `getSubscriptionTable().putAll`（:795 行整表拷贝）→
+///   逐通道 `Connection`（:798-806 行 clientId/language/version +
+///   `parseChannelRemoteAddr` 的 clientAddr）→ `setBody(encode())`（:807-809 行）
+///   → `SUCCESS` + `setRemark(null)`（:810-811 行）。
+pub fn handle_get_consumer_connection_list(
+    ctx: &crate::broker::client_manager::ClientManageContext,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :786-787 行 header 解码（Err → SYSTEM_ERROR 直落）。
+    let header =
+        match crate::common::protocol_header::GetConsumerConnectionListRequestHeader::from_ext_fields(request)
+        {
+            Ok(h) => h,
+            Err(e) => {
+                let mut resp =
+                    RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+                resp.remark = Some(e);
+                return resp;
+            }
+        };
+    // Java :788-789 行组会话 null → CONSUMER_NOT_ONLINE + remark 直返。
+    let Some(info) = ctx.consumer_manager.get_consumer_group_info(&header.consumer_group) else {
+        let mut resp =
+            RemotingCommand::create_response(ResponseCode::ConsumerNotOnline, request.opaque);
+        resp.remark = Some(format!(
+            "the consumer group[{}] not online",
+            header.consumer_group
+        ));
+        return resp;
+    };
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    // Java :790-810 行 ConsumerConnection 装配。
+    let mut body = TransportConsumerConnection {
+        consume_type: info.consume_type,
+        message_model: info.message_model,
+        consume_from_where: info.consume_from_where,
+        ..Default::default()
+    };
+    // Java :795 行 getSubscriptionTable().putAll —— 整表拷贝（Map 键序 =
+    // 迭代序；HashMap 迭代无序 → Vec 序，测试成员断言）。
+    let subs = ctx
+        .consumer_manager
+        .find_subscription_table(&header.consumer_group);
+    body.subscription_table = subs.into_iter().collect();
+    // Java :798-806 行逐通道 Connection：clientId/language/version + 地址。
+    // channel_addrs 缺失 → ""（parseChannelRemoteAddr null channel 回落）。
+    for c in &info.connections {
+        body.connection_set.push(TransportConnection {
+            client_id: c.client_id.clone(),
+            client_addr: c.client_addr.clone().unwrap_or_default(),
+            language: c.language,
+            version: c.version,
+        });
+    }
+    // Java :807-811 行 setBody(encode()) + SUCCESS + setRemark(null)。
+    resp.body = Some(encode_consumer_connection_body(&body));
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1584,7 +1784,8 @@ mod tests {
         let mut subs = std::collections::HashMap::new();
         subs.insert("OtherT".to_string(), ("TagA".to_string(), 1i64));
         ctx.consumer_manager
-            .register_consumer_with_subscription("GuardG", "cid-1", "", &subs);
+            .register_consumer_with_subscription("GuardG", "cid-1", "",
+                None, 0, None, None, None, &subs);
         ctx.consumer_offset_manager.commit_offset("", "GuardG", "GuardT", 0, 5);
 
         let resp = handle_get_broker_consume_stats(&ctx, &store, "broker-a", "127.0.0.1:10911",
@@ -1651,7 +1852,8 @@ mod tests {
         let mut subs = std::collections::HashMap::new();
         subs.insert("E2eT".to_string(), ("TagA".to_string(), 1i64));
         ctx.consumer_manager
-            .register_consumer_with_subscription("E2eG", "cid-9", "", &subs);
+            .register_consumer_with_subscription("E2eG", "cid-9", "",
+                None, 0, None, None, None, &subs);
         // 落盘 2 条到 E2eT/queue0 → dispatch 后 max=2、时间戳可查。
         for i in 0..2 {
             let host = std::net::SocketAddrV4::new(
@@ -1928,7 +2130,8 @@ mod tests {
         let mut subs = std::collections::HashMap::new();
         subs.insert("SubT".to_string(), ("TagA || TagB".to_string(), 7i64));
         ctx.consumer_manager
-            .register_consumer_with_subscription("SubG", "cid-1", "", &subs);
+            .register_consumer_with_subscription("SubG", "cid-1", "",
+                None, 0, None, None, None, &subs);
 
         let resp = handle_query_consume_queue(&store, &ctx,
             &query_cq_request(Some("SubT"), 0, 0, 10, Some("SubG"), 98));
@@ -1963,7 +2166,8 @@ mod tests {
         let mut subs = std::collections::HashMap::new();
         subs.insert("OtherT".to_string(), ("TagA".to_string(), 1i64));
         ctx.consumer_manager
-            .register_consumer_with_subscription("OffG", "cid-2", "", &subs);
+            .register_consumer_with_subscription("OffG", "cid-2", "",
+                None, 0, None, None, None, &subs);
 
         let resp = handle_query_consume_queue(&store, &ctx,
             &query_cq_request(Some("OffT"), 0, 0, 10, Some("OffG"), 99));
@@ -2022,5 +2226,168 @@ mod tests {
         let mut inner = crate::common::message::MessageExtBrokerInner::from_ext(ext);
         store.put_message(&mut inner);
         store.dispatch_commit_log();
+    }
+
+    // --- 322 GET_CONSUMER_CONNECTION_LIST（AdminBrokerProcessor.java:784-823 行） ---
+
+    /// 322 请求构造：consumerGroup 单字段。
+    fn conn_request(group: Option<&str>, opaque: i64) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::GetConsumerConnectionList);
+        if let Some(g) = group {
+            req.set_ext_field("consumerGroup", g);
+        }
+        req.opaque = opaque;
+        req
+    }
+
+    /// 322 装配：全新 ClientManageContext（无 store 依赖）。
+    fn conn_ctx() -> crate::broker::client_manager::ClientManageContext {
+        crate::broker::client_manager::ClientManageContext::new()
+    }
+
+    /// 组在线：真心跳注册链路（client_manage_processor body 路径）——
+    /// 组级三元 + 通道 language/version 均经 `ConsumerData`/协议头透传。
+    fn register_online(
+        ctx: &crate::broker::client_manager::ClientManageContext,
+        group: &str,
+        client_id: &str,
+        addr: &str,
+        topics: &[(&str, &str, i64)],
+    ) {
+        // hb_body 形态见 client_manager 测试；此处直接组 HeartbeatData JSON
+        //（带三元键，走 ConsumerData 解码）。
+        let mut s = format!(
+            "{{\"clientID\":\"{}\",\"consumerDataSet\":[{{\"groupName\":\"{}\"",
+            client_id, group
+        );
+        s.push_str(",\"consumeType\":\"CONSUME_PASSIVELY\",\"messageModel\":\"CLUSTERING\"");
+        s.push_str(",\"consumeFromWhere\":\"CONSUME_FROM_LAST_OFFSET\"");
+        s.push_str(",\"subscriptionDataSet\":[");
+        for (i, (topic, sub_string, ver)) in topics.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"topic\":\"{}\",\"subString\":\"{}\",\"subVersion\":{}}}",
+                topic, sub_string, ver
+            ));
+        }
+        s.push_str("],\"unitMode\":false}]}");
+        let mut req = RemotingCommand::create_request(RequestCode::HeartBeat);
+        req.language = crate::remoting::command::LanguageCode::Cpp;
+        req.version = 77;
+        req.set_ext_field("clientAddr", addr);
+        req.body = Some(s.into_bytes());
+        assert_eq!(
+            crate::broker::client_manager::client_manage_processor(ctx, &req).code,
+            ResponseCode::Success as i32
+        );
+    }
+
+    /// Java :788-789 行组会话 null → CONSUMER_NOT_ONLINE(206) + remark
+    /// `"the consumer group[%s] not online"`，无 body（:820-823 行）。
+    #[test]
+    fn conn_group_not_online() {
+        let ctx = conn_ctx();
+        let resp = handle_get_consumer_connection_list(&ctx, &conn_request(Some("OffG"), 301));
+        assert_eq!(resp.code, RC::ConsumerNotOnline as i32);
+        assert_eq!(resp.opaque, 301);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("the consumer group[OffG] not online")
+        );
+        assert!(resp.body.is_none(), "offline 无 body");
+    }
+
+    /// Java :786-787 行 header 解码：`@CFNotNull` consumerGroup 缺键 →
+    /// `decodeCommandCustomHeader` 抛 RemotingCommandException → 分发层
+    /// SYSTEM_ERROR 直落（仓内 315/317/321 同款），remark = decode 消息。
+    #[test]
+    fn conn_header_decode_error_system_error() {
+        let ctx = conn_ctx();
+        let resp = handle_get_consumer_connection_list(&ctx, &conn_request(None, 302));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 302);
+        assert_eq!(resp.remark.as_deref(), Some("consumerGroup is null"));
+        assert!(resp.body.is_none());
+    }
+
+    /// Java :790-811 行组在线 happy path：连接列表（clientAddr/clientId/
+    /// language/version 字母序 + 恒写 version）+ 组级三元回显 + 订阅表回显
+    ///（TAG 重建：tagsSet 按 "||" 切分）→ SUCCESS + body。
+    #[test]
+    fn conn_group_online_happy_path() {
+        let ctx = conn_ctx();
+        register_online(&ctx, "OnG", "cid-on", "10.0.0.9:30111",
+            &[("OnT", "TagA || TagB", 42)]);
+        let resp = handle_get_consumer_connection_list(&ctx, &conn_request(Some("OnG"), 303));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 303);
+        assert!(resp.remark.is_none(), "SUCCESS 后 setRemark(null)");
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+
+        // 外层字母序：connectionSet/consumeFromWhere/consumeType/messageModel/
+        // subscriptionTable —— 前缀线形断言键位。
+        assert!(wire.starts_with("{\"connectionSet\":"), "wire={}", wire);
+        // Connection 内层字母序 + language/version 自协议头透传。
+        assert!(
+            wire.contains("{\"clientAddr\":\"10.0.0.9:30111\",\"clientId\":\"cid-on\",\"language\":\"CPP\",\"version\":77}"),
+            "wire={}", wire
+        );
+        // 三元回显（CONSUME_PASSIVELY/CLUSTERING/CONSUME_FROM_LAST_OFFSET，
+        // 字母序 consumeFromWhere < consumeType < messageModel）。
+        assert!(
+            wire.contains("\"consumeFromWhere\":\"CONSUME_FROM_LAST_OFFSET\",\"consumeType\":\"CONSUME_PASSIVELY\",\"messageModel\":\"CLUSTERING\""),
+            "wire={}", wire
+        );
+        // 订阅表：成员断言（Map 键序 = 迭代序，无默认排序）；值经
+        // SubscriptionData 重建 —— subVersion 回显 + tagsSet 按 "||" 切分。
+        assert!(wire.contains("\"OnT\":{\"classFilterMode\":false"), "wire={}", wire);
+        assert!(wire.contains("\"subString\":\"TagA || TagB\",\"subVersion\":42"), "wire={}", wire);
+        assert!(wire.contains("\"tagsSet\":[\"TagA\",\"TagB\"]"), "wire={}", wire);
+        assert!(wire.contains("\"expressionType\":\"TAG\""), "wire={}", wire);
+    }
+
+    /// Java :790-810 行空订阅表形：心跳 ConsumerData 带**空** subscriptionDataSet
+    /// → 组在线但订阅表 `{}` 恒写 + 三元 null 全部缺键（ConsumerData 未带三元键
+    /// → Java null 不写线）+ Connection version primitive 恒写 0（协议头默认
+    /// version=0）、language 默认 JAVA 上线。连接 `[]` 形在 Java 不可达
+    ///（通道清空的组被 scan/unregister 一并删除），不作空数组断言。
+    #[test]
+    fn conn_group_online_empty_subscription_table() {
+        let ctx = conn_ctx();
+        let body = br#"{"clientID":"cid-e","consumerDataSet":[{"groupName":"EmptyG","subscriptionDataSet":[],"unitMode":false}]}"#;
+        let mut req = RemotingCommand::create_request(RequestCode::HeartBeat);
+        req.body = Some(body.to_vec());
+        assert_eq!(
+            crate::broker::client_manager::client_manage_processor(&ctx, &req).code,
+            RC::Success as i32
+        );
+        let resp = handle_get_consumer_connection_list(&ctx, &conn_request(Some("EmptyG"), 304));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(
+            wire,
+            "{\"connectionSet\":[{\"clientAddr\":\"\",\"clientId\":\"cid-e\",\"language\":\"JAVA\",\"version\":0}],\"subscriptionTable\":{}}"
+        );
+    }
+
+    /// Java :798-806 行多通道 + channel_addrs 命中：两条连接的 clientId 各自
+    /// 取地址表（member 断言 —— HashMap 值序无序）。
+    #[test]
+    fn conn_group_multi_channel_membership() {
+        let ctx = conn_ctx();
+        register_online(&ctx, "MultiG", "cid-m1", "10.0.0.1:1111", &[("MT", "*", 1)]);
+        register_online(&ctx, "MultiG", "cid-m2", "10.0.0.2:2222", &[("MT", "*", 1)]);
+        let resp = handle_get_consumer_connection_list(&ctx, &conn_request(Some("MultiG"), 305));
+        assert_eq!(resp.code, RC::Success as i32);
+        let wire = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert!(wire.contains("\"clientAddr\":\"10.0.0.1:1111\",\"clientId\":\"cid-m1\""), "wire={}", wire);
+        assert!(wire.contains("\"clientAddr\":\"10.0.0.2:2222\",\"clientId\":\"cid-m2\""), "wire={}", wire);
+        // 两条都在 connectionSet 数组内
+        let start = wire.find("\"connectionSet\":[").unwrap();
+        let end = wire.find("],\"consumeFromWhere\"").unwrap();
+        let set = &wire[start..end];
+        assert_eq!(set.matches("\"clientId\":").count(), 2, "set={}", set);
     }
 }
