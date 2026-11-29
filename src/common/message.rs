@@ -1830,6 +1830,16 @@ pub fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// Java: `System.nanoTime()`（put 计时面）—— std-only 微秒钟 stand-in。
+/// `StoreStatsService#recordPutMessage` 的 `entireTimeUs` 分桶入参
+///（<10/<50/<100/... 阈值为 us 级，毫秒钟过粗）。
+pub fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
 impl fmt::Display for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
