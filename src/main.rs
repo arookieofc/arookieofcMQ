@@ -30,8 +30,8 @@ use arookieofcMQ::broker::admin_processor::{
     handle_get_system_topic_list_from_broker, handle_get_earliest_msg_storetime,
     handle_get_max_offset, handle_get_min_offset, handle_query_consume_queue,
     handle_query_consume_time_span, handle_query_correction_offset,
-    handle_query_topic_consume_by_who, handle_lock_batch_mq, handle_reset_offset,
-    handle_search_offset_by_timestamp,
+    handle_query_topic_consume_by_who, handle_lock_batch_mq, handle_register_filter_server,
+    handle_reset_offset, handle_search_offset_by_timestamp,
     handle_delete_subscription_group, handle_get_all_subscription_group,
     handle_get_topic_stats_info, handle_unlock_batch_mq,
     handle_update_and_create_subscription_group, handle_update_and_create_topic,
@@ -534,6 +534,18 @@ fn main() {
         broker.register_processor(
             RequestCode::GetTopicStatsInfo,
             Arc::new(move |req| handle_get_topic_stats_info(&cc202, &st202, "broker-a", req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :202-203 行）301 →
+        // registerFilterServer：请求头解码（@CFNotNull filterServerAddr）→
+        // filterServerManager.registerFilterServer（FilterServerManager.java:
+        // 101-112 行，命中只续时戳、miss 新建）→ 响应头 brokerId/brokerName
+        // extFields 回写 + SUCCESS。Java brokerId/brokerName 源自
+        // brokerConfig（BrokerController 无独立实例 → 注册侧入参固化，
+        // 主节点 MASTER_ID=0 + "broker-a"，同 28 rt_cfg 形）。
+        let fsm301 = Arc::new(arookieofcMQ::broker::controller::FilterServerManager::new());
+        broker.register_processor(
+            RequestCode::RegisterFilterServer,
+            Arc::new(move |req| handle_register_filter_server(&fsm301, "broker-a", 0, req)),
         );
         // Java: AdminBrokerProcessor 分发（4.9.2 tag :160-163 行）25/26 →
         // updateBrokerConfig / getBrokerConfig：25 body 解析 Properties 后

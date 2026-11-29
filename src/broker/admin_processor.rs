@@ -336,6 +336,18 @@
 //!   `{"offsetTable":{…}}`）；键仍 [`encode_message_queue_key`] 裸对象
 //!   字面量，值 `TopicOffset.java:19-22` 行三 long 字母序
 //!   `lastUpdateTimestamp/maxOffset/minOffset`（fastjson bean 序）。
+//! - code 301 → `registerFilterServer`（`:202-203 行 case` + `:1051-1066
+//!   行`）：`createResponseCommand(RegisterFilterServerResponseHeader.class)`
+//!   （响应头对象由响应承载，同 26 形）→ 请求头解码（`@CFNotNull
+//!   filterServerAddr` 缺键 → SYSTEM_ERROR 直落）→
+//!   `filterServerManager.registerFilterServer`（FilterServerManager.java:
+//!   101-112 行：命中**只续时戳**不覆写、miss 新建 + 打
+//!   `Receive a New Filter Server` 日志 —— Rust channel-less 以 addr 为表
+//!   键，controller.rs 已注偏差；miss/refresh 由返回 bool 表达）→ 响应头
+//!   `setBrokerId`/`setBrokerName`（:1060-1061 行 brokerConfig 直读值；
+//!   Rust 无 BrokerController 实例，注册侧以入参固化，同 202 brokerName
+//!   入参形）→ extFields 回写（Java encode 面）→ SUCCESS + remark null
+//!   （:1063-1064 行）。
 //!
 //! 响应约定（同仓 `processor.rs` 处理器惯例）：响应恒以请求 `opaque` 配对
 //! （`RemotingCommand::create_response(code, request.opaque)`；net 层再统一
@@ -3709,6 +3721,61 @@ pub fn handle_get_topic_stats_info(
     // Java :777-781 行 encode 整包回 body + SUCCESS + setRemark(null)。
     resp.code = ResponseCode::Success as i32;
     resp.body = Some(encode_topic_stats_table(&topic_stats_table).into_bytes());
+    resp.remark = None;
+    resp
+}
+
+/// Java: `registerFilterServer(ctx, request)`
+///（`AdminBrokerProcessor.java:1051-1066`，4.9.2 tag；分发 `:202-203 行` case）。
+///
+/// - :1053-1054 行：`createResponseCommand(RegisterFilterServerResponseHeader.class)`
+///   —— 响应头对象由响应承载（Rust: 结构体 + extFields 回写，26 形）；
+/// - :1055-1056 行：请求头解码（`@CFNotNull filterServerAddr` 缺键 →
+///   SYSTEM_ERROR 直落，remark = decode 消息）；
+/// - :1058 行：`filterServerManager.registerFilterServer(ctx.channel(),
+///   requestHeader.getFilterServerAddr())`（FilterServerManager.java:101-112
+///   行：命中只续时戳、miss 新建 + 打日志 —— Rust channel-less 以 addr 为
+///   表键；返回 bool = miss 面，无通道对象可关）；
+/// - :1060-1061 行：响应头 `setBrokerId`/`setBrokerName`（brokerConfig
+///   直读值；Rust 无 BrokerController 实例，注册侧入参固化，同 202
+///   brokerName 入参形）；
+/// - :1063-1064 行：SUCCESS + setRemark(null)。
+pub fn handle_register_filter_server(
+    manager: &crate::broker::controller::FilterServerManager,
+    broker_name: &str,
+    broker_id: i64,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1053 行 createResponseCommand(RegisterFilterServerResponseHeader.class)
+    // + :1054 行 readCustomHeader。
+    let mut response_header = crate::common::protocol_header::RegisterFilterServerResponseHeader {
+        broker_name: String::new(),
+        broker_id: 0,
+    };
+    let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+    // Java :1055-1056 行请求头解码（Err → SYSTEM_ERROR 直落）。
+    let header = match crate::common::protocol_header::RegisterFilterServerRequestHeader::from_ext_fields(
+        request,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :1058 行 registerFilterServer(ctx.channel(), addr)。
+    //（返回 bool = miss/新建面；Java 侧在此打 info 日志，Rust 无日志层，
+    // 表达在 manager 返回值中，此处无可关通道，不展开。）
+    let _is_new = manager.register_filter_server(&header.filter_server_addr);
+    // Java :1060-1061 行响应头两 setter。
+    response_header.broker_id = broker_id;
+    response_header.broker_name = broker_name.to_string();
+    // 响应头 extFields 回写（Java encode 面：customHeader → extFields）。
+    for (k, v) in response_header.to_ext_fields() {
+        resp.set_ext_field(&k, &v);
+    }
+    // Java :1063-1064 行 SUCCESS + setRemark(null)。
+    resp.code = ResponseCode::Success as i32;
     resp.remark = None;
     resp
 }
@@ -8451,5 +8518,92 @@ mod tests {
         assert_eq!(wire, "{\"offsetTable\":{}}", "wire={}", wire);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ------------------------------------------------------------------
+    // 301 REGISTER_FILTER_SERVER（handle_register_filter_server）
+    // ------------------------------------------------------------------
+
+    /// 301 依赖：FilterServerManager 空单例（表键 = addr，channel-less）。
+    fn filter_server_deps(tag: &str) -> crate::broker::controller::FilterServerManager {
+        let _ = tag; // 表在 manager 内，无盘面依赖；tag 保留形参对齐同族 fixture。
+        crate::broker::controller::FilterServerManager::new()
+    }
+
+    /// Java :1058-1064 行 happy path：注册新 addr → miss 面（新建）→
+    /// 响应 extFields `brokerName`/`brokerId` 双键回写 + SUCCESS +
+    /// remark null；manager 表实含该 addr。
+    #[test]
+    fn filter_server_register_happy_path_ext_fields() {
+        let manager = filter_server_deps("happy");
+        let resp = handle_register_filter_server(&manager, "broker-a", 0,
+            &admin_request(RequestCode::RegisterFilterServer,
+                &[("filterServerAddr", "10.0.0.1:10909")], 720));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 720);
+        assert!(resp.remark.is_none());
+        assert_eq!(resp.get_ext_field("brokerName"), Some("broker-a"));
+        assert_eq!(resp.get_ext_field("brokerId"), Some("0"));
+        assert!(resp.body.is_none());
+        // 表登记面：scan 未过期 → 摘除面空表即含存活条目（未过期不被摘）。
+        assert!(manager.scan_not_active().is_empty());
+        let expired = manager.test_only_scan_all();
+        assert_eq!(expired, vec!["10.0.0.1:10909".to_string()]);
+    }
+
+    /// Java FilterServerManager.java:101-112 行 hit 面：同 addr 二次注册
+    /// → 只续时戳不覆写（返回 false）→ 表仍单条目；miss 面（返回 true）
+    /// 先行锁定。
+    #[test]
+    fn filter_server_reregister_hit_refreshes_only() {
+        let manager = filter_server_deps("refresh");
+        let first = handle_register_filter_server(&manager, "broker-a", 0,
+            &admin_request(RequestCode::RegisterFilterServer,
+                &[("filterServerAddr", "10.0.0.2:10909")], 721));
+        assert_eq!(first.code, RC::Success as i32);
+        // 二次注册同 addr：命中 → 表单条目；wire 面仍 SUCCESS 同头。
+        let second = handle_register_filter_server(&manager, "broker-a", 0,
+            &admin_request(RequestCode::RegisterFilterServer,
+                &[("filterServerAddr", "10.0.0.2:10909")], 722));
+        assert_eq!(second.code, RC::Success as i32);
+        assert_eq!(second.get_ext_field("brokerName"), Some("broker-a"));
+        assert_eq!(second.get_ext_field("brokerId"), Some("0"));
+        assert_eq!(manager.test_only_scan_all().len(), 1, "hit 不新增条目");
+    }
+
+    /// Java :1055-1056 行：`@CFNotNull filterServerAddr` 缺键 → decode 异常
+    /// → SYSTEM_ERROR 直落，remark = `filterServerAddr is null`；表零副作用
+    ///（失败路径不登记）。
+    #[test]
+    fn filter_server_header_decode_error_system_error() {
+        let manager = filter_server_deps("hdr");
+        let resp = handle_register_filter_server(&manager, "broker-a", 0,
+            &admin_request(RequestCode::RegisterFilterServer, &[], 723));
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 723);
+        assert_eq!(resp.remark.as_deref(), Some("filterServerAddr is null"));
+        assert!(resp.body.is_none());
+        // 失败路径零副作用：extFields 响应头未回写。
+        assert!(resp.get_ext_field("brokerName").is_none());
+        assert!(manager.test_only_scan_all().is_empty(), "解码失败不登记");
+    }
+
+    /// Java :1060-1061 行 brokerId/brokerName 入参固化面：非零 brokerId 与
+    /// 异名 brokerName 原样落 extFields（1 从节点形；Java 侧值源自
+    /// brokerConfig，注册侧无 controller 实例 → 入参直读同 202 形）。
+    #[test]
+    fn filter_server_broker_id_name_param_lands_in_ext_fields() {
+        let manager = filter_server_deps("params");
+        let resp = handle_register_filter_server(&manager, "broker-b", 1,
+            &admin_request(RequestCode::RegisterFilterServer,
+                &[("filterServerAddr", "10.0.0.3:10909")], 724));
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.get_ext_field("brokerName"), Some("broker-b"));
+        assert_eq!(resp.get_ext_field("brokerId"), Some("1"));
+        // 双 addr 各自建档（同族 miss 面补全）。
+        let _ = handle_register_filter_server(&manager, "broker-b", 1,
+            &admin_request(RequestCode::RegisterFilterServer,
+                &[("filterServerAddr", "10.0.0.4:10909")], 725));
+        assert_eq!(manager.test_only_scan_all().len(), 2);
     }
 }
