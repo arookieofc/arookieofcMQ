@@ -24,6 +24,7 @@ use arookieofcMQ::broker::admin_processor::{
     handle_consume_message_directly, handle_delete_topic, handle_get_all_consumer_offset,
     handle_get_all_delay_offset, handle_get_all_topic_config, handle_get_broker_config,
     handle_get_broker_runtime_info,
+    handle_get_broker_acl_config_version, handle_get_broker_cluster_acl_config,
     handle_get_broker_consume_stats, handle_get_consume_stats,
     handle_get_consumer_connection_list, handle_get_consumer_running_info,
     handle_get_consumer_status, handle_get_producer_connection_list,
@@ -32,10 +33,13 @@ use arookieofcMQ::broker::admin_processor::{
     handle_query_consume_time_span, handle_query_correction_offset,
     handle_query_topic_consume_by_who, handle_lock_batch_mq, handle_register_filter_server,
     handle_reset_offset, handle_search_offset_by_timestamp,
-    handle_delete_subscription_group, handle_get_all_subscription_group,
+    handle_delete_access_config, handle_delete_subscription_group,
+    handle_get_all_subscription_group,
     handle_get_topic_stats_info, handle_unlock_batch_mq,
+    handle_update_and_create_access_config,
     handle_update_and_create_subscription_group, handle_update_and_create_topic,
-    handle_update_broker_config, handle_view_broker_stats_data,
+    handle_update_broker_config, handle_update_global_white_addrs_config,
+    handle_view_broker_stats_data,
 };
 use arookieofcMQ::broker::broker2client::{Broker2Client, BrokerClientStore};
 use arookieofcMQ::broker::controller::{BrokerConfiguration, BrokerControllerConfig};
@@ -546,6 +550,61 @@ fn main() {
         broker.register_processor(
             RequestCode::RegisterFilterServer,
             Arc::new(move |req| handle_register_filter_server(&fsm301, "broker-a", 0, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :226-237 行）50/51/52/
+        // 53/54 ACL 五兄弟：validator 单例（PlainAccessValidator，yaml 经
+        // 演示 home 固化；Java 端 BrokerController.initialAcl :504-532 行
+        // aclEnable 门后 ServiceProvider 装载——Rust 演示侧恒构造同
+        // aclEnable=true 面）。52/54 brokerName/clusterName/brokerAddr 源
+        // 自 brokerConfig（无 controller 实例 → 入参固化，同 202/301 形）。
+        let acl_home = std::env::temp_dir().join("arookieofc_mq_demo_acl_home");
+        let _ = std::fs::create_dir_all(acl_home.join("conf"));
+        let acl_yaml = acl_home.join("conf").join("plain_acl.yml");
+        if !acl_yaml.exists() {
+            let _ = std::fs::write(
+                &acl_yaml,
+                "globalWhiteRemoteAddresses:\n- 10.10.103.*\naccounts:\n- accessKey: rocketmq\n  secretKey: 12345678\n  admin: false\ndataVersion:\n- counter: 0\n  timestamp: 0\n",
+            );
+        }
+        let validator = Arc::new(
+            arookieofcMQ::acl::plain_access_validator::PlainAccessValidator::with_paths(
+                Some(acl_home.to_string_lossy().into_owned()),
+                "conf/plain_acl.yml".to_string(),
+            )
+            .expect("demo plain_acl.yml 应可装载"),
+        );
+        let av50 = validator.clone();
+        broker.register_processor(
+            RequestCode::UpdateAndCreateAclConfig,
+            Arc::new(move |req| handle_update_and_create_access_config(&av50, req)),
+        );
+        let av51 = validator.clone();
+        broker.register_processor(
+            RequestCode::DeleteAclConfig,
+            Arc::new(move |req| handle_delete_access_config(&av51, req)),
+        );
+        let av52 = validator.clone();
+        broker.register_processor(
+            RequestCode::GetBrokerClusterAclInfo,
+            Arc::new(move |req| {
+                handle_get_broker_acl_config_version(
+                    &av52,
+                    "127.0.0.1:10911",
+                    "broker-a",
+                    "DefaultCluster",
+                    req,
+                )
+            }),
+        );
+        let av53 = validator.clone();
+        broker.register_processor(
+            RequestCode::UpdateGlobalWhiteAddrsConfig,
+            Arc::new(move |req| handle_update_global_white_addrs_config(&av53, req)),
+        );
+        let av54 = validator.clone();
+        broker.register_processor(
+            RequestCode::GetBrokerClusterAclConfig,
+            Arc::new(move |req| handle_get_broker_cluster_acl_config(&av54, req)),
         );
         // Java: AdminBrokerProcessor 分发（4.9.2 tag :160-163 行）25/26 →
         // updateBrokerConfig / getBrokerConfig：25 body 解析 Properties 后
