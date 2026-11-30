@@ -32,7 +32,7 @@ use arookieofcMQ::broker::admin_processor::{
     handle_get_max_offset, handle_get_min_offset, handle_query_consume_queue,
     handle_query_consume_time_span, handle_query_correction_offset,
     handle_query_topic_consume_by_who, handle_lock_batch_mq, handle_register_filter_server,
-    handle_reset_offset, handle_search_offset_by_timestamp,
+    handle_reset_offset, handle_resume_check_half_message, handle_search_offset_by_timestamp,
     handle_delete_access_config, handle_delete_subscription_group,
     handle_get_all_subscription_group,
     handle_get_topic_stats_info, handle_unlock_batch_mq,
@@ -605,6 +605,18 @@ fn main() {
         broker.register_processor(
             RequestCode::GetBrokerClusterAclConfig,
             Arc::new(move |req| handle_get_broker_cluster_acl_config(&av54, req)),
+        );
+        // Java: AdminBrokerProcessor 分发（4.9.2 tag :235 行）323 →
+        // resumeCheckHalfMessage：请求头 msgId → MessageDecoder
+        // .decodeMessageId → messageStore.selectOneMessageByOffset →
+        // putUserProperty(TRANSACTION_CHECK_TIMES, "0") → toMessageExtBroker
+        // Inner → putMessage 回写半队列（PUT_OK → SUCCESS + remark null；
+        // 否则 SYSTEM_ERROR + failed remark；异常面 SYSTEM_ERROR + 固定
+        // catch remark）。状态源 message_store。
+        let st323 = ctx.message_store.clone();
+        broker.register_processor(
+            RequestCode::ResumeCheckHalfMessage,
+            Arc::new(move |req| handle_resume_check_half_message(&st323, req)),
         );
         // Java: AdminBrokerProcessor 分发（4.9.2 tag :160-163 行）25/26 →
         // updateBrokerConfig / getBrokerConfig：25 body 解析 Properties 后
