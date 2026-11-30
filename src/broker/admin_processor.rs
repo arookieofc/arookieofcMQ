@@ -348,11 +348,85 @@
 //!   Rust 无 BrokerController 实例，注册侧以入参固化，同 202 brokerName
 //!   入参形）→ extFields 回写（Java encode 面）→ SUCCESS + remark null
 //!   （:1063-1064 行）。
+//! - code 50 → `updateAndCreateAccessConfig`（`:226-227 行 case` +
+//!   `:306-346 行`，`private synchronized`）：`createResponseCommand(null)`
+//!   → `CreateAccessConfigRequestHeader` 解码（`@CFNotNull accessKey` 缺键
+//!   → SYSTEM_ERROR 直落）→ 8 setter 组 `PlainAccessConfig`（:314-321 行，
+//!   `topicPerms/groupPerms` 经 `UtilAll.split(str, ",")`（UtilAll.java:
+//!   587-594 行：null → null；Java `String.split` 丢尾空串，Rust
+//!   `split(',')` 保空串——已注偏差）→ `setAdmin` 末位）→ validator =
+//!   `accessValidatorMap.get(PlainAccessValidator.class)`（:324 行；
+//!   BrokerController.initialAcl :504-532 行：aclEnable 默认 false 不装载
+//!   —— Java 缺 validator 即 NPE 入 catch 面；Rust 注册侧恒构造）→
+//!   `updateAccessConfig`（PlainAccessValidator.java:143-146 行 →
+//!   PlainPermissionManager.updateAccessConfig :128-172 行：false 仅
+//!   `accounts` 键缺席/写盘失败面；whiteRemoteAddress 策略仅 load() 期
+//!   构建，update 期不校验）true →
+//!   SUCCESS + setOpaque + markResponseType + remark null（:326-330 行，
+//!   注：`createResponseCommand` 内部即 `markResponseType`（RemotingCommand
+//!   .java:116 行）；Rust `create_response` flag bit0=1 已含，无需再标）
+//!   + **Java 即席 writeAndFlush 后 `return null`**（:345 行 —— 成功面
+//!   响应已发出，不再返回对象；Rust 恒答面返回 SUCCESS 响应）；false →
+//!   209 UPDATE_AND_CREATE_ACL_CONFIG_FAILED + remark
+//!   `The accesskey[accessKey] corresponding to accessConfig has been
+//!   updated failed.`（:332-336 行）；异常 → 209 + e.getMessage()（:338-343
+//!   行，Rust `AclException` message 面出）。
+//! - code 51 → `deleteAccessConfig`（`:228-229 行 case` + `:348-381 行`，
+//!   `private synchronized`）：`createResponseCommand(null)` →
+//!   `DeleteAccessConfigRequestHeader` 解码（`@CFNotNull accessKey`）→
+//!   `deleteAccessConfig`（PlainAccessValidator.java:148-151 行 →
+//!   PlainPermissionManager.deleteAccessConfig :222-253 行）true →
+//!   SUCCESS 面（同 50）+ `return null`（:380 行）；false → 210
+//!   DELETE_ACL_CONFIG_FAILED + remark `The accesskey[accessKey]
+//!   corresponding to accessConfig has been deleted failed.`（:366-370
+//!   行）；异常 → 210 + e.getMessage()（:373-378 行）。
+//! - code 52 → `getBrokerAclConfigVersion`（`:230-231 行 case` +
+//!   `:416-438 行`，非 synchronized）：`createResponseCommand(
+//!   GetBrokerAclConfigResponseHeader.class)` → 响应头四 setter：
+//!   `version = getAclConfigVersion()`（PlainAccessValidator.java:153-155
+//!   行 → `dataVersion.toJson()` 即 `{"counter":N,"timestamp":T}`）、
+//!   `brokerAddr/brokerName/clusterName`（:426-428 行 brokerConfig 直读
+//!   值；Rust 无 controller 实例 → 注册侧入参固化，同 202/301 形）→
+//!   SUCCESS + remark null（:430-432 行）。异常 → Java `log.error` 后
+//!   **`return null` 不发响应**（:437 行，客户端超时）—— Rust 恒答面
+//!   偏差落 SYSTEM_ERROR + remark，已注。头字段经 extFields 回写（Java
+//!   `makeCustomHeaderToNet` RemotingCommand.java:371-397 行 null 跳键）。
+//! - code 53 → `updateGlobalWhiteAddrsConfig`（`:232-233 行 case` +
+//!   `:383-414 行`，`private synchronized`）：`createResponseCommand(null)`
+//!   → `UpdateGlobalWhiteAddrsConfigRequestHeader` 解码（`@CFNotNull
+//!   globalWhiteAddrs`）→ `updateGlobalWhiteAddrsConfig(UtilAll.split(…))`
+//!   （PlainAccessValidator.java:157-159 行 → PlainPermissionManager
+//!   :255-278 行）true → SUCCESS 面 + `return null`（:413 行）；false →
+//!   211 UPDATE_GLOBAL_WHITE_ADDRS_CONFIG_FAILED + remark
+//!   `The globalWhiteAddresses[globalWhiteAddrs] has been updated
+//!   failed.`（:400-404 行）；异常 → 211 + e.getMessage()（:406-411 行）。
+//! - code 54 → `getBrokerClusterAclConfig`（`:236-237 行 case` +
+//!   `:440-459 行`，非 synchronized）：`createResponseCommand(
+//!   GetBrokerClusterAclConfigResponseHeader.class)` → body =
+//!   `GetBrokerClusterAclConfigResponseBody`（header/ 目录下）←
+//!   `getAllAclConfig()`（PlainAccessValidator.java:161-163 行 →
+//!   PlainPermissionManager.getAllAclConfig :280-300 行：两列表 Java 端
+//!   恒 `ArrayList` 非 null → 线上恒双键，可能 `[]`）→ SUCCESS +
+//!   `setBody(body.encode())` + remark null（:450-453 行）；异常 → Java
+//!   **`return null` 不发响应**（:458 行）—— Rust 恒答面偏差同 52。
+//!   **响应头字段从不赋值**（无 setPlainAccessConfigs 调用）→
+//!   `makeCustomHeaderToNet` null 跳键（RemotingCommand.java:390-392 行）
+//!   → 线上 extFields 恒空；数据全在 body。body 线形：fastjson bean
+//!   字母序 `globalWhiteAddrs` < `plainAccessConfigs`；`PlainAccessConfig`
+//!   （common/PlainAccessConfig.java:23-37 行）对象内字母序
+//!   `accessKey/admin/defaultGroupPerm/defaultTopicPerm/groupPerms/
+//!   secretKey/topicPerms/whiteRemoteAddress`，`admin` 原生 boolean 恒写
+//!   `true/false`，其余引用字段 null 跳键（fastjson 默认 omit-null）；
+//!   列表非 null 恒写（可能 `[]`）。
+//! - code 234 RESUME_CHECK_HALF_MESSAGE 夹于 53 与 54 之间（:234-235 行
+//!   `resumeCheckHalfMessage`）—— 尚未建模，后续波次。
 //!
 //! 响应约定（同仓 `processor.rs` 处理器惯例）：响应恒以请求 `opaque` 配对
 //! （`RemotingCommand::create_response(code, request.opaque)`；net 层再统一
 //! `response.opaque = cmd.opaque`，此处显式入参不断言）。
 
+use crate::acl::access_validator::{AccessValidator, AclConfig, PlainAccessConfig};
+use crate::acl::plain_access_validator::PlainAccessValidator;
 use crate::broker::broker2client::{Broker2Client, BrokerClientDeps, CheckSender};
 use crate::broker::controller::{BrokerConfiguration, BrokerControllerConfig};
 use crate::broker::processor::with_broker_stats_manager;
@@ -3775,6 +3849,338 @@ pub fn handle_register_filter_server(
         resp.set_ext_field(&k, &v);
     }
     // Java :1063-1064 行 SUCCESS + setRemark(null)。
+    resp.code = ResponseCode::Success as i32;
+    resp.remark = None;
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// 50/51/52/53/54 ACL 五兄弟 —— 对齐 `AdminBrokerProcessor#updateAndCreate
+// AccessConfig` / `#deleteAccessConfig` / `#getBrokerAclConfigVersion` /
+// `#updateGlobalWhiteAddrsConfig` / `#getBrokerClusterAclConfig`
+// ---------------------------------------------------------------------------
+
+/// Java: `UtilAll.split(str, ",")`（UtilAll.java:587-594 行）的 Rust 面：
+/// null → null；Java `String.split` 丢尾空串而 Rust `split(',')` 保留
+/// —— OUR DEVIATION（已注于模块头，Java 端 `"a,b,,"` → `["a","b"]`，
+/// Rust → `["a","b",""]`），空段落 perms 校验面即错（同 Java `"a,,"`
+/// 解析出 `""` 项进 checkResourcePerms 抛错形——差异仅尾段）。
+fn utilall_split(s: &Option<String>) -> Option<Vec<String>> {
+    s.as_ref()
+        .map(|v| v.split(',').map(|x| x.to_string()).collect())
+}
+
+/// Java: `GetBrokerClusterAclConfigResponseBody.encode()` 线形
+///（`common/protocol/header/GetBrokerClusterAclConfigResponseBody.java`
+/// 全文：extends `RemotingSerializable`，字段 :27 `globalWhiteAddrs`
+/// List<String>、:29 `plainAccessConfigs` List<PlainAccessConfig>；
+/// RemotingSerializable.encode → toJson(false) 非整缩）。
+///
+/// fastjson bean 字母序顶层 `globalWhiteAddrs` < `plainAccessConfigs`；
+/// `PlainAccessConfig`（common/PlainAccessConfig.java:23-37 行）对象内
+/// 字母序 `accessKey/admin/defaultGroupPerm/defaultTopicPerm/groupPerms/
+/// secretKey/topicPerms/whiteRemoteAddress`；`admin` 原生 boolean 恒写
+///（Java 无装箱 null 面），其余引用字段 null 跳键（fastjson 默认
+/// omit-null，同 encode_topic_list_body 的 brokerAddr 短路面）；列表
+/// 字段非 null 恒写（可能 `[]`，Java 端 getAllAclConfig 两列表恒
+/// ArrayList）。
+fn encode_acl_config_body(cfg: &AclConfig) -> Vec<u8> {
+    let mut items = Vec::with_capacity(cfg.plain_access_configs.len());
+    for c in &cfg.plain_access_configs {
+        let mut f = Vec::with_capacity(8);
+        // accessKey（字母序首位；null 跳键）。
+        if let Some(v) = c.access_key.as_ref() {
+            f.push(format!("\"accessKey\":\"{}\"", json_escape(v)));
+        }
+        // admin 原生 boolean 恒写。
+        f.push(format!("\"admin\":{}", c.admin));
+        // defaultGroupPerm / defaultTopicPerm（null 跳键）。
+        if let Some(v) = c.default_group_perm.as_ref() {
+            f.push(format!("\"defaultGroupPerm\":\"{}\"", json_escape(v)));
+        }
+        if let Some(v) = c.default_topic_perm.as_ref() {
+            f.push(format!("\"defaultTopicPerm\":\"{}\"", json_escape(v)));
+        }
+        // groupPerms / topicPerms：非 null 恒写（可能 []）。
+        if let Some(v) = c.group_perms.as_ref() {
+            let arr = v
+                .iter()
+                .map(|x| format!("\"{}\"", json_escape(x)))
+                .collect::<Vec<_>>()
+                .join(",");
+            f.push(format!("\"groupPerms\":[{}]", arr));
+        }
+        if let Some(v) = c.secret_key.as_ref() {
+            f.push(format!("\"secretKey\":\"{}\"", json_escape(v)));
+        }
+        if let Some(v) = c.topic_perms.as_ref() {
+            let arr = v
+                .iter()
+                .map(|x| format!("\"{}\"", json_escape(x)))
+                .collect::<Vec<_>>()
+                .join(",");
+            f.push(format!("\"topicPerms\":[{}]", arr));
+        }
+        if let Some(v) = c.white_remote_address.as_ref() {
+            f.push(format!("\"whiteRemoteAddress\":\"{}\"", json_escape(v)));
+        }
+        items.push(format!("{{{}}}", f.join(",")));
+    }
+    // 顶层白名单恒写（Java 端 getAllAclConfig :289-292 行恒 ArrayList；
+    // AclConfig.globalWhiteAddrs 为 Vec 非 Option）。
+    let addrs = cfg
+        .global_white_addrs
+        .iter()
+        .map(|a| format!("\"{}\"", json_escape(a)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"globalWhiteAddrs\":[{}],\"plainAccessConfigs\":[{}]}}",
+        addrs,
+        items.join(",")
+    )
+    .into_bytes()
+}
+
+/// Java: `updateAndCreateAccessConfig`（AdminBrokerProcessor.java:306-346
+/// 行，`private synchronized`——Rust 调用方驱动无并发面，不锁）。
+///
+/// validator 形参（Java :324 行 `accessValidatorMap.get(
+/// PlainAccessValidator.class)`；aclEnable 默认 false 时 Java 端取值
+/// null → NPE 入 catch → 209；Rust 注册侧恒构造 validator，异常仅
+/// AclException 面）经 trait `update_access_config`
+///（PlainAccessValidator.java:143-146 行）委托
+/// PlainPermissionManager.updateAccessConfig（:128-172 行）。
+pub fn handle_update_and_create_access_config(
+    validator: &PlainAccessValidator,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :308 行 createResponseCommand(null)（响应无头对象）。
+    let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+    // Java :310-311 行请求头解码（Err → SYSTEM_ERROR 直落，同 301 形）。
+    let header = match crate::common::protocol_header::CreateAccessConfigRequestHeader::from_ext_fields(
+        request,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :313-321 行 8 setter 组 PlainAccessConfig（setAdmin 末位）。
+    let access_config = PlainAccessConfig {
+        access_key: Some(header.access_key),
+        secret_key: header.secret_key,
+        white_remote_address: header.white_remote_address,
+        admin: header.admin,
+        default_topic_perm: header.default_topic_perm,
+        default_group_perm: header.default_group_perm,
+        topic_perms: utilall_split(&header.topic_perms),
+        group_perms: utilall_split(&header.group_perms),
+    };
+    // Java :322-343 行 try 面。markResponseType 注记：Java createResponse
+    // Command 内部即置 RPC_TYPE 位（RemotingCommand.java:116 行）；Rust
+    // create_response flag bit0=1 已含。
+    match use_access_validator_trait(validator, &access_config) {
+        Ok(true) => {
+            // Java :326-330 行 SUCCESS + setOpaque + markResponseType +
+            // remark null + writeAndFlush；:345 行 `return null`（响应
+            // 已发出）—— Rust 恒答面返回 SUCCESS 响应。
+            resp.code = ResponseCode::Success as i32;
+            resp.remark = None;
+            resp
+        }
+        Ok(false) => {
+            // Java :332-336 行 warn + 209 + remark + return。
+            let error_msg = format!(
+                "The accesskey[{}] corresponding to accessConfig has been updated failed.",
+                access_config.access_key.as_deref().unwrap_or("null")
+            );
+            resp.code = ResponseCode::UpdateAndCreateAclConfigFailed as i32;
+            resp.remark = Some(error_msg);
+            resp
+        }
+        Err(e) => {
+            // Java :338-343 行 catch → 209 + e.getMessage()。
+            resp.code = ResponseCode::UpdateAndCreateAclConfigFailed as i32;
+            resp.remark = Some(e.message);
+            resp
+        }
+    }
+}
+
+/// trait 委托点（Java :324-325 行 `AccessValidator` 接口访问形）——
+/// 以 `AccessValidator::update_access_config` 走 trait 面（同 Java 端
+/// map 取出的 `AccessValidator` 引用调用），非直调 impl 方法。
+fn use_access_validator_trait(
+    validator: &PlainAccessValidator,
+    config: &PlainAccessConfig,
+) -> Result<bool, crate::acl::acl_exception::AclException> {
+    AccessValidator::update_access_config(validator, config)
+}
+
+/// Java: `deleteAccessConfig`（AdminBrokerProcessor.java:348-381 行，
+/// `private synchronized`）—— validator 委托形同 50
+///（PlainAccessValidator.java:148-151 行 → PlainPermissionManager
+/// .deleteAccessConfig :222-253 行）。
+pub fn handle_delete_access_config(
+    validator: &PlainAccessValidator,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :350 行 createResponseCommand(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+    // Java :352-353 行请求头解码（Err → SYSTEM_ERROR 直落）。
+    // :354 行 log.info("DeleteAccessConfig called by {}")——无日志层省去。
+    let header = match crate::common::protocol_header::DeleteAccessConfigRequestHeader::from_ext_fields(
+        request,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :356-378 行 try 面。
+    match AccessValidator::delete_access_config(validator, &header.access_key) {
+        Ok(true) => {
+            // Java :360-364 行 SUCCESS 面 + :380 行 `return null` → 恒答面。
+            resp.code = ResponseCode::Success as i32;
+            resp.remark = None;
+            resp
+        }
+        Ok(false) => {
+            // Java :366-370 行 210 + remark。
+            let error_msg = format!(
+                "The accesskey[{}] corresponding to accessConfig has been deleted failed.",
+                header.access_key
+            );
+            resp.code = ResponseCode::DeleteAclConfigFailed as i32;
+            resp.remark = Some(error_msg);
+            resp
+        }
+        Err(e) => {
+            // Java :373-378 行 catch → 210 + e.getMessage()。
+            resp.code = ResponseCode::DeleteAclConfigFailed as i32;
+            resp.remark = Some(e.message);
+            resp
+        }
+    }
+}
+
+/// Java: `updateGlobalWhiteAddrsConfig`（AdminBrokerProcessor.java:383-414
+/// 行，`private synchronized`）—— :393 行 `UtilAll.split(
+/// requestHeader.getGlobalWhiteAddrs(), ",")` 列表化后
+///（PlainAccessValidator.java:157-159 行 → PlainPermissionManager
+/// :255-278 行）。
+pub fn handle_update_global_white_addrs_config(
+    validator: &PlainAccessValidator,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :386 行 createResponseCommand(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+    // Java :388-389 行请求头解码（Err → SYSTEM_ERROR 直落）。
+    let header = match crate::common::protocol_header::UpdateGlobalWhiteAddrsConfigRequestHeader::from_ext_fields(
+        request,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :393 行 UtilAll.split 列表化（header.globalWhiteAddrs 非空
+    // String —— `Some` 恒成立；空串 → `[""]` 单空段，Java 端 split 同面）。
+    let addrs = utilall_split(&Some(header.global_white_addrs.clone()))
+        .unwrap_or_default();
+    // Java :391-411 行 try 面。
+    match AccessValidator::update_global_white_addrs_config(validator, &addrs) {
+        Ok(true) => {
+            // Java :394-398 行 SUCCESS 面 + :413 行 `return null` → 恒答面。
+            resp.code = ResponseCode::Success as i32;
+            resp.remark = None;
+            resp
+        }
+        Ok(false) => {
+            // Java :400-404 行 211 + remark（remark 用原始串非列表形）。
+            let error_msg = format!(
+                "The globalWhiteAddresses[{}] has been updated failed.",
+                header.global_white_addrs
+            );
+            resp.code = ResponseCode::UpdateGlobalWhiteAddrsConfigFailed as i32;
+            resp.remark = Some(error_msg);
+            resp
+        }
+        Err(e) => {
+            // Java :406-411 行 catch → 211 + e.getMessage()。
+            resp.code = ResponseCode::UpdateGlobalWhiteAddrsConfigFailed as i32;
+            resp.remark = Some(e.message);
+            resp
+        }
+    }
+}
+
+/// Java: `getBrokerAclConfigVersion`（AdminBrokerProcessor.java:416-438
+/// 行，非 synchronized）—— 响应头承载面（同 26/301 形）；brokerAddr/
+/// brokerName/clusterName 注册侧入参固化（:426-428 行 brokerConfig 直读
+/// 值；Rust 无 controller 实例，同 202/301 先例）。
+pub fn handle_get_broker_acl_config_version(
+    validator: &PlainAccessValidator,
+    broker_addr: &str,
+    broker_name: &str,
+    cluster_name: &str,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :418-420 行 createResponseCommand(头 class) + readCustomHeader。
+    let mut response_header = crate::common::protocol_header::GetBrokerAclConfigResponseHeader {
+        version: String::new(),
+        broker_name: String::new(),
+        broker_addr: String::new(),
+        cluster_name: String::new(),
+    };
+    let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+    // Java :422-435 行 try（无请求头解码面——本 handler 不读请求头）。
+    // version 源 :425 行 getAclConfigVersion（PlainAccessValidator.java:
+    // 153-155 行 → dataVersion.toJson()）。
+    response_header.version = AccessValidator::acl_config_version(validator);
+    response_header.broker_addr = broker_addr.to_string();
+    response_header.broker_name = broker_name.to_string();
+    response_header.cluster_name = cluster_name.to_string();
+    // Java :430-432 行 SUCCESS + remark null + return response。异常面
+    //（:433-437 行 log 后 `return null` 不发响应）在 Rust 恒答面下不可达
+    //（无异常源——version/三参数皆直取），偏差已注于模块头。
+    for (k, v) in response_header.to_ext_fields() {
+        resp.set_ext_field(&k, &v);
+    }
+    resp.code = ResponseCode::Success as i32;
+    resp.remark = None;
+    resp
+}
+
+/// Java: `getBrokerClusterAclConfig`（AdminBrokerProcessor.java:440-459
+/// 行，非 synchronized）—— 数据全在 body；**响应头字段从不赋值**（Java
+/// 无 setPlainAccessConfigs 调用）→ `makeCustomHeaderToNet` null 跳键
+///（RemotingCommand.java:390-392 行）→ 线上 extFields 恒空（同 Java 面，
+/// 不回写任何 ext 键）。
+pub fn handle_get_broker_cluster_acl_config(
+    validator: &PlainAccessValidator,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :442 行 createResponseCommand(头 class)（头字段不赋值）。
+    let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+    // Java :444-456 行 try：body ← getAllAclConfig（PlainAccessValidator
+    // .java:161-163 行 → PlainPermissionManager.getAllAclConfig :280-300
+    // 行）。
+    let acl_config = match AccessValidator::all_acl_config(validator) {
+        Ok(c) => c,
+        Err(e) => {
+            // Java :454-458 行 log 后 `return null` 不发响应——Rust 恒答
+            // 面偏差落 SYSTEM_ERROR + e.getMessage()（模块头已注）。
+            resp.remark = Some(e.message);
+            return resp;
+        }
+    };
+    // Java :450-453 行 SUCCESS + setBody(body.encode()) + remark null。
+    resp.body = Some(encode_acl_config_body(&acl_config));
     resp.code = ResponseCode::Success as i32;
     resp.remark = None;
     resp
@@ -8605,5 +9011,499 @@ mod tests {
             &admin_request(RequestCode::RegisterFilterServer,
                 &[("filterServerAddr", "10.0.0.4:10909")], 725));
         assert_eq!(manager.test_only_scan_all().len(), 2);
+    }
+
+    // ------------------------------------------------------------------
+    // 50/51/52/53/54 ACL 五兄弟（handle_update_and_create_access_config /
+    // handle_delete_access_config / handle_get_broker_acl_config_version /
+    // handle_update_global_white_addrs_config / handle_get_broker_cluster_
+    // acl_config）
+    // ------------------------------------------------------------------
+
+    /// ACL 测试夹具目录（进程内唯一；串行门禁下无竞争，`Drop` 清理）。
+    struct AdminAclTempDirGuard {
+        path: std::path::PathBuf,
+    }
+
+    impl AdminAclTempDirGuard {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "arookieofc_mq_admin_acl_{}_{}_{}",
+                tag,
+                std::process::id(),
+                n
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for AdminAclTempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Java `acl/src/test/resources/conf/plain_acl.yml` 形态夹具（含
+    /// `dataVersion` 首元；双账目一 admin 一非 admin）。
+    const ADMIN_ACL_FIXTURE: &str = "globalWhiteRemoteAddresses:\n- 10.10.103.*\n- 192.168.0.*\naccounts:\n- accessKey: RocketMQ101\n  secretKey: 12345678\n  whiteRemoteAddress: 192.168.0.*\n  admin: false\n  defaultTopicPerm: DENY\n  defaultGroupPerm: SUB\n  topicPerms:\n  - topicA=DENY\n  - topicB=PUB|SUB\n  - topicC=SUB\n  groupPerms:\n  - groupA=DENY\n  - groupB=SUB\n- accessKey: RocketMQ102\n  secretKey: 12345678\n  whiteRemoteAddress: 192.168.1.*\n  admin: true\ndataVersion:\n- counter: 1\n  timestamp: 123456789\n";
+
+    /// 依赖三联：临时目录 + 写夹具 + validator（`with_paths` 构造即装载）。
+    fn acl_deps(tag: &str) -> (AdminAclTempDirGuard, PlainAccessValidator) {
+        let guard = AdminAclTempDirGuard::new(tag);
+        let home = guard.path().join("home");
+        std::fs::create_dir_all(home.join("conf")).unwrap();
+        std::fs::write(
+            home.join("conf").join("plain_acl.yml"),
+            ADMIN_ACL_FIXTURE,
+        )
+        .unwrap();
+        let validator = PlainAccessValidator::with_paths(
+            Some(home.to_string_lossy().into_owned()),
+            "conf/plain_acl.yml".to_string(),
+        )
+        .unwrap();
+        (guard, validator)
+    }
+
+    /// Java :310-321 行全字段请求（`topicPerms`/`groupPerms` 列表串形）。
+    fn acl_create_fields() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("accessKey", "rocketmq_acl_new_key"),
+            ("secretKey", "rocketmq_acl_new_secret_value"),
+            ("whiteRemoteAddress", "192.168.0.*"),
+            ("admin", "true"),
+            ("defaultTopicPerm", "SUB"),
+            ("defaultGroupPerm", "PUB"),
+            ("topicPerms", "topicX=PUB,topicY=SUB"),
+            ("groupPerms", "groupX=PUB"),
+        ]
+    }
+
+    /// Java :306-346 行 happy path：全字段 8 setter 组 config →
+    /// updateAccessConfig 未命中新建 → true → SUCCESS + remark null +
+    /// body None；yaml 落盘实含新账目（读回核账面）。
+    #[test]
+    fn acl_create_happy_path_success() {
+        let (_guard, validator) = acl_deps("create");
+        let fields = acl_create_fields();
+        let refs: Vec<(&str, &str)> = fields.clone();
+        let resp = handle_update_and_create_access_config(
+            &validator,
+            &admin_request(RequestCode::UpdateAndCreateAclConfig, &refs, 726),
+        );
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 726);
+        assert!(resp.remark.is_none());
+        assert!(resp.body.is_none());
+        assert!(resp.get_ext_field("accessKey").is_none());
+        // 落盘核账：all_acl_config 读回含新账目且字段全数就位。
+        let cfg = AccessValidator::all_acl_config(&validator).unwrap();
+        let fresh = cfg
+            .plain_access_configs
+            .iter()
+            .find(|c| c.access_key.as_deref() == Some("rocketmq_acl_new_key"))
+            .expect("新建账目应落盘");
+        assert_eq!(fresh.secret_key.as_deref(), Some("rocketmq_acl_new_secret_value"));
+        assert_eq!(fresh.white_remote_address.as_deref(), Some("192.168.0.*"));
+        assert!(fresh.admin);
+        assert_eq!(fresh.default_topic_perm.as_deref(), Some("SUB"));
+        assert_eq!(fresh.default_group_perm.as_deref(), Some("PUB"));
+        assert_eq!(
+            fresh.topic_perms.as_deref(),
+            Some(&["topicX=PUB".to_string(), "topicY=SUB".to_string()][..])
+        );
+        assert_eq!(
+            fresh.group_perms.as_deref(),
+            Some(&["groupX=PUB".to_string()][..])
+        );
+    }
+
+    /// Java :313-321 行 8 setter 组形 + :325 行 true 面二段：同 accessKey
+    /// 二次更新走命中改写（Java :147-160 行摘除→改写→追加），yaml 中仍
+    /// 单账目且字段被覆写。
+    #[test]
+    fn acl_create_update_hit_rewrites_entry() {
+        let (_guard, validator) = acl_deps("update");
+        let mut fields = acl_create_fields();
+        fields[0] = ("accessKey", "rocketmq_acl_hit_key");
+        let first: Vec<(&str, &str)> = fields.clone();
+        let r1 = handle_update_and_create_access_config(
+            &validator,
+            &admin_request(RequestCode::UpdateAndCreateAclConfig, &first, 727),
+        );
+        assert_eq!(r1.code, RC::Success as i32);
+        // 二次：仅改 defaultTopicPerm/admin。
+        let mut second = fields;
+        second[0] = ("accessKey", "rocketmq_acl_hit_key");
+        second[4] = ("defaultTopicPerm", "PUB");
+        second[3] = ("admin", "false");
+        let r2 = handle_update_and_create_access_config(
+            &validator,
+            &admin_request(RequestCode::UpdateAndCreateAclConfig, &second, 728),
+        );
+        assert_eq!(r2.code, RC::Success as i32);
+        let cfg = AccessValidator::all_acl_config(&validator).unwrap();
+        let hit: Vec<_> = cfg
+            .plain_access_configs
+            .iter()
+            .filter(|c| c.access_key.as_deref() == Some("rocketmq_acl_hit_key"))
+            .collect();
+        assert_eq!(hit.len(), 1, "命中改写不新增账目");
+        assert_eq!(hit[0].default_topic_perm.as_deref(), Some("PUB"));
+        assert!(!hit[0].admin);
+    }
+
+    /// Java :331-336 行 false 面（:144 行 `accounts` 键缺席 → false）：
+    /// yaml 无 `accounts` 键（load 门对缺账目容忍，仅跳过装载）→
+    /// updateAccessConfig false → 209 + remark `The accesskey[...]
+    /// corresponding to accessConfig has been updated failed.`。
+    ///（whiteRemoteAddress 非法段在 update 期**不**抛——白名单策略仅
+    /// load() 期构建，Java :128-172 行无该校验面。）
+    #[test]
+    fn acl_create_missing_accounts_209() {
+        let home = std::env::temp_dir()
+            .join(format!("arookieofc_mq_admin_acl_noacc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("conf")).unwrap();
+        std::fs::write(
+            home.join("conf").join("plain_acl.yml"),
+            "globalWhiteRemoteAddresses:\n- 10.10.103.*\n",
+        )
+        .unwrap();
+        let validator = PlainAccessValidator::with_paths(
+            Some(home.to_string_lossy().into_owned()),
+            "conf/plain_acl.yml".to_string(),
+        )
+        .unwrap();
+        let resp = handle_update_and_create_access_config(
+            &validator,
+            &admin_request(
+                RequestCode::UpdateAndCreateAclConfig,
+                &[
+                    ("accessKey", "rocketmq_acl_bad_key"),
+                    ("secretKey", "rocketmq_acl_bad_secret_value"),
+                ],
+                729,
+            ),
+        );
+        assert_eq!(resp.code, RC::UpdateAndCreateAclConfigFailed as i32);
+        assert_eq!(resp.opaque, 729);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some(
+                "The accesskey[rocketmq_acl_bad_key] corresponding to accessConfig has been updated failed."
+            )
+        );
+        assert!(resp.body.is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Java :352-353 行 `@CFNotNull accessKey` 缺键 → 解码 Err →
+    /// SYSTEM_ERROR 直落（同 301 形）。
+    #[test]
+    fn acl_create_header_decode_error_system_error() {
+        let (_guard, validator) = acl_deps("hd");
+        let resp = handle_update_and_create_access_config(
+            &validator,
+            &admin_request(RequestCode::UpdateAndCreateAclConfig, &[], 730),
+        );
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 730);
+        assert_eq!(resp.remark.as_deref(), Some("accessKey is null"));
+    }
+
+    /// Java :348-381 行删除面：先建后删 → true → SUCCESS；yaml 中账目
+    /// 摘除；再删同 key → false → 210 + remark
+    /// `The accesskey[...] corresponding to accessConfig has been deleted failed.`。
+    #[test]
+    fn acl_delete_success_then_210_on_miss() {
+        let (_guard, validator) = acl_deps("delete");
+        // 建账（fixture 账目 accessKey 占位值不便直删 → 先落新账）。
+        let r1 = handle_update_and_create_access_config(
+            &validator,
+            &admin_request(
+                RequestCode::UpdateAndCreateAclConfig,
+                &[
+                    ("accessKey", "rocketmq_acl_del_key"),
+                    ("secretKey", "rocketmq_acl_del_secret_value"),
+                ],
+                731,
+            ),
+        );
+        assert_eq!(r1.code, RC::Success as i32);
+        // 删除命中 → SUCCESS。
+        let r2 = handle_delete_access_config(
+            &validator,
+            &admin_request(
+                RequestCode::DeleteAclConfig,
+                &[("accessKey", "rocketmq_acl_del_key")],
+                732,
+            ),
+        );
+        assert_eq!(r2.code, RC::Success as i32);
+        assert_eq!(r2.opaque, 732);
+        assert!(r2.remark.is_none());
+        assert!(r2.body.is_none());
+        // yaml 账目已摘。
+        let cfg = AccessValidator::all_acl_config(&validator).unwrap();
+        assert!(cfg
+            .plain_access_configs
+            .iter()
+            .all(|c| c.access_key.as_deref() != Some("rocketmq_acl_del_key")));
+        // 再删 → miss → 210 + remark。
+        let r3 = handle_delete_access_config(
+            &validator,
+            &admin_request(
+                RequestCode::DeleteAclConfig,
+                &[("accessKey", "rocketmq_acl_del_key")],
+                733,
+            ),
+        );
+        assert_eq!(r3.code, RC::DeleteAclConfigFailed as i32);
+        assert_eq!(
+            r3.remark.as_deref(),
+            Some(
+                "The accesskey[rocketmq_acl_del_key] corresponding to accessConfig has been deleted failed."
+            )
+        );
+    }
+
+    /// Java :352-353 行 `@CFNotNull accessKey` 缺键 → SYSTEM_ERROR 直落。
+    #[test]
+    fn acl_delete_header_decode_error_system_error() {
+        let (_guard, validator) = acl_deps("dh");
+        let resp = handle_delete_access_config(
+            &validator,
+            &admin_request(RequestCode::DeleteAclConfig, &[], 734),
+        );
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 734);
+        assert_eq!(resp.remark.as_deref(), Some("accessKey is null"));
+    }
+
+    /// Java :383-414 行全局白名单面：`UtilAll.split` 列表化 → 命中槽位
+    /// 替换 → true → SUCCESS；版本 bump 面经 52 侧验（counter ≥ 2）。
+    #[test]
+    fn acl_global_white_addrs_happy_path_success() {
+        let (_guard, validator) = acl_deps("white");
+        let resp = handle_update_global_white_addrs_config(
+            &validator,
+            &admin_request(
+                RequestCode::UpdateGlobalWhiteAddrsConfig,
+                &[("globalWhiteAddrs", "10.10.103.*,192.168.0.*,172.16.1.*")],
+                735,
+            ),
+        );
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 735);
+        assert!(resp.remark.is_none());
+        assert!(resp.body.is_none());
+        // yaml 白名单已替换为三段。
+        let cfg = AccessValidator::all_acl_config(&validator).unwrap();
+        assert_eq!(
+            cfg.global_white_addrs,
+            vec![
+                "10.10.103.*".to_string(),
+                "192.168.0.*".to_string(),
+                "172.16.1.*".to_string()
+            ]
+        );
+    }
+
+    /// Java :400-404 行 false 面：yaml 无 `globalWhiteRemoteAddresses` 槽
+    /// → false → 211 + remark `The globalWhiteAddresses[...] has been
+    /// updated failed.`（remark 用原始串）。
+    #[test]
+    fn acl_global_white_addrs_missing_slot_211() {
+        let _guard = AdminAclTempDirGuard::new("whitemiss");
+        // 写一个无全局键的最小 yaml（accounts 存在以过 load 门）。
+        let home = std::env::temp_dir()
+            .join(format!("arookieofc_mq_admin_acl_wslot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("conf")).unwrap();
+        std::fs::write(
+            home.join("conf").join("plain_acl.yml"),
+            "accounts:\n- accessKey: RocketMQ101\n  secretKey: 12345678\n",
+        )
+        .unwrap();
+        let validator2 = PlainAccessValidator::with_paths(
+            Some(home.to_string_lossy().into_owned()),
+            "conf/plain_acl.yml".to_string(),
+        )
+        .unwrap();
+        let resp = handle_update_global_white_addrs_config(
+            &validator2,
+            &admin_request(
+                RequestCode::UpdateGlobalWhiteAddrsConfig,
+                &[("globalWhiteAddrs", "10.0.0.1")],
+                736,
+            ),
+        );
+        assert_eq!(resp.code, RC::UpdateGlobalWhiteAddrsConfigFailed as i32);
+        assert_eq!(resp.opaque, 736);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The globalWhiteAddresses[10.0.0.1] has been updated failed.")
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Java :388-389 行 `@CFNotNull globalWhiteAddrs` 缺键 → SYSTEM_ERROR
+    /// 直落。
+    #[test]
+    fn acl_global_white_addrs_header_decode_error_system_error() {
+        let (_guard, validator) = acl_deps("wh");
+        let resp = handle_update_global_white_addrs_config(
+            &validator,
+            &admin_request(RequestCode::UpdateGlobalWhiteAddrsConfig, &[], 737),
+        );
+        assert_eq!(resp.code, RC::SystemError as i32);
+        assert_eq!(resp.opaque, 737);
+        assert_eq!(resp.remark.as_deref(), Some("globalWhiteAddrs is null"));
+    }
+
+    /// Java :416-438 行 52 面：响应头四 setter（version = dataVersion
+    /// toJson、三值入参固化）→ extFields 回写 + SUCCESS + remark null；
+    /// version 值形 `{"counter":N,"timestamp":T}`（getAclConfigDataVersion）。
+    #[test]
+    fn acl_config_version_header_ext_fields() {
+        let (_guard, validator) = acl_deps("ver");
+        let resp = handle_get_broker_acl_config_version(
+            &validator,
+            "127.0.0.1:10911",
+            "broker-a",
+            "DefaultCluster",
+            &admin_request(RequestCode::GetBrokerClusterAclInfo, &[], 738),
+        );
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 738);
+        assert!(resp.remark.is_none());
+        assert!(resp.body.is_none());
+        assert_eq!(resp.get_ext_field("brokerAddr"), Some("127.0.0.1:10911"));
+        assert_eq!(resp.get_ext_field("brokerName"), Some("broker-a"));
+        assert_eq!(resp.get_ext_field("clusterName"), Some("DefaultCluster"));
+        let version = resp.get_ext_field("version").expect("version 必写");
+        // getAclConfigDataVersion → dataVersion.toJson() 值形。
+        assert!(
+            version.starts_with("{\"counter\":") && version.ends_with("}"),
+            "version 线形 {{\"counter\":N,\"timestamp\":T}}，实得 {}",
+            version
+        );
+        assert!(version.contains("\"timestamp\":"), "timestamp 键恒在: {}", version);
+        // 52 无 body 面（数据全在响应头 extFields）。
+        assert!(resp.body.is_none());
+    }
+
+    /// Java :416-438 行 52 面异常路径的 Rust 恒答形注记测试：yaml 缺失
+    /// 时 Java 端 catch → log + `return null` 不发响应；Rust 无异常源
+    ///（version 直取 dataVersion 内存值，不读盘）→ 恒 SUCCESS。此处锁
+    /// "即使盘面异常也恒答" 语义不回归。
+    #[test]
+    fn acl_config_version_always_answers() {
+        let (_guard, validator) = acl_deps("veralways");
+        let resp = handle_get_broker_acl_config_version(
+            &validator,
+            "127.0.0.1:10911",
+            "broker-a",
+            "DefaultCluster",
+            &admin_request(RequestCode::GetBrokerClusterAclInfo, &[], 739),
+        );
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.get_ext_field("version").is_some());
+    }
+
+    /// Java :440-459 行 54 面：body 全量线形——顶层双键恒写（字母序
+    /// globalWhiteAddrs < plainAccessConfigs），PlainAccessConfig 对象内
+    /// 字母序（accessKey/admin/defaultGroupPerm/defaultTopicPerm/
+    /// groupPerms/secretKey/topicPerms/whiteRemoteAddress），admin 恒写
+    /// boolean，null 引用跳键；响应 extFields 恒空（响应头从不赋值）。
+    #[test]
+    fn acl_cluster_config_body_wire_shape() {
+        let (_guard, validator) = acl_deps("body");
+        // 播新账（含部分字段——验 null 跳键与列表 [] 面）。
+        let r1 = handle_update_and_create_access_config(
+            &validator,
+            &admin_request(
+                RequestCode::UpdateAndCreateAclConfig,
+                &[
+                    ("accessKey", "rocketmq_acl_body_key"),
+                    ("secretKey", "rocketmq_acl_body_secret_value"),
+                    ("topicPerms", "topicB=PUB|SUB"),
+                ],
+                740,
+            ),
+        );
+        assert_eq!(r1.code, RC::Success as i32);
+        let resp = handle_get_broker_cluster_acl_config(
+            &validator,
+            &admin_request(RequestCode::GetBrokerClusterAclConfig, &[], 741),
+        );
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.opaque, 741);
+        assert!(resp.remark.is_none());
+        // 响应头从不赋值 → extFields 恒空（Java makeCustomHeaderToNet
+        // null 跳键 :390-392 行）。
+        assert!(resp.ext_fields.is_empty(), "54 响应 extFields 恒空");
+        let body = resp.body.expect("body 必写");
+        let text = String::from_utf8(body).unwrap();
+        // 顶层键序与恒写面。
+        assert!(text.starts_with("{\"globalWhiteAddrs\":["));
+        assert!(text.contains("],\"plainAccessConfigs\":["));
+        // 新账目 wire 形：字母序 + admin 恒写 + 请求未带的 groupPerms →
+        // UtilAll.split(null) → null → fastjson omit-null 跳键（键不在线）+
+        // 无 defaultGroupPerm/defaultTopicPerm/whiteRemoteAddress（null 跳键）。
+        let expected_frag = "{\"accessKey\":\"rocketmq_acl_body_key\",\"admin\":false,\"secretKey\":\"rocketmq_acl_body_secret_value\",\"topicPerms\":[\"topicB=PUB|SUB\"]}";
+        assert!(
+            text.contains(expected_frag),
+            "新账目线形不符\n期望片段: {}\n实得: {}",
+            expected_frag,
+            text
+        );
+        // fixture 账目 RocketMQ101（全字段）wire 形：default*
+        // 双键在位 + groupPerms 列表。
+        assert!(text.contains("\"accessKey\":\"RocketMQ101\",\"admin\":false,\"defaultGroupPerm\":\"SUB\",\"defaultTopicPerm\":\"DENY\",\"groupPerms\":[\"groupA=DENY\",\"groupB=SUB\"],\"secretKey\":\"12345678\",\"topicPerms\":[\"topicA=DENY\",\"topicB=PUB|SUB\",\"topicC=SUB\"],\"whiteRemoteAddress\":\"192.168.0.*\""));
+        // fixture 账目 RocketMQ102（仅四字段）wire 形。
+        assert!(text.contains("{\"accessKey\":\"RocketMQ102\",\"admin\":true,\"secretKey\":\"12345678\",\"whiteRemoteAddress\":\"192.168.1.*\"}"));
+    }
+
+    /// 54 空配置面：yaml 仅 accounts 单空账（无白名单键）→ 顶层
+    /// globalWhiteAddrs 恒写 `[]`（Java 端 :289-292 行 else 分支仍
+    /// ArrayList）—— 键不缺席。
+    #[test]
+    fn acl_cluster_config_empty_white_addrs_emit_empty_array() {
+        let home = std::env::temp_dir()
+            .join(format!("arookieofc_mq_admin_acl_wempty_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("conf")).unwrap();
+        std::fs::write(
+            home.join("conf").join("plain_acl.yml"),
+            "accounts:\n- accessKey: RocketMQ102\n  secretKey: 12345678\n",
+        )
+        .unwrap();
+        let validator = PlainAccessValidator::with_paths(
+            Some(home.to_string_lossy().into_owned()),
+            "conf/plain_acl.yml".to_string(),
+        )
+        .unwrap();
+        let resp = handle_get_broker_cluster_acl_config(
+            &validator,
+            &admin_request(RequestCode::GetBrokerClusterAclConfig, &[], 742),
+        );
+        assert_eq!(resp.code, RC::Success as i32);
+        assert!(resp.ext_fields.is_empty());
+        let text = String::from_utf8(resp.body.unwrap()).unwrap();
+        assert_eq!(
+            text,
+            "{\"globalWhiteAddrs\":[],\"plainAccessConfigs\":[{\"accessKey\":\"RocketMQ102\",\"admin\":false,\"secretKey\":\"12345678\"}]}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
