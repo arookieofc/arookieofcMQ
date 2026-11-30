@@ -412,6 +412,11 @@ pub struct BrokerControllerConfig {
     pub ha_listen_port: u16,
     /// `brokerConfig.namesrvAddr`（`;` 分隔，可空）
     pub namesrv_addr: Option<String>,
+    /// `brokerConfig.fetchNamesrvAddrByAddressServer`（默认 false，
+    /// `BrokerConfig.java:84-85`，@ImportantField）——true 且未显式指定
+    /// namesrvAddr 时，`BrokerController.java:403-420` 以 10s 初延/2min 周期
+    /// 调 `brokerOuterAPI.fetchNameServerAddr()` 向地址服务器寻址。
+    pub fetch_namesrv_addr_by_address_server: bool,
     /// `brokerConfig.regionId`（`MixAll.DEFAULT_TRACE_REGION_ID`）
     pub region_id: String,
     /// `brokerConfig.traceOn`（默认 true）
@@ -478,6 +483,7 @@ impl Default for BrokerControllerConfig {
             listen_port: 10911,
             ha_listen_port: 10912,
             namesrv_addr: None,
+            fetch_namesrv_addr_by_address_server: false,
             region_id: mix_all::DEFAULT_TRACE_REGION_ID.to_string(),
             trace_on: true,
             commercial_base_count: 1,
@@ -550,6 +556,13 @@ impl BrokerControllerConfig {
         if let Some(addrs) = &self.namesrv_addr {
             m.insert("namesrvAddr".to_string(), addrs.clone());
         }
+        m.insert(
+            // Java: BrokerConfig.java:84-85 @ImportantField 字段（getter
+            // isFetchNamesrvAddrByAddressServer → Introspector.decapitalize
+            // 属性键 `fetchNamesrvAddrByAddressServer`）。
+            "fetchNamesrvAddrByAddressServer".to_string(),
+            self.fetch_namesrv_addr_by_address_server.to_string(),
+        );
         m.insert("regionId".to_string(), self.region_id.clone());
         m.insert("traceOn".to_string(), self.trace_on.to_string());
         m.insert(
@@ -652,6 +665,9 @@ impl BrokerControllerConfig {
             } else {
                 self.namesrv_addr = Some(trimmed);
             }
+        }
+        if let Some(v) = props.get("fetchNamesrvAddrByAddressServer") {
+            self.fetch_namesrv_addr_by_address_server = v.eq_ignore_ascii_case("true");
         }
         if let Some(v) = props.get("regionId") {
             self.region_id = v.clone();
@@ -880,6 +896,11 @@ pub struct BrokerController {
     started_at_millis: AtomicI64,
     last_register_millis: AtomicI64,
     last_slave_sync_millis: AtomicI64,
+    /// Java: namesrv 寻址调度锚点（`BrokerController.java:409-418`
+    /// `scheduleAtFixedRate(fetchNameServerAddr, 10s, 2min)` 的调用方驱动
+    /// 基准；仅 `fetchNamesrvAddrByAddressServer=true` 且未显式指定
+    /// namesrvAddr 时有效）。
+    last_fetch_namesrv_millis: AtomicI64,
 }
 
 impl BrokerController {
@@ -906,6 +927,7 @@ impl BrokerController {
             started_at_millis: AtomicI64::new(0),
             last_register_millis: AtomicI64::new(0),
             last_slave_sync_millis: AtomicI64::new(0),
+            last_fetch_namesrv_millis: AtomicI64::new(0),
         }
     }
 
@@ -1067,6 +1089,49 @@ impl BrokerController {
     /// 从机同步锚点推进。
     pub fn mark_slave_synced(&self, now_millis: i64) {
         self.last_slave_sync_millis.store(now_millis, Ordering::SeqCst);
+    }
+
+    /// Java: `start()`（403-420 行）namesrv 寻址分支 ——
+    /// `namesrvAddr != null` → `updateNameServerAddressList(namesrvAddr)` +
+    /// log.info `"Set user specified name server address: {}"`；否则
+    /// `isFetchNamesrvAddrByAddressServer()` →
+    /// `scheduleAtFixedRate(fetchNameServerAddr, 1000*10, 1000*60*2)`。
+    /// std-only 无调度器：显式地址面由调用方在启动后立即调用一次
+    /// [`BrokerController::apply_user_specified_namesrv`]；寻址面为调用方
+    /// 驱动判定（已启动 + 开关 + 距上次 ≥2min，初次 ≥10s）→ 调
+    /// `broker_outer_api.fetch_name_server_addr()` 后 [`BrokerController::mark_fetched`]。
+    pub fn apply_user_specified_namesrv(&mut self) {
+        if let Some(addrs) = &self.config.namesrv_addr.clone() {
+            // Java: log.info("Set user specified name server address: {}")
+            eprintln!("Set user specified name server address: {}", addrs);
+            self.broker_outer_api.update_name_server_address_list(addrs);
+        }
+    }
+
+    /// 寻址调度到期判定（Java :409-418 初延 10s / 周期 2min）。
+    /// 未启动 / 未开开关 / 已显式指定 namesrvAddr → 永不到期（Java 走
+    /// else-if 另一分支，不装调度）。
+    pub fn fetch_namesrv_due(&self, now_millis: i64) -> bool {
+        if !self.is_started()
+            || !self.config.fetch_namesrv_addr_by_address_server
+            || self.config.namesrv_addr.is_some()
+        {
+            return false;
+        }
+        let last = self.last_fetch_namesrv_millis.load(Ordering::SeqCst);
+        let started_at = self.started_at_millis.load(Ordering::SeqCst);
+        if last == 0 {
+            // 初次：10s 初延（:414 行 `1000 * 10`）。
+            now_millis - started_at >= 10_000
+        } else {
+            // 周期：2min（:414 行 `1000 * 60 * 2`）。
+            now_millis - last >= 120_000
+        }
+    }
+
+    /// 寻址锚点推进。
+    pub fn mark_fetched(&self, now_millis: i64) {
+        self.last_fetch_namesrv_millis.store(now_millis, Ordering::SeqCst);
     }
 
     /// Java: `startProcessorByHa`（1229-1235 行）——非 slave 启动
@@ -1289,5 +1354,75 @@ mod tests {
         assert_eq!(cfg.namesrv_list(), vec!["127.0.0.1:9876", "192.168.0.1:9876"]);
         cfg.namesrv_addr = None;
         assert!(cfg.namesrv_list().is_empty());
+    }
+
+    /// start() namesrv 分支（BrokerController.java:403-420）：
+    /// 显式地址 → updateNameServerAddressList + 日志；开关 → 10s 初延/2min
+    /// 周期寻址判定；两分支互斥（else-if）。
+    #[test]
+    fn namesrv_fetch_schedule_matches_java() {
+        let _s = serial();
+        // 显式 namesrvAddr 面：apply_user_specified_namesrv 落表。
+        let mut cfg = BrokerControllerConfig::default();
+        cfg.namesrv_addr = Some("10.0.0.1:9876;10.0.0.2:9876".to_string());
+        let mut c = BrokerController::new(cfg);
+        c.start();
+        c.apply_user_specified_namesrv();
+        assert_eq!(
+            c.broker_outer_api.name_server_address_list,
+            vec!["10.0.0.1:9876".to_string(), "10.0.0.2:9876".to_string()]
+        );
+        // else-if：显式指定时寻址调度不装（开关开着也不到期）。
+        let started = c.started_at_millis.load(Ordering::SeqCst);
+        c.config.fetch_namesrv_addr_by_address_server = true;
+        assert!(!c.fetch_namesrv_due(started + 120_000));
+
+        // 寻址面：未开开关永不到期。
+        let mut c2 = controller();
+        c2.start();
+        assert!(!c2.fetch_namesrv_due(now_millis()));
+        // 开关开 → 初延 10s。
+        c2.config.fetch_namesrv_addr_by_address_server = true;
+        let started2 = c2.started_at_millis.load(Ordering::SeqCst);
+        assert!(!c2.fetch_namesrv_due(started2 + 9_999));
+        assert!(c2.fetch_namesrv_due(started2 + 10_000));
+        // mark 后按 2min 周期。
+        c2.mark_fetched(started2 + 10_000);
+        assert!(!c2.fetch_namesrv_due(started2 + 10_000 + 119_999));
+        assert!(c2.fetch_namesrv_due(started2 + 10_000 + 120_000));
+        // 未启动永不到期。
+        let mut c3 = controller();
+        c3.config.fetch_namesrv_addr_by_address_server = true;
+        assert!(!c3.fetch_namesrv_due(now_millis()));
+    }
+
+    /// `fetchNamesrvAddrByAddressServer` round-trip（BrokerConfig.java:84-85
+    /// @ImportantField，默认 false）——默认面 + object2properties 键形 +
+    /// apply_properties 回读。
+    #[test]
+    fn fetch_namesrv_addr_by_address_server_roundtrip() {
+        let cfg = BrokerControllerConfig::default();
+        assert!(!cfg.fetch_namesrv_addr_by_address_server);
+        let props = cfg.object2properties();
+        assert_eq!(
+            props.get("fetchNamesrvAddrByAddressServer").map(String::as_str),
+            Some("false")
+        );
+
+        let mut cfg2 = BrokerControllerConfig::default();
+        let mut props = std::collections::HashMap::new();
+        props.insert(
+            "fetchNamesrvAddrByAddressServer".to_string(),
+            "true".to_string(),
+        );
+        cfg2.apply_properties(&props);
+        assert!(cfg2.fetch_namesrv_addr_by_address_server);
+        // 回写保持 true（printObjectProperties -p / -m 两面）。
+        assert_eq!(
+            cfg2.object2properties()
+                .get("fetchNamesrvAddrByAddressServer")
+                .map(String::as_str),
+            Some("true")
+        );
     }
 }

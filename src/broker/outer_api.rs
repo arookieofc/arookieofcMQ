@@ -13,6 +13,8 @@
 //! 探询与注册共用。
 
 use crate::common::data_version::DataVersion;
+use crate::common::mix_all;
+use crate::common::top_addressing::TopAddressing;
 use crate::namesrv::route::RegisterBrokerResult;
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 use crate::remoting::net::{cached_invoke_sync, ensure_cached_channel};
@@ -27,12 +29,71 @@ use crate::remoting::net::{cached_invoke_sync, ensure_cached_channel};
 pub struct BrokerOuterAPI {
     /// Java: remotingClient.getNameServerAddressList()
     pub name_server_address_list: Vec<String>,
+    /// Java: `private final TopAddressing topAddressing = new
+    /// TopAddressing(MixAll.getWSAddr())`（`BrokerOuterAPI.java:63`，
+    /// 无 unitName）。
+    pub top_addressing: TopAddressing,
+    /// Java: `private String nameSrvAddr = null`（`BrokerOuterAPI.java:64`，
+    /// fetch 比对缓存）。
+    pub name_srv_addr: Option<String>,
 }
 
 impl BrokerOuterAPI {
     pub fn new(name_server_address_list: Vec<String>) -> Self {
         Self {
             name_server_address_list,
+            top_addressing: TopAddressing::new(&mix_all::get_ws_addr()),
+            name_srv_addr: None,
+        }
+    }
+
+    /// Java: `BrokerOuterAPI#fetchNameServerAddr`（:86-100 行）——
+    /// `topAddressing.fetchNSAddr()` 取新地址串；非 null 且与缓存不等 →
+    /// log.info `"name server address changed, old: {} new: {}"` →
+    /// `updateNameServerAddressList(addrs)` → 缓存推进 → 返回新串；
+    /// 相等或取失败 → 返回缓存（可为 null）；异常同缓存路（catch 仅
+    /// log.error，Java :98-100）。
+    pub fn fetch_name_server_addr(&mut self) -> Option<String> {
+        let addrs = self.top_addressing.fetch_ns_addr();
+        if let Some(addrs) = addrs {
+            if self.name_srv_addr.as_deref() != Some(addrs.as_str()) {
+                // Java: log.info("name server address changed, old: {} new: {}", ...)
+                eprintln!(
+                    "name server address changed, old: {} new: {}",
+                    self.name_srv_addr.as_deref().unwrap_or("null"),
+                    addrs
+                );
+                self.update_name_server_address_list(&addrs);
+                self.name_srv_addr = Some(addrs);
+                return self.name_srv_addr.clone();
+            }
+        }
+        self.name_srv_addr.clone()
+    }
+
+    /// Java: `BrokerOuterAPI#updateNameServerAddressList(addrs)`（:102-114 行）——
+    /// `addrs.split(";")` 逐项入表 → `remotingClient.updateNameServerAddressList`。
+    /// remoting 侧判定语义（`NettyRemotingClient.java:336-362`）：非空才更新；
+    /// 旧表 null（Rust 空表）/ 长度不等 / 有新元素 → 更新落表。Java 更新时
+    /// `Collections.shuffle(addrs)` 后落表、chosen 指针不在新表则清 null
+    /// ——std-only 无 Netty channel 表的 chosen 指针与乱序需求（地址序仅
+    /// 影响首连偏好），与本仓 producer.rs 对 shuffle 的既有偏差注一致。
+    pub fn update_name_server_address_list(&mut self, addrs: &str) {
+        let lst: Vec<String> = addrs.split(';').map(str::to_string).collect();
+        // Java: remotingClient.updateNameServerAddressList(lst)
+        if !lst.is_empty() {
+            let old = &self.name_server_address_list;
+            let update =
+                old.is_empty() || lst.len() != old.len() || lst.iter().any(|a| !old.contains(a));
+            if update {
+                // Java: log.info("name server address updated. NEW : {} , OLD: {}")
+                //（`NettyRemotingClient.java:355`，NEW 后 ": " 带、OLD 后 "," 不带——原文异形）。
+                eprintln!(
+                    "name server address updated. NEW : {:?} , OLD: {:?}",
+                    lst, old
+                );
+                self.name_server_address_list = lst;
+            }
         }
     }
 
@@ -370,5 +431,137 @@ mod tests {
             &dv,
         );
         assert!(results.is_empty(), "无 namesrv 地址时不得注册");
+    }
+
+    /// http_tiny.rs `serve_once` 同款（fetchNameServerAddr 测试用；返回
+    /// join 句柄——第二轮 fetch 前回收监听端口保证快速拒绝）。
+    fn serve_once(resp_body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req_bytes = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_bytes.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req_bytes).to_string();
+                if let Some(hdr_end) = text.find("\r\n\r\n") {
+                    let mut want = hdr_end + 4;
+                    for line in text[..hdr_end].lines().skip(1) {
+                        if let Some(v) = line.strip_prefix("Content-Length:") {
+                            want += v.trim().parse::<usize>().unwrap_or(0);
+                            break;
+                        }
+                    }
+                    if req_bytes.len() >= want {
+                        break;
+                    }
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        (format!("http://{}", addr), h)
+    }
+
+    // Java: BrokerOuterAPI.java:63/:64 —— 构造面：topAddressing 无 unitName
+    //（wsAddr = MixAll.getWSAddr()），nameSrvAddr 缓存初值 null。
+    #[test]
+    fn outer_api_ctor_faces() {
+        let api = BrokerOuterAPI::new(vec![]);
+        assert_eq!(api.top_addressing.get_ns_addr(), None);
+        assert_eq!(api.name_srv_addr, None);
+        // Java: TopAddressing 构造只存 wsAddr，不暴露读口；以 fetch 的
+        // verbose errorMsg 间接核 wsAddr 拼装（getWSAddr 默认 jmenv 域名）。
+        assert!(mix_all::get_ws_addr().starts_with("http://jmenv.tbsite.net"));
+    }
+
+    // Java: fetchNameServerAddr（:86-100）——首取新地址 → 更新表 + 缓存推进 +
+    // 返回新串；再取失败 → 返回缓存（Java :100 行 return nameSrvAddr）。
+    #[test]
+    fn fetch_name_server_addr_updates_and_caches() {
+        let (url, h) = serve_once("10.0.0.1:9876;10.0.0.2:9876\r\n");
+        let mut api = BrokerOuterAPI::new(vec![]);
+        // 地址服务器指向本地测试监听（Java 装配面 MixAll.getWSAddr() 由
+        // 配置可换源；测试以显式替换对齐）。
+        api.top_addressing = TopAddressing::new(&url);
+        // 首取：缓存 null ≠ "10.0.0.1:9876;..." → 更新 + 返回 Some。
+        let first = api.fetch_name_server_addr();
+        assert_eq!(first.as_deref(), Some("10.0.0.1:9876;10.0.0.2:9876"));
+        assert_eq!(api.name_srv_addr.as_deref(), first.as_deref());
+        assert_eq!(
+            api.name_server_address_list,
+            vec![
+                "10.0.0.1:9876".to_string(),
+                "10.0.0.2:9876".to_string()
+            ]
+        );
+        // 回收监听端口 → 第二轮 fetch 连接被拒 → 走异常路返缓存。
+        h.join().unwrap();
+        let second = api.fetch_name_server_addr();
+        assert_eq!(second.as_deref(), Some("10.0.0.1:9876;10.0.0.2:9876"));
+        assert_eq!(
+            api.name_server_address_list,
+            vec![
+                "10.0.0.1:9876".to_string(),
+                "10.0.0.2:9876".to_string()
+            ],
+            "失败路不更新表"
+        );
+    }
+
+    // Java: fetchNameServerAddr 失败路（:98-100）——取 null 返回缓存原样。
+    #[test]
+    fn fetch_name_server_addr_failure_returns_cache() {
+        let mut api = BrokerOuterAPI::new(vec![]);
+        // 无地址服务器（保留端口必拒）→ fetch None → 返回缓存（null）。
+        api.top_addressing = TopAddressing::new("http://127.0.0.1:1/rocketmq/nsaddr");
+        assert_eq!(api.fetch_name_server_addr(), None);
+        assert_eq!(api.name_srv_addr, None);
+        // 预置缓存后再失败 → 返回旧缓存。
+        api.name_srv_addr = Some("stale:9876".to_string());
+        assert_eq!(api.fetch_name_server_addr().as_deref(), Some("stale:9876"));
+    }
+
+    // Java: updateNameServerAddressList（:102-114 split(";")）+
+    // NettyRemotingClient.java:336-362 判定（非空才更新；空旧表/长度不等/
+    // 有新元素 → 落表；否则原表保留）。
+    #[test]
+    fn update_name_server_address_list_split_and_judge() {
+        let mut api = BrokerOuterAPI::new(vec![]);
+        // 空旧表（Java old==null）→ 更新。
+        api.update_name_server_address_list("a:1;b:2");
+        assert_eq!(
+            api.name_server_address_list,
+            vec!["a:1".to_string(), "b:2".to_string()]
+        );
+        // 同集合 → 不更新（原表保留）。
+        api.update_name_server_address_list("b:2;a:1");
+        assert_eq!(
+            api.name_server_address_list,
+            vec!["a:1".to_string(), "b:2".to_string()]
+        );
+        // 长度不等 → 更新。
+        api.update_name_server_address_list("c:3");
+        assert_eq!(api.name_server_address_list, vec!["c:3".to_string()]);
+        // 同长度含新元素 → 更新。
+        api.update_name_server_address_list("c:3;d:4");
+        assert_eq!(
+            api.name_server_address_list,
+            vec!["c:3".to_string(), "d:4".to_string()]
+        );
+        // Java: !addrs.isEmpty() 门 —— 空串 split 产 [""]（长度 1），含新元素
+        // 即落表（Java 同款：split 永不产空表，仅 addrs 为空 list 才短路）。
+        api.update_name_server_address_list("");
+        assert_eq!(api.name_server_address_list, vec!["".to_string()]);
     }
 }

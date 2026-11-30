@@ -240,6 +240,10 @@ pub fn apply_properties(
                     .map_err(|_| StartupError::BadProperty(format!("listenPort={}", value)))?;
             }
             "namesrvAddr" => config.namesrv_addr = Some(value.clone()),
+            "fetchNamesrvAddrByAddressServer" => {
+                config.fetch_namesrv_addr_by_address_server =
+                    parse_bool_prop("fetchNamesrvAddrByAddressServer", value)?;
+            }
             "rocketmqHome" => config.rocketmq_home = value.clone(),
             "regionId" | "brokerRegionId" => config.region_id = value.clone(),
             "traceOn" => {
@@ -294,7 +298,7 @@ fn parse_bool_prop(key: &str, value: &str) -> Result<bool, StartupError> {
 /// 此处折叠后单配置声明顺序输出）。
 pub fn format_all(config: &BrokerControllerConfig) -> String {
     format!(
-        "brokerName={}\nbrokerClusterName={}\nbrokerId={}\nbrokerIP1={}\nbrokerIP2={}\nlistenPort={}\nhaListenPort={}\nnamesrvAddr={}\nrocketmqHome={}\nregionId={}\ntraceOn={}\ncommercialBaseCount={}\nrejectTransactionMessage={}\nforceRegister={}\nregisterNameServerPeriod={}\nregisterBrokerTimeoutMills={}\nfilterServerNums={}\nstorePathRootDir={}",
+        "brokerName={}\nbrokerClusterName={}\nbrokerId={}\nbrokerIP1={}\nbrokerIP2={}\nlistenPort={}\nhaListenPort={}\nnamesrvAddr={}\nfetchNamesrvAddrByAddressServer={}\nrocketmqHome={}\nregionId={}\ntraceOn={}\ncommercialBaseCount={}\nrejectTransactionMessage={}\nforceRegister={}\nregisterNameServerPeriod={}\nregisterBrokerTimeoutMills={}\nfilterServerNums={}\nstorePathRootDir={}",
         config.broker_name,
         config.broker_cluster_name,
         config.broker_id,
@@ -303,6 +307,7 @@ pub fn format_all(config: &BrokerControllerConfig) -> String {
         config.listen_port,
         config.ha_listen_port,
         config.namesrv_addr.as_deref().unwrap_or(""),
+        config.fetch_namesrv_addr_by_address_server,
         config.rocketmq_home,
         config.region_id,
         config.trace_on,
@@ -317,14 +322,16 @@ pub fn format_all(config: &BrokerControllerConfig) -> String {
 }
 
 /// 重要配置行（`-m` 199-205 行 `printObjectProperties(console, x, true)` 的
-/// stand-in：定位一个 broker 身份所需的最小子集）。
+/// stand-in：@ImportantField 子集。`fetchNamesrvAddrByAddressServer` 在
+/// `BrokerConfig.java:84` 带 @ImportantField 注解 → 入列）。
 pub fn format_important(config: &BrokerControllerConfig) -> String {
     format!(
-        "brokerName={}\nbrokerClusterName={}\nbrokerId={}\nnamesrvAddr={}\nlistenPort={}\nhaListenPort={}\nstorePathRootDir={}\nrocketmqHome={}",
+        "brokerName={}\nbrokerClusterName={}\nbrokerId={}\nnamesrvAddr={}\nfetchNamesrvAddrByAddressServer={}\nlistenPort={}\nhaListenPort={}\nstorePathRootDir={}\nrocketmqHome={}",
         config.broker_name,
         config.broker_cluster_name,
         config.broker_id,
         config.namesrv_addr.as_deref().unwrap_or(""),
+        config.fetch_namesrv_addr_by_address_server,
         config.listen_port,
         config.ha_listen_port,
         config.store_path_root_dir.display(),
@@ -521,11 +528,27 @@ mod tests {
         p.insert("unknownKey".to_string(), "x".to_string());
         p.insert("brokerRole".to_string(), "SLAVE".to_string());
         p.insert("enableDLegerCommitLog".to_string(), "false".to_string());
+        p.insert(
+            "fetchNamesrvAddrByAddressServer".to_string(),
+            "true".to_string(),
+        );
         let (role, dleger) = apply_properties(&mut c, &p).unwrap();
         assert_eq!(c.broker_name, "broker-a");
         assert_eq!(c.listen_port, 10999);
         assert_eq!(role, "SLAVE");
         assert!(!dleger);
+        // 白名单新键（BrokerConfig.java:84 @ImportantField）。
+        assert!(c.fetch_namesrv_addr_by_address_server);
+        // 非法布尔值 → BadProperty。
+        let mut badbool = HashMap::new();
+        badbool.insert(
+            "fetchNamesrvAddrByAddressServer".to_string(),
+            "notabool".to_string(),
+        );
+        assert!(matches!(
+            apply_properties(&mut BrokerControllerConfig::default(), &badbool),
+            Err(StartupError::BadProperty(_))
+        ));
         let mut bad = HashMap::new();
         bad.insert("listenPort".to_string(), "nope".to_string());
         assert!(matches!(
