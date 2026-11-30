@@ -17,6 +17,7 @@ use crate::client::producer::{SendResult, SendStatus};
 use crate::client::rebalance::MessageQueue;
 use crate::common::message::{MessageExt, decode_properties, message_const};
 use crate::common::mix_all;
+use crate::common::top_addressing::TopAddressing;
 use crate::namesrv::route::{TopicList, TopicRouteData};
 use crate::remoting::command::{RemotingCommand, RequestCode, ResponseCode};
 use crate::remoting::net::{
@@ -83,6 +84,13 @@ pub struct MQClientAPIImpl {
     /// Java: `ClientConfig#namespace` —— `processSendResponse` 去命名空间用
     /// （`NamespaceUtil.withoutNamespace`），默认空（无命名空间）。
     pub namespace: String,
+    /// Java: `private final TopAddressing topAddressing`（`MQClientAPIImpl.java:180`）
+    /// 构造 `new TopAddressing(MixAll.getWSAddr(), clientConfig.getUnitName())`
+    ///（:189 行，**带** unitName——区别于 broker 侧 :63 无参形态）。
+    pub top_addressing: TopAddressing,
+    /// Java: `private String nameSrvAddr = null`（`MQClientAPIImpl.java:182`，
+    /// fetch 比对缓存）。
+    pub name_srv_addr: Option<String>,
 }
 
 impl MQClientAPIImpl {
@@ -91,7 +99,68 @@ impl MQClientAPIImpl {
         Ok(Self {
             addr: addr.to_string(),
             namespace: String::new(),
+            top_addressing: TopAddressing::new(&mix_all::get_ws_addr()),
+            name_srv_addr: None,
         })
+    }
+
+    /// Java: `MQClientAPIImpl#fetchNameServerAddr`（:217-231 行）——
+    /// 与 broker 侧同构（非 null 且异缓存 → 更新 + 缓存推进 + 返回新串；
+    /// 否则返回缓存），**日志格式异形**（:222 行字符串拼接）：
+    /// `"name server address changed, old=" + nameSrvAddr + ", new=" + addrs`。
+    pub fn fetch_name_server_addr(&mut self) -> Option<String> {
+        let addrs = self.top_addressing.fetch_ns_addr();
+        if let Some(addrs) = addrs {
+            if self.name_srv_addr.as_deref() != Some(addrs.as_str()) {
+                // Java: log.info("name server address changed, old=" + ... + ", new=" + ...)
+                eprintln!(
+                    "name server address changed, old={}, new={}",
+                    self.name_srv_addr.as_deref().unwrap_or("null"),
+                    addrs
+                );
+                self.update_name_server_address_list(&addrs);
+                self.name_srv_addr = Some(addrs);
+                return self.name_srv_addr.clone();
+            }
+        }
+        self.name_srv_addr.clone()
+    }
+
+    /// Java: `MQClientAPIImpl#updateNameServerAddressList(addrs)`（:233-238 行）——
+    /// `addrs.split(";")` + `Arrays.asList` → `remotingClient.updateNameServerAddressList`。
+    /// remoting 判定同 broker 侧注（`NettyRemotingClient.java:336-362`）。
+    pub fn update_name_server_address_list(&mut self, addrs: &str) {
+        let list: Vec<String> = addrs.split(';').map(str::to_string).collect();
+        if !list.is_empty() {
+            let old = self.addr_namesrv_list();
+            let update = list != old;
+            if update {
+                // Java: log.info("name server address updated. NEW : {} , OLD: {}")
+                //（`NettyRemotingClient.java:355`，NEW 后 ": " 带、OLD 后 "," 不带——原文异形）。
+                eprintln!("name server address updated. NEW : {:?} , OLD: {:?}", list, old);
+                self.addr_namesrv_set(list);
+            }
+        }
+    }
+
+    /// remoting 侧地址表（`NettyRemotingClient.namesrvAddrList` 的 std-only
+    /// stand-in：此处以单目标 `addr` 承载唯一 namesrv 地址；表判定按
+    /// 单元素语义退化——见下方两 helper）。
+    fn addr_namesrv_list(&self) -> Vec<String> {
+        if self.addr.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.addr.clone()]
+        }
+    }
+
+    fn addr_namesrv_set(&mut self, list: Vec<String>) {
+        // Java: shuffle 后 chosen 不在新表则清 null —— std-only 单地址通道，
+        // 取新表首元素为唯一 namesrv 目标（Java shuffle 随机选一路的
+        // 退化形态，见 deviations）。
+        if let Some(first) = list.into_iter().next() {
+            self.addr = first;
+        }
     }
 
     /// 常驻通道同步调用（`cached_invoke_sync`，整轮流锁，失败摘除复建）。
@@ -1961,6 +2030,106 @@ mod tests {    use super::*;
             route.broker_datas[0].broker_addrs.get(&0).unwrap(),
             "127.0.0.1:10911"
         );
+    }
+
+    /// http_tiny.rs `serve_once` 同款（fetchNameServerAddr 测试用；返回
+    /// join 句柄——第二轮 fetch 前回收监听端口保证快速拒绝）。
+    fn serve_once(resp_body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req_bytes = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_bytes.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req_bytes).to_string();
+                if let Some(hdr_end) = text.find("\r\n\r\n") {
+                    let mut want = hdr_end + 4;
+                    for line in text[..hdr_end].lines().skip(1) {
+                        if let Some(v) = line.strip_prefix("Content-Length:") {
+                            want += v.trim().parse::<usize>().unwrap_or(0);
+                            break;
+                        }
+                    }
+                    if req_bytes.len() >= want {
+                        break;
+                    }
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        (format!("http://{}", addr), h)
+    }
+
+    // Java: MQClientAPIImpl.java:189 —— 构造面：topAddressing **带** unitName
+    //（区别于 broker 侧 :63 无参）；nameSrvAddr 缓存初值 null。
+    #[test]
+    fn client_api_ctor_faces() {
+        let api = MQClientAPIImpl::new("127.0.0.1:9876").expect("connect must succeed");
+        assert_eq!(api.top_addressing.get_ns_addr(), None);
+        assert_eq!(api.name_srv_addr, None);
+        // Java: new TopAddressing(MixAll.getWSAddr(), clientConfig.getUnitName())
+        // —— unitName 源自 ClientConfig（默认 null → Rust None）。此处 new()
+        // 无 unitName 参（本仓 ClientConfig 未建模 unitName，缺省 None 同 Java
+        // 默认构造面）。
+        assert_eq!(api.addr, "127.0.0.1:9876");
+    }
+
+    // Java: fetchNameServerAddr（:217-231）——首取新地址 → 更新 + 缓存推进 +
+    // 返回新串；目标 addr 随之切到新地址（remoting 侧退化单元素表）。
+    #[test]
+    fn client_fetch_name_server_addr_updates_and_caches() {
+        let (url, h) = serve_once("10.10.0.1:9876\r\n");
+        let mut api = MQClientAPIImpl::new("127.0.0.1:9876").expect("connect must succeed");
+        // 地址服务器指向本地测试监听（Java 装配面 MixAll.getWSAddr() 由
+        // 配置可换源；测试以显式替换对齐）。
+        api.top_addressing = TopAddressing::new(&url);
+        let first = api.fetch_name_server_addr();
+        assert_eq!(first.as_deref(), Some("10.10.0.1:9876"));
+        assert_eq!(api.name_srv_addr.as_deref(), first.as_deref());
+        // remoting 侧：addr（单元素 namesrv 表）切换为新地址（Java
+        // updateNameServerAddressList 落表同义，std-only 单目标退化）。
+        assert_eq!(api.addr, "10.10.0.1:9876");
+        // 回收监听端口 → 第二轮 fetch 连接被拒 → 异常路返缓存。
+        h.join().unwrap();
+        let second = api.fetch_name_server_addr();
+        assert_eq!(second.as_deref(), Some("10.10.0.1:9876"));
+    }
+
+    // Java: fetchNameServerAddr 失败路（:231 行 return nameSrvAddr）。
+    #[test]
+    fn client_fetch_name_server_addr_failure_returns_cache() {
+        let mut api = MQClientAPIImpl::new("127.0.0.1:9876").expect("connect must succeed");
+        // 无地址服务器（保留端口必拒）→ fetch None → 返回缓存（null）。
+        api.top_addressing = TopAddressing::new("http://127.0.0.1:1/rocketmq/nsaddr");
+        assert_eq!(api.fetch_name_server_addr(), None);
+        assert_eq!(api.name_srv_addr, None);
+        api.name_srv_addr = Some("stale:9876".to_string());
+        assert_eq!(api.fetch_name_server_addr().as_deref(), Some("stale:9876"));
+        assert_eq!(api.addr, "127.0.0.1:9876", "失败不切目标");
+    }
+
+    // Java: updateNameServerAddressList（:233-238 split(";")）——单元素表
+    // 判定退化：取 `;` 首段为目标；同值不重设。
+    #[test]
+    fn client_update_name_server_address_list_split() {
+        let mut api = MQClientAPIImpl::new("a:1").expect("connect must succeed");
+        api.update_name_server_address_list("b:2;c:3");
+        assert_eq!(api.addr, "b:2");
+        // 同首值 → 不重设（addr 保持）。
+        api.update_name_server_address_list("b:2;d:4");
+        assert_eq!(api.addr, "b:2");
     }
 
     /// 行格式解错的防御：非 Q/B 行首 → Err

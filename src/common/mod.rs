@@ -28,6 +28,7 @@ pub mod round_queue;
 pub mod stats;
 pub mod sys_flag;
 pub mod thread_utils;
+pub mod top_addressing;
 pub mod topic_validator;
 pub mod zip;
 
