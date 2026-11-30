@@ -216,9 +216,17 @@ static SLAVE_READ_ENABLE: AtomicBool = AtomicBool::new(false);
 /// 对齐 `MessageStoreConfig#offsetCheckInSlave`（MessageStoreConfig.java:139 行，
 /// 默认 false；PullMessageProcessor.java:430-431 行 OffsetMoved 纠偏门控）。
 static OFFSET_CHECK_IN_SLAVE: AtomicBool = AtomicBool::new(false);
-/// 对齐 `BrokerConfig#enablePropertyFilter`（默认 true；
-/// PullMessageProcessor.java:223-228 行 SQL92 门控开关）。
-static ENABLE_PROPERTY_FILTER: AtomicBool = AtomicBool::new(true);
+/// 对齐 `BrokerConfig#enablePropertyFilter`（`BrokerConfig.java:149` 默认
+/// **false**，getter :664；PullMessageProcessor.java:223-228 行 SQL92 门控开关，
+/// ClientManageProcessor.java:185 行 CHECK_CLIENT_CONFIG 同开关）。
+static ENABLE_PROPERTY_FILTER: AtomicBool = AtomicBool::new(false);
+
+/// 生产读面（Java `brokerController.getBrokerConfig().isEnablePropertyFilter()`，
+/// `ClientManageProcessor.java:185` 调用点）：client_manager 的
+/// CHECK_CLIENT_CONFIG 门控跨文件取该开关。
+pub(crate) fn enable_property_filter() -> bool {
+    ENABLE_PROPERTY_FILTER.load(Ordering::Relaxed)
+}
 /// 对齐 `BrokerConfig#filterSupportRetry`（默认 false；
 /// `broker/filter/ExpressionForRetryMessageFilter#isMatchedByCommitLog`，
 /// canonical 4.9.2；`%RETRY%` 主题且关时不做过滤直接匹配）。
@@ -1841,7 +1849,8 @@ fn reset_send_state_for_test() {
     SLAVE_READ_ENABLE.store(false, Ordering::Relaxed);
     OFFSET_CHECK_IN_SLAVE.store(false, Ordering::Relaxed);
     // B1c 新增态（过滤门控 / 长轮询开关与超时 / hold 表与 outbox / 订阅与过滤快照）。
-    ENABLE_PROPERTY_FILTER.store(true, Ordering::Relaxed);
+    // 默认值翻正：Java BrokerConfig.java:149 = false（此前误标 true）。
+    ENABLE_PROPERTY_FILTER.store(false, Ordering::Relaxed);
     FILTER_SUPPORT_RETRY.store(false, Ordering::Relaxed);
     LONG_POLLING_ENABLE.store(true, Ordering::Relaxed);
     SHORT_POLLING_TIME_MILLS.store(1000, Ordering::Relaxed);
@@ -1907,8 +1916,9 @@ fn set_offset_check_in_slave_for_test(v: bool) {
     OFFSET_CHECK_IN_SLAVE.store(v, Ordering::Relaxed);
 }
 
+/// CHECK_CLIENT_CONFIG wire 测试跨文件用（client_manager.rs 侧拨开关）。
 #[cfg(test)]
-fn set_enable_property_filter_for_test(v: bool) {
+pub(crate) fn set_enable_property_filter_for_test(v: bool) {
     ENABLE_PROPERTY_FILTER.store(v, Ordering::Relaxed);
 }
 
@@ -3057,6 +3067,15 @@ mod tests {
     #[cfg(test)]
     pub(crate) fn test_serial_guard_for_test() -> std::sync::MutexGuard<'static, ()> {
         test_serial_guard()
+    }
+
+    /// SQL92 门控测试夹具：Drop 即恢复 `enablePropertyFilter` 旧值
+    ///（断言失败 panic/早返亦恢复，串行锁保护下拨动不泄漏兄弟测试）。
+    struct RestorePropertyFilter(bool);
+    impl Drop for RestorePropertyFilter {
+        fn drop(&mut self) {
+            set_enable_property_filter_for_test(self.0);
+        }
     }
 
     /// 跨模块测试入口：复位文件级全局发送态（含统计管理器整体换新），
@@ -4878,15 +4897,9 @@ mod tests {
         let _serial = test_serial_guard();
         let (ctx, dir) = ctx("sql92gate");
         register_rw_topic_for_test("PT", 1);
-        // 中文注释：defer 语义恢复开关（`Drop` 即恢复旧值，断言失败 panic/早返亦恢复；
-        // `PullMessageProcessor` 223-228 行门控读 `enablePropertyFilter`，并行/乱序时不污染兄弟测试；
-        // 入口 `ctx()` 已复位为 true，此处为出口 hygiene）。
-        struct RestorePropertyFilter(bool);
-        impl Drop for RestorePropertyFilter {
-            fn drop(&mut self) {
-                set_enable_property_filter_for_test(self.0);
-            }
-        }
+        // 中文注释：`Drop` 即恢复旧值，断言失败 panic/早返亦恢复；
+        // `PullMessageProcessor` 223-228 行门控读 `enablePropertyFilter`，
+        // 入口 `ctx()` 复位为 Java 默认 false（BrokerConfig.java:149），此处为出口 hygiene。
         let _restore = RestorePropertyFilter(ENABLE_PROPERTY_FILTER.load(Ordering::Relaxed));
         set_enable_property_filter_for_test(false);
         let resp = pull_message_processor(&ctx, &pull_with_sub("G", "PT", 0, 0, 4, "a > 1", "SQL92"));
@@ -4905,7 +4918,11 @@ mod tests {
     fn pull_sql92_evaluates_hit_and_miss() {
         let _serial = test_serial_guard();
         let (ctx, dir) = ctx("sql92eval");
-        // 中文注释：属性串格式 `k\u{1}v`（见 parse_property_string）。
+        // 中文注释：SQL92 求值走 223-228 行门控之后的路径，
+        // 显式开 `enablePropertyFilter`（Java 默认 false，BrokerConfig.java:149）。
+        let _restore = RestorePropertyFilter(ENABLE_PROPERTY_FILTER.load(Ordering::Relaxed));
+        set_enable_property_filter_for_test(true);
+        // 属性串格式 `k\u{1}v`（见 parse_property_string）。
         let mut r1 = send_request("QT", 0, b"hit");
         r1.set_ext_field("properties", "a\u{1}10");
         assert_eq!(send_message_processor(&ctx, &r1).code, ResponseCode::Success as i32);
@@ -4945,6 +4962,10 @@ mod tests {
     #[test]
     fn pull_sql92_retry_topic_respects_filter_support_retry() {
         let (ctx, dir) = ctx("sql92retry");
+        // 中文注释：SQL92 直通/求值两条均过 223-228 行门控，
+        // 显式开 `enablePropertyFilter`（Java 默认 false，BrokerConfig.java:149）。
+        let _restore = RestorePropertyFilter(ENABLE_PROPERTY_FILTER.load(Ordering::Relaxed));
+        set_enable_property_filter_for_test(true);
         let mut req = send_request("%RETRY%G", 0, b"retry-msg");
         req.set_ext_field("properties", "a\u{1}1");
         assert_eq!(send_message_processor(&ctx, &req).code, ResponseCode::Success as i32);
@@ -4966,6 +4987,10 @@ mod tests {
     #[test]
     fn pull_sql92_filter_data_version_checks() {
         let (ctx, dir) = ctx("sql92ver");
+        // 中文注释：r3 腿（最新版本 → 编译求值）走 223-228 行门控，
+        // 显式开 `enablePropertyFilter`（Java 默认 false，BrokerConfig.java:149）。
+        let _restore = RestorePropertyFilter(ENABLE_PROPERTY_FILTER.load(Ordering::Relaxed));
+        set_enable_property_filter_for_test(true);
         register_rw_topic_for_test("QT", 1);
         register_consumer_subscription_for_test("GQ", "QT", "a > 1", "SQL92", 100);
         let mut req = pull_request("GQ", "QT", 0, 0);
