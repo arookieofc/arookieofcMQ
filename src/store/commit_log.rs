@@ -1235,6 +1235,19 @@ impl CommitLog {
 
     /// Java: CommitLog#putMessage(MessageExtBrokerInner)
     pub fn put_message(&self, inner: &mut MessageExtBrokerInner) -> PutMessageResult {
+        // Java: put 主路径走 `CommitLog$MessageExtEncoder#encode`
+        //（CommitLog.java:1528 行 `calMsgLength` 现算 msgLen，:1540 行
+        // `putInt(msgLen)` 写 TOTALSIZE）——从不读 `getStoreSize()`；且 Java
+        // 侧全部 inner 构造点（messageTimeup ScheduleMessageService.java:431-432、
+        // renewHalfMessageInner :257-273 等）都是全新对象，storeSize 恒 0。
+        // 本移植 put 复用 `MessageDecoder::encode`（其 storeSize>0 复用面是
+        // Java MessageDecoder.encode:171-175 的 1:1 面，保留给 wire 编码），
+        // 回读改写链路（延迟投递 messageTimeup / 事务 renew / admin 重放）
+        // 经 from_ext 携带 get_message 回填的结转 storeSize 时会写陈旧
+        // TOTALSIZE → 落盘记录自校验 `totalSize != readLength`
+        //（Java checkMessage :382-386）→ 回读 None → MESSAGE_WAS_REMOVING。
+        // 故 put 入口清零，对齐 Java put 链"TOTALSIZE 恒现算"语义。
+        inner.message_ext.store_size = 0;
         // Java: `putMessageLock.lock()` 临界区开始（CommitLog.java:646-650 行
         // `putMessageLock.lock()` + `beginLockTimestamp`/`beginTimeInLock` 置位）——
         // 此处单进程同步写即临界区，置位供 isOSPageCacheBusy 读数。
@@ -1851,6 +1864,12 @@ impl CommitLog {
         let decoded = f.read_message(pos)?;
         {
             let mut ext = MessageExt::new(&decoded.topic, decoded.body, decoded.born_host);
+            // Java: MessageDecoder#decode 284 行 `msgExt.setStoreSize(storeSize)`
+            // —— TOTALSIZE 回填（from_decoded 同源 message.rs:865）。消费面：
+            // 记录物理尺寸读取（如 323 测试以首条 store_size 定位第二条起点）、
+            // trace bodyLength 透出；put 链路不受其影响（put_message 入口清零，
+            // TOTALSIZE 恒现算，对齐 Java MessageExtEncoder 语义）。
+            ext.store_size = decoded.total_size as i32;
             ext.queue_id = decoded.queue_id;
             ext.queue_offset = decoded.queue_offset;
             ext.commit_log_offset = decoded.physical_offset;
@@ -1978,6 +1997,59 @@ mod tests {
         // 读回还原（decode 回填语义）。
         let ext = cl.get_message(0).expect("message must exist");
         assert_eq!(ext.body_crc, expect, "读回 body_crc 须还原落盘值");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java: put 主路径 `CommitLog$MessageExtEncoder#encode`（CommitLog.java:1528
+    /// `calMsgLength` 现算 msgLen、:1540 `putInt(msgLen)` 写 TOTALSIZE）从不读
+    /// `getStoreSize()`，且 Java 侧 inner 构造点（messageTimeup
+    /// ScheduleMessageService.java:431-432 / renewHalfMessageInner :257-273）
+    /// 均为全新对象 storeSize=0。回读改写链路（延迟投递还原删 DELAY_LEVEL 属性
+    /// 使记录变短、事务 renew、admin 重放）经 from_ext 携带 get_message 回填的
+    /// 结转 storeSize 时，若 encode 复用该值作 TOTALSIZE 会让落盘记录自校验
+    /// `totalSize != readLength`（Java checkMessage :382-386）→ 回读 None →
+    /// MESSAGE_WAS_REMOVING（本波门禁两测试挂点）。put 入口清零，此测试锁死：
+    /// 结转 store_size 的 inner 落盘后，读回的 store_size 必须等于**新记录**
+    /// 现算尺寸而非结转值。
+    #[test]
+    fn put_message_ignores_carried_over_store_size() {
+        let (cl, dir) = commit_log("carry_store_size");
+        let mut m = inner_msg("TopicA", 0, b"payload-carry");
+        // 回归前提：先落一版记录拿到 store_size，再结转回 inner
+        let once = cl.put_message(&mut m);
+        assert_eq!(once.status, PutMessageStatus::Ok);
+        let first = cl.get_message(0).expect("首条必须可读");
+        assert!(first.store_size > 0, "get_message 须回填 store_size");
+        let carried = first.store_size;
+        let mut m2 = MessageExtBrokerInner::from_ext(first);
+        assert_eq!(m2.message_ext.store_size, carried, "from_ext 须结转 store_size");
+        // 属性变更使现算尺寸≠结转值（延迟投递 messageTimeup 删属性同款构面：
+        // 改属性后重编码 bytes_props，schedule.rs message_timeup 同源）
+        m2.message_ext
+            .message
+            .set_property(crate::common::message::message_const::PROPERTY_KEYS, "extra-key");
+        m2.bytes_props = crate::common::message::encode_properties(
+            &m2.message_ext.message.properties,
+        );
+        let second = cl.put_message(&mut m2);
+        assert_eq!(second.status, PutMessageStatus::Ok);
+        assert_eq!(second.wrote_offset, carried as i64, "第二条起点=首条尺寸");
+        let tail = cl
+            .get_message(second.wrote_offset)
+            .expect("第二条必须可读");
+        assert_eq!(tail.message.body, b"payload-carry", "内容须还原");
+        // 新记录物理尺寸 = 末尾偏移 − 第二条起点；属性加了 KEYS 后现算
+        // 尺寸必然大于结转值（若 encode 复用结转 storeSize，此断言即翻红）。
+        let tail_size = cl.get_max_offset() - carried as i64;
+        assert!(
+            tail_size > carried as i64,
+            "构面前提：属性加键后现算尺寸须大于结转值，实得 {}",
+            tail_size
+        );
+        assert_eq!(
+            tail.store_size as i64, tail_size,
+            "读回 store_size 须为新记录现算尺寸而非结转值"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

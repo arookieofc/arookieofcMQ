@@ -418,8 +418,8 @@
 //!   secretKey/topicPerms/whiteRemoteAddress`，`admin` 原生 boolean 恒写
 //!   `true/false`，其余引用字段 null 跳键（fastjson 默认 omit-null）；
 //!   列表非 null 恒写（可能 `[]`）。
-//! - code 234 RESUME_CHECK_HALF_MESSAGE 夹于 53 与 54 之间（:234-235 行
-//!   `resumeCheckHalfMessage`）—— 尚未建模，后续波次。
+//! - code 323 RESUME_CHECK_HALF_MESSAGE（:235 行 `resumeCheckHalfMessage`
+//!   `handle_resume_check_half_message`，:1574-1636 行）。
 //!
 //! 响应约定（同仓 `processor.rs` 处理器惯例）：响应恒以请求 `opaque` 配对
 //! （`RemotingCommand::create_response(code, request.opaque)`；net 层再统一
@@ -4183,6 +4183,141 @@ pub fn handle_get_broker_cluster_acl_config(
     resp.body = Some(encode_acl_config_body(&acl_config));
     resp.code = ResponseCode::Success as i32;
     resp.remark = None;
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// 323 RESUME_CHECK_HALF_MESSAGE —— 对齐 `AdminBrokerProcessor#resumeCheckHalfMessage`
+// ---------------------------------------------------------------------------
+
+/// Java: `resumeCheckHalfMessage(ctx, request)`
+///（`AdminBrokerProcessor.java:1574-1613`，4.9.2 tag；分发 `:235 行` case
+/// 夹于 53 与 54 之间）。
+///
+/// - :1578-1580 行：`createResponseCommand(null)` +
+///   `ResumeCheckHalfMessageRequestHeader` 解码（msgId `@CFNullable` 可空，
+///   `checkFields()` 空实现；失败 → 解码异常 SYSTEM_ERROR 直落同 329 形）；
+/// - :1582-1586 行：`decodeMessageId(msgId)` →
+///   `messageStore.selectOneMessageByOffset(offset)` —— Rust 对位
+///   `store.commit_log.get_message(offset)`（view 波 30 同源）；
+/// - :1587 行：`MessageDecoder.decode(...)` 还原 MessageExt —— Rust
+///   `get_message` 已内含 decode（`read_message` 直出 MessageExt）；
+/// - :1588 行：`putUserProperty(PROPERTY_TRANSACTION_CHECK_TIMES, "0")`
+///   —— 回写半消息属性 `TRANSACTION_CHECK_TIMES=0`（重置回查轮次）；
+/// - :1589-1597 行：`putMessage(toMessageExtBrokerInner(msg))` →
+///   `PUT_OK` → SUCCESS + remark null（log "Put message back to
+///   RMQ_SYS_TRANS_HALF_TOPIC. real topic={}"）；否则 SYSTEM_ERROR +
+///   remark `"Put message back to RMQ_SYS_TRANS_HALF_TOPIC failed."`；
+/// - :1598-1602 行 catch：SYSTEM_ERROR + remark
+///   `"Exception was thrown when putting message back to RMQ_SYS_TRANS_HALF_TOPIC."`；
+/// - :1603-1607 行 finally：`selectMappedBufferResult.release()` —— Rust
+///   `get_message` 返回属主 MessageExt（无引用计数），无释放面对象。
+///
+/// `toMessageExtBrokerInner(msgExt)`（:1617-1636 行）逐字段：
+/// topic←`buildHalfTopic()`、body/flag/properties 原样、propertiesString
+/// 重编码、tagsCode←`tagsString2tagsCode(getTags())`、queueId=0、
+/// sysFlag/bornHost/bornTimestamp/storeHost/reconsumeTimes/msgId 透传、
+/// `waitStoreMsgOK=false`。Rust 对位 `TransactionalMessageBridge::
+/// renew_half_message_inner`（:653-682 行 —— 同 Java `renewHalfMessageInner`
+/// :257-273 行拷贝面：topic/body/queueId/msgId/sysFlag/tags/tagsCode/
+/// 属性串/born 时间戳/bornHost/storeHost + `waitStoreMsgOK=false`；flag/
+/// reconsumeTimes/storeTimestamp 保持新内零值 —— Java renew 亦不拷贝这三项，
+/// :1617-1636 行 `toMessageExtBrokerInner` 虽列 flag/reconsumeTimes 透传，
+/// 但 check 链路实走 renew 形（`DefaultTransactionalMessageCheckListener`
+/// → `TransactionalMessageService.check` → `putBackHalfMsgQueue`），本
+/// handler 是 admin 侧同源重排面，取仓内既有 renew 构造）。
+///
+/// 偏差注记：
+/// - Java `decodeMessageId` 失败抛 → catch 统一 remark；Rust `Err` 直落
+///   同 remark（decode 消息原文不换装 —— Java :1598 行 catch 落的是固定
+///   remark 串，**非** e.getMessage()，故 Err 与 None 分支 remark 同形）；
+/// - offset 查空 → Java `selectOneMessageByOffset` null → :1588 行
+///   `.getByteBuffer()` NPE → catch 固定 remark；Rust `None` 分支显式落
+///   同码同 remark（30 波 NPE 投影先例，此处 Java 落固定串非
+///   exceptionSimpleDesc，照原文）。
+pub fn handle_resume_check_half_message(
+    store: &crate::store::default_message_store::DefaultMessageStore,
+    request: &RemotingCommand,
+) -> RemotingCommand {
+    // Java :1578-1580 行 createResponseCommand(null) + header 解码。
+    let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
+    let header =
+        match crate::common::protocol_header::ResumeCheckHalfMessageRequestHeader::from_ext_fields(
+            request,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                resp.remark = Some(e);
+                return resp;
+            }
+        };
+    // Java :1582-1587 行 decodeMessageId + selectOneMessageByOffset +
+    // decode（Err → :1598-1602 行 catch 固定 remark；None → NPE 面同码）。
+    let msg_id = match header.msg_id.as_deref() {
+        Some(m) => m,
+        None => {
+            // Java msgId null → decodeMessageId 内 string 处理 NPE 面
+            //（"null".length()/substring 抛）→ catch 固定 remark。
+            resp.remark =
+                Some("Exception was thrown when putting message back to RMQ_SYS_TRANS_HALF_TOPIC."
+                    .to_string());
+            return resp;
+        }
+    };
+    let message_id = match crate::common::message::MessageDecoder::decode_message_id(msg_id) {
+        Ok(id) => id,
+        Err(_) => {
+            resp.remark =
+                Some("Exception was thrown when putting message back to RMQ_SYS_TRANS_HALF_TOPIC."
+                    .to_string());
+            return resp;
+        }
+    };
+    let msg = match store.commit_log.get_message(message_id.offset) {
+        Some(m) => m,
+        None => {
+            // offset 查空 → Java :1588 行 .getByteBuffer() NPE → catch 面。
+            resp.remark =
+                Some("Exception was thrown when putting message back to RMQ_SYS_TRANS_HALF_TOPIC."
+                    .to_string());
+            return resp;
+        }
+    };
+    // Java :1588 行 putUserProperty(TRANSACTION_CHECK_TIMES, "0")。
+    let mut msg = msg;
+    msg.message.set_property(
+        crate::common::message::message_const::PROPERTY_TRANSACTION_CHECK_TIMES,
+        "0",
+    );
+    // Java :1589-1591 行 putMessage(toMessageExtBrokerInner(msg)) —— Rust
+    // 走 renew_half_message_inner 同源构造（偏差注记见函数头）+ store 层
+    // put_message（含 check_store_status 门）+ dispatch（op/CQ 推进同
+    // put_back_to_half_queue_return_result 先例）。
+    let inner = crate::store::transaction::TransactionalMessageBridge::renew_half_message_inner(
+        &msg,
+    );
+    let mut inner = inner;
+    let put_result = store.put_message(&mut inner);
+    if put_result.status == crate::store::commit_log::PutMessageStatus::Ok {
+        store.dispatch_commit_log();
+        // Java :1593-1597 行 SUCCESS + remark null（log real topic 面：
+        // REAL_TOPIC 属性回显，std-only eprintln 同 17 波 called-by 形）。
+        eprintln!(
+            "Put message back to RMQ_SYS_TRANS_HALF_TOPIC. real topic={}",
+            msg.message
+                .properties
+                .get(crate::common::message::message_const::PROPERTY_REAL_TOPIC)
+                .map(|s| s.as_str())
+                .unwrap_or("null")
+        );
+        resp.code = ResponseCode::Success as i32;
+        resp.remark = None;
+    } else {
+        // Java :1598-1600 行 else：SYSTEM_ERROR + 固定 remark。
+        eprintln!("Put message back to RMQ_SYS_TRANS_HALF_TOPIC failed.");
+        resp.remark =
+            Some("Put message back to RMQ_SYS_TRANS_HALF_TOPIC failed.".to_string());
+    }
     resp
 }
 
@@ -9505,5 +9640,176 @@ mod tests {
             "{\"globalWhiteAddrs\":[],\"plainAccessConfigs\":[{\"accessKey\":\"RocketMQ102\",\"admin\":false,\"secretKey\":\"12345678\"}]}"
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // -- 323 RESUME_CHECK_HALF_MESSAGE ------------------------------------
+
+    /// 323 依赖：store 三联（consume_stats_deps2 同形）+ 半消息播种
+    ///（transaction 测试 prepared_inner 形：sysFlag PREPARED + TRAN_MSG=true
+    /// + UNIQ_KEY → put_half_message 走 parseHalfMessageInner 改写落盘）。
+    fn resume_deps(
+        tag: &str,
+    ) -> (
+        std::sync::Arc<crate::store::default_message_store::DefaultMessageStore>,
+        std::path::PathBuf,
+        String,
+    ) {
+        let dir = std::env::temp_dir().join(format!("arookieofc_mq_admin323_{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::store::commit_log::MessageStoreConfig {
+            mapped_file_size_commit_log: 1024 * 64,
+            mapped_file_size_consume_queue: 8,
+            store_path_root_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut store = crate::store::default_message_store::DefaultMessageStore::new(config);
+        store.load().unwrap();
+        let store = std::sync::Arc::new(store);
+        // Java: TransactionalMessageService.prepareMessage → putHalfMessage
+        //（半队列写 + parseHalfMessageInner：REAL_TOPIC/REAL_QID 备份、
+        // topic→RMQ_SYS_TRANS_HALF_TOPIC、queueId→0）。
+        let svc = crate::store::transaction::TransactionalMessageService::new(
+            store.clone(),
+            "broker-a",
+        );
+        let mut ext = crate::common::message::MessageExt::new(
+            "ResumeTopic",
+            b"resume-body".to_vec(),
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 10911),
+        );
+        ext.queue_id = 2;
+        ext.sys_flag = crate::common::message::message_sys_flag::TRANSACTION_PREPARED_TYPE;
+        ext.message.set_property(
+            crate::common::message::message_const::PROPERTY_TRANSACTION_PREPARED,
+            "true",
+        );
+        ext.message.set_property(
+            crate::common::message::message_const::PROPERTY_PRODUCER_GROUP,
+            "G323",
+        );
+        crate::common::message::set_uniq_id(&mut ext.message);
+        let inner = crate::common::message::MessageExtBrokerInner::from_ext(ext);
+        let r = svc.prepare_message(inner);
+        assert_eq!(
+            r.status,
+            crate::store::commit_log::PutMessageStatus::Ok,
+            "半消息播种须落盘成功"
+        );
+        store.dispatch_commit_log();
+        // msgId 由 storeHost + wroteOffset 拼（MessageDecoder.java:377-380 行
+        // decode 侧同源）——播种后从 commitlog 0 偏移直读半消息取物理偏移。
+        let half = store.commit_log.get_message(0).unwrap();
+        let msg_id = crate::common::message::MessageDecoder::create_message_id(
+            &std::net::SocketAddr::V4(half.store_host),
+            half.commit_log_offset,
+        );
+        (store, dir, msg_id)
+    }
+
+    /// Java :1582-1597 行 happy path：decodeMessageId → selectOne →
+    /// CHECK_TIMES=0 → putMessage PUT_OK → SUCCESS + remark null。
+    /// 回写后新记录 topic=RMQ_SYS_TRANS_HALF_TOPIC、REAL_TOPIC=ResumeTopic、
+    /// TRANSACTION_CHECK_TIMES=0。
+    #[test]
+    fn resume_check_happy_path_success() {
+        let (store, dir, msg_id) = resume_deps("happy");
+        let resp = handle_resume_check_half_message(
+            &store,
+            &admin_request(RequestCode::ResumeCheckHalfMessage, &[("msgId", &msg_id)], 743),
+        );
+        assert_eq!(resp.code, RC::Success as i32);
+        assert_eq!(resp.remark, None);
+        // 回写记录核面：播种 1 条（占 [0, S1)）+ 回写 1 条，回写记录
+        // 起点 = 半消息 store_size（第二条记录紧跟第一条之后）。
+        let first = store.commit_log.get_message(0).unwrap();
+        let tail = store
+            .commit_log
+            .get_message(first.store_size as i64)
+            .expect("回写记录应可读");
+        assert_eq!(tail.message.topic, "RMQ_SYS_TRANS_HALF_TOPIC");
+        assert_eq!(tail.queue_id, 0);
+        assert_eq!(
+            tail.message
+                .properties
+                .get(crate::common::message::message_const::PROPERTY_REAL_TOPIC)
+                .map(|s| s.as_str()),
+            Some("ResumeTopic")
+        );
+        assert_eq!(
+            tail.message
+                .properties
+                .get(crate::common::message::message_const::PROPERTY_TRANSACTION_CHECK_TIMES)
+                .map(|s| s.as_str()),
+            Some("0")
+        );
+        assert_eq!(tail.message.body, b"resume-body".to_vec());
+        std::mem::forget(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Java :1598-1602 行 catch 面：msgId 非法（错长）→ decodeMessageId
+    /// Err → SYSTEM_ERROR + 固定 remark（catch 落固定串非 e.getMessage()）。
+    #[test]
+    fn resume_check_bad_msg_id_system_error_fixed_remark() {
+        let (store, dir, _msg_id) = resume_deps("badid");
+        let resp = handle_resume_check_half_message(
+            &store,
+            &admin_request(
+                RequestCode::ResumeCheckHalfMessage,
+                &[("msgId", "ZZZ")],
+                744,
+            ),
+        );
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("Exception was thrown when putting message back to RMQ_SYS_TRANS_HALF_TOPIC.")
+        );
+        std::mem::forget(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// msgId 合法但 offset 查空 → Java :1588 行 .getByteBuffer() NPE →
+    /// catch 面 SYSTEM_ERROR + 同一固定 remark。
+    #[test]
+    fn resume_check_offset_miss_system_error_fixed_remark() {
+        let (store, dir, _msg_id) = resume_deps("miss");
+        // 1e12 超出 commitlog 现有文件界 → get_message None。
+        let msg_id = crate::common::message::MessageDecoder::create_message_id(
+            &std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::new(127, 0, 0, 1),
+                10911,
+            )),
+            1_000_000_000_000,
+        );
+        let resp = handle_resume_check_half_message(
+            &store,
+            &admin_request(RequestCode::ResumeCheckHalfMessage, &[("msgId", &msg_id)], 745),
+        );
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("Exception was thrown when putting message back to RMQ_SYS_TRANS_HALF_TOPIC.")
+        );
+        std::mem::forget(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// msgId 缺席（@CFNullable 可空）→ Java decodeMessageId(null) NPE 面 →
+    /// catch 固定 remark。
+    #[test]
+    fn resume_check_missing_msg_id_system_error_fixed_remark() {
+        let (store, dir, _msg_id) = resume_deps("noid");
+        let resp = handle_resume_check_half_message(
+            &store,
+            &admin_request(RequestCode::ResumeCheckHalfMessage, &[], 746),
+        );
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("Exception was thrown when putting message back to RMQ_SYS_TRANS_HALF_TOPIC.")
+        );
+        std::mem::forget(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
