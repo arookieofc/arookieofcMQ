@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::common::data_version::DataVersion;
-use crate::common::heartbeat_data::{ConsumeFromWhere, ConsumeType, HeartbeatData, MessageModel};
+use crate::common::heartbeat_data::{
+    CheckClientRequestBody, ConsumeFromWhere, ConsumeType, HeartbeatData, MessageModel,
+};
 use crate::common::{mix_all, perm_name, topic_validator};
 use crate::remoting::command::{LanguageCode, RemotingCommand, RequestCode, ResponseCode};
 
@@ -2597,11 +2599,13 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// Java: ClientManageProcessor#processRequest（HEART_BEAT / UNREGISTER_CLIENT）
+/// Java: ClientManageProcessor#processRequest（HEART_BEAT / UNREGISTER_CLIENT /
+/// CHECK_CLIENT_CONFIG）
 pub fn client_manage_processor(ctx: &ClientManageContext, request: &RemotingCommand) -> RemotingCommand {
     match RequestCode::from_i32(request.code) {
         Some(RequestCode::HeartBeat) => heart_beat(ctx, request),
         Some(RequestCode::UnregisterClient) => unregister_client(ctx, request),
+        Some(RequestCode::CheckClientConfig) => check_client_config(ctx, request),
         _ => {
             // Java: return null → 协议层 SYSTEM_ERROR
             let mut resp = RemotingCommand::create_response(ResponseCode::SystemError, request.opaque);
@@ -2818,6 +2822,65 @@ fn unregister_client(ctx: &ClientManageContext, request: &RemotingCommand) -> Re
     RemotingCommand::create_response(ResponseCode::Success, request.opaque)
 }
 
+/// Java: `ClientManageProcessor#checkClientConfig`
+///（`ClientManageProcessor.java:168-210`，4.9.2 tag；分发 :62 行 case，
+/// BrokerController.java:595/599 行 remoting + fast 双服务器注册）。
+///
+/// 判定主干复用 [`crate::common::filter::check_client_config`]（TAG 快答 →
+/// `enablePropertyFilter` 门 → `FilterFactory.compile`；顺序与 Java 一致），
+/// wire 链额外承载 body 解码两 NPE 面：
+/// - body 缺失（`byte[] null`）：Java `RemotingSerializable.decode` 首行
+///   `new String(null)` NPE → **外层** netty catch →
+///   SYSTEM_ERROR + `exceptionSimpleDesc`（"java.lang.NullPointerException"，
+///   `NettyRemotingAbstract.java:232-238`）；41/42+329 四兄弟同惯例；
+/// - 坏 JSON：Java fastjson 抛 `JSONException` → 同一外层 catch →
+///   SYSTEM_ERROR + 异常串；此处 remark = 解码错误原文（确定性投影）。
+///
+/// 判定面 remark 承重差异（`MQFilterException` 构造器 `super(cause)`，
+/// `MQFilterException.java:28-32`）：`setRemark(e.getMessage())` 实发
+/// **cause.toString()** = `"org.apache.rocketmq.filter.parser.{类名}: {详情}"`；
+/// 未知类型 / SQL92+null subString 两种 NPE message 为 null → remark null
+///（未知类型）/ `"java.lang.NullPointerException"`（SQL92+null）。已全部
+/// 收敛在 filter 侧枚举 `ParseFailed { message: Option<String> }`。
+///
+/// 偏差注记：`ENABLE_PROPERTY_FILTER` 现随静态翻正为 Java 默认
+/// `false`（`BrokerConfig.java:149`，此前 Rust 误标 true）。
+fn check_client_config(ctx: &ClientManageContext, request: &RemotingCommand) -> RemotingCommand {
+    let _ = ctx; // Java handler 只用 brokerConfig（开关为进程级静态）+ request。
+    // Java :169 行 createResponseCommand(null)。
+    let mut resp = RemotingCommand::create_response(ResponseCode::Success, request.opaque);
+    // Java :171-172 行 CheckClientRequestBody.decode（body None → 外层 NPE 面）。
+    let Some(body) = request.body.as_deref() else {
+        resp.code = ResponseCode::SystemError as i32;
+        resp.remark = Some("java.lang.NullPointerException".to_string());
+        return resp;
+    };
+    let request_body = match CheckClientRequestBody::decode(body) {
+        Ok(v) => v,
+        Err(e) => {
+            // Java: fastjson 抛错 → 外层 catch → SYSTEM_ERROR + 异常串
+            //（确定性投影：解码错误原文）。
+            resp.code = ResponseCode::SystemError as i32;
+            resp.remark = Some(e);
+            return resp;
+        }
+    };
+    // Java :174 行 `requestBody != null && getSubscriptionData() != null` ——
+    // 空串（fastjson → null）或缺 subscriptionData 键直接落到尾部 SUCCESS。
+    let Some(sub) = request_body.and_then(|b| b.subscription_data) else {
+        return resp;
+    };
+    // Java :178-203 行判定主干（TAG → 门 → 编译；classFilterMode 不在 wire 链）。
+    let result = crate::common::filter::check_client_config(
+        sub.expression_type.as_deref(),
+        sub.sub_string.as_deref(),
+        crate::broker::processor::enable_property_filter(),
+    );
+    resp.code = result.code();
+    resp.remark = result.remark();
+    resp
+}
+
 /// Java: ConsumerManageProcessor#processRequest
 /// （GET_CONSUMER_LIST_BY_GROUP / UPDATE_CONSUMER_OFFSET / QUERY_CONSUMER_OFFSET）
 pub fn consumer_manage_processor(
@@ -2994,6 +3057,7 @@ fn query_consumer_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::processor;
 
     fn ctx() -> ClientManageContext {
         ClientManageContext::new()
@@ -4085,5 +4149,205 @@ mod tests {
         assert_eq!(m.query_offset("g", "New", 1), 5, "新 key 加入");
         assert!(!m.merge_from_master("{bad"));
         assert!(!m.merge_from_master("   "));
+    }
+
+    // -- CHECK_CLIENT_CONFIG(46)（ClientManageProcessor.java:168-210，Wave 46）----
+
+    /// 组装 CheckClientRequestBody JSON body（fastjson 紧凑形态；
+    /// Java `MQClientAPIImpl.checkClientInBroker` 组装后 `encode()`）。
+    fn check_body(subscription_data_json: Option<&str>) -> Vec<u8> {
+        let mut s = String::from("{\"clientId\":\"cid-46\",\"group\":\"group-46\"");
+        if let Some(sub) = subscription_data_json {
+            s.push_str(",\"subscriptionData\":");
+            s.push_str(sub);
+        }
+        s.push('}');
+        s.into_bytes()
+    }
+
+    /// SQL92 订阅 fastjson 片段（SubscriptionData 字母序）。
+    fn sql92_sub_json(sub_string: &str) -> String {
+        format!(
+            "{{\"classFilterMode\":false,\"codeSet\":[],\"expressionType\":\"SQL92\",\"subString\":\"{}\",\"subVersion\":100,\"tagsSet\":[],\"topic\":\"Topic46\"}}",
+            sub_string
+        )
+    }
+
+    fn check_request(body: Vec<u8>) -> RemotingCommand {
+        let mut req = RemotingCommand::create_request(RequestCode::CheckClientConfig);
+        req.body = Some(body);
+        req
+    }
+
+    /// 开关夹具：入口复位为 Java 默认 false（processor 侧
+    /// `reset_send_state_for_test` 属发送面全局态，此处直接拨静态 + Drop 恢复）。
+    /// 持 processor 侧串行锁（`test_serial_guard_for_test`）防并行互扰。
+    struct RestorePropertyFilter46 {
+        old: bool,
+        // 中文注释：字段名下划线前缀 = 仅存活期语义（guard 在 Drop 里先拨回旧值）。
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for RestorePropertyFilter46 {
+        fn drop(&mut self) {
+            processor::set_enable_property_filter_for_test(self.old);
+        }
+    }
+    fn with_property_filter(v: bool) -> RestorePropertyFilter46 {
+        // 中文注释：拨的是 processor 进程级静态（与兄弟模块共用），必须持
+        // 同一把串行锁（test_serial_guard_for_test）防并行互扰。
+        let guard = processor::test_serial_guard_for_test();
+        let old = processor::enable_property_filter();
+        processor::set_enable_property_filter_for_test(v);
+        // 与 Drop 夹具串接：先拨回旧值再放锁（restore 先于 unlock 的栈序）。
+        RestorePropertyFilter46 { old, _guard: guard }
+    }
+
+    /// TAG 订阅 → SUCCESS + remark null（Java :179-180 行 `isTagType` 直通）。
+    #[test]
+    fn check_client_config_tag_success() {
+        let _restore = with_property_filter(false);
+        let c = ctx();
+        let resp = client_manage_processor(
+            &c,
+            &check_request(check_body(Some(&sql92_sub_json("a = 1").replace(
+                "\"expressionType\":\"SQL92\"",
+                "\"expressionType\":\"TAG\"",
+            )))),
+        );
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert_eq!(resp.remark, None);
+    }
+
+    /// SQL92 + 开关关（Java 默认）→ SYSTEM_ERROR + 原文 remark
+    ///（Java :182-185 行 `!isEnablePropertyFilter`）。
+    #[test]
+    fn check_client_config_sql92_gate_disabled() {
+        let _restore = with_property_filter(false);
+        let c = ctx();
+        let resp = client_manage_processor(
+            &c,
+            &check_request(check_body(Some(&sql92_sub_json("a = 1")))),
+        );
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("The broker does not support consumer to filter message by SQL92")
+        );
+    }
+
+    /// SQL92 + 开关开 + 合法表达式 → SUCCESS + remark null
+    ///（Java :187-197 行 try compile fall-through）。
+    #[test]
+    fn check_client_config_sql92_enabled_good_expression() {
+        let _restore = with_property_filter(true);
+        let c = ctx();
+        let resp = client_manage_processor(
+            &c,
+            &check_request(check_body(Some(&sql92_sub_json("a = 1")))),
+        );
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert_eq!(resp.remark, None);
+    }
+
+    /// SQL92 + 开关开 + 非法表达式 → SUBSCRIPTION_PARSE_FAILED(23) +
+    /// `setRemark(e.getMessage())`（Java :198-201 行 catch；MQFilterException
+    /// `super(cause)` → message = cause.toString() → parser 异常类名前缀）。
+    #[test]
+    fn check_client_config_sql92_enabled_bad_expression() {
+        let _restore = with_property_filter(true);
+        let c = ctx();
+        let resp = client_manage_processor(
+            &c,
+            &check_request(check_body(Some(&sql92_sub_json("a =")))),
+        );
+        assert_eq!(resp.code, ResponseCode::SubscriptionParseFailed as i32);
+        let remark = resp.remark.expect("catch 分支必置 remark");
+        assert!(
+            remark.starts_with("org.apache.rocketmq.filter.parser."),
+            "remark 须为 parser 异常 toString 形态: {remark}"
+        );
+        assert!(remark.contains("Encountered"));
+    }
+
+    /// 未知表达式类型 + 开关开 → `FilterFactory.get` 返回 null →
+    /// `.compile()` NPE → catch → 23 + remark **null**（Java 8 NPE message null）。
+    #[test]
+    fn check_client_config_unknown_type_parse_failed_null_remark() {
+        let _restore = with_property_filter(true);
+        let c = ctx();
+        let resp = client_manage_processor(
+            &c,
+            &check_request(check_body(Some(&sql92_sub_json("a = 1").replace(
+                "\"expressionType\":\"SQL92\"",
+                "\"expressionType\":\"FOO\"",
+            )))),
+        );
+        assert_eq!(resp.code, ResponseCode::SubscriptionParseFailed as i32);
+        assert_eq!(resp.remark, None, "NPE message 为 null → remark 不置");
+    }
+
+    /// body 缺失 → `new String(null)` NPE → 外层 catch → SYSTEM_ERROR +
+    /// `exceptionSimpleDesc`（NettyRemotingAbstract.java:232-238）。
+    #[test]
+    fn check_client_config_body_none_system_error() {
+        let _restore = with_property_filter(false);
+        let c = ctx();
+        let mut req = RemotingCommand::create_request(RequestCode::CheckClientConfig);
+        req.body = None;
+        let resp = client_manage_processor(&c, &req);
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(resp.remark.as_deref(), Some("java.lang.NullPointerException"));
+    }
+
+    /// 空 body 串 → fastjson `parseObject("")` → null（实测）→
+    /// handler `requestBody != null` 门旁路 → SUCCESS（Java :174 行）。
+    #[test]
+    fn check_client_config_empty_body_fastjson_null_face() {
+        let _restore = with_property_filter(false);
+        let c = ctx();
+        let resp = client_manage_processor(&c, &check_request(b"".to_vec()));
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert_eq!(resp.remark, None);
+    }
+
+    /// body 无 subscriptionData 键 → `getSubscriptionData()` null →
+    /// 直接落尾部 SUCCESS（Java :174 行 `&&` 短路）。
+    #[test]
+    fn check_client_config_missing_subscription_data_falls_through() {
+        let _restore = with_property_filter(false);
+        let c = ctx();
+        let resp = client_manage_processor(&c, &check_request(check_body(None)));
+        assert_eq!(resp.code, ResponseCode::Success as i32);
+        assert_eq!(resp.remark, None);
+    }
+
+    /// 坏 JSON body → fastjson 抛 `JSONException` → 外层 catch →
+    /// SYSTEM_ERROR + 异常串（确定性投影：解码错误原文）。
+    #[test]
+    fn check_client_config_garbage_body_system_error() {
+        let _restore = with_property_filter(false);
+        let c = ctx();
+        let resp = client_manage_processor(&c, &check_request(b"{oops".to_vec()));
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert!(resp.remark.is_some(), "外层 catch 必置 remark");
+    }
+
+    /// dispatch 接线：`client_manage_processor` 对 code 46 分派到
+    /// `check_client_config`（Java :62 行 + BrokerController :595/:599 注册）。
+    #[test]
+    fn check_client_config_dispatch_wired() {
+        let _restore = with_property_filter(false);
+        let c = ctx();
+        // body None 面（SYSTEM_ERROR + NPE remark）只能出自 check_client_config，
+        // 其余 dispatch 未知码路径 remark 为 "request type … not supported"。
+        let mut req = RemotingCommand::create_request(RequestCode::CheckClientConfig);
+        req.body = None;
+        let resp = client_manage_processor(&c, &req);
+        assert_eq!(resp.code, ResponseCode::SystemError as i32);
+        assert_eq!(
+            resp.remark.as_deref(),
+            Some("java.lang.NullPointerException"),
+            "code 46 须分派到 check_client_config 而非 not-supported 兜底"
+        );
     }
 }

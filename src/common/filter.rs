@@ -1104,19 +1104,25 @@ impl RetryMessageFilter {
 // broker 门控：checkClientConfig + 拉取侧 FILTER_DATA 校验
 // ---------------------------------------------------------------------------
 
-/// `checkClientConfig` 判定结果（Java: `ClientManageProcessor.java:168-204`）。
+/// `checkClientConfig` 判定结果（Java: `ClientManageProcessor.java:168-210`，4.9.2 tag）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckClientConfigResult {
-    /// `ResponseCode.SUCCESS`（TAG / 类过滤 / 编译通过，
+    /// `ResponseCode.SUCCESS`（TAG / 编译通过 / body 缺订阅旁路，
     /// `ClientManageProcessor.java:178-182,201-203`）。
     Success,
     /// `ResponseCode.SYSTEM_ERROR` + remark
     /// `"The broker does not support consumer to filter message by {type}"`
     ///（`ClientManageProcessor.java:184-188`）。
     PropertyFilterDisabled { expression_type: String },
-    /// `ResponseCode.SUBSCRIPTION_PARSE_FAILED`(23)，remark 为编译异常信息
-    ///（`ClientManageProcessor.java:190-198`，`response.setRemark(e.getMessage())`）。
-    ParseFailed { message: String },
+    /// `ResponseCode.SUBSCRIPTION_PARSE_FAILED`(23)，remark =
+    /// `setRemark(e.getMessage())`（`ClientManageProcessor.java:195-197`）。
+    /// `None` = Java 异常 message 为 null 的两种 NPE 面：
+    /// - 未知类型：`FilterFactory.get(type)` 返回 null → `.compile()` NPE
+    ///   （Java 8 NPE message 为 null）→ catch → 23 + remark null；
+    /// - SQL92 + null subString：`SelectorParser((String)null)` NPE → 同上
+    ///   （`MQFilterException` 构造器 `super(cause)` 透传 cause，
+    ///   `MQFilterException.java:28-32`）。
+    ParseFailed { message: Option<String> },
 }
 
 impl CheckClientConfigResult {
@@ -1136,27 +1142,55 @@ impl CheckClientConfigResult {
             CheckClientConfigResult::PropertyFilterDisabled { expression_type } => Some(format!(
                 "The broker does not support consumer to filter message by {expression_type}"
             )),
-            CheckClientConfigResult::ParseFailed { message } => Some(message.clone()),
+            CheckClientConfigResult::ParseFailed { message } => message.clone(),
         }
     }
 }
 
+/// Java: `MQFilterException(String, Throwable)` 构造器 `super(cause)`
+///（`filter/expression/MQFilterException.java:28-32`，4.9.2 tag）→
+/// `Throwable(Throwable)` 把 detailMessage 置为 **cause.toString()**，
+/// 故 handler `catch (Exception e)` 里 `setRemark(e.getMessage())` 发出去的是
+/// `"org.apache.rocketmq.filter.parser.{异常类名}: {详情}"`，不是
+/// `"Invalid MessageSelector. "`（那是 `getErrorMessage()`，handler 未用）。
+/// 异常类名按阶段取：词法期 `TokenMgrError`（JavaCC `TokenMgrError.java:20`，
+/// `extends Error`，被内层 `catch (Throwable)` 包住）、语法/语义期
+/// `ParseException`。Rust 编译器统一报 `"Encountered …"/"Unterminated …"`
+/// JavaCC 风格详情，类名前缀按词法/语法启发式归类。
+fn parse_exception_remark(detail: &str) -> String {
+    // JavaCC 词法期错误形态：`Unterminated string/quoted identifier literal`、
+    // `Invalid number`、`Encountered unexpected character`（TokenMgrError
+    // 词法路径，`filter.rs#tokenize` 一一对应）。
+    let lex_error = detail.starts_with("Unterminated")
+        || detail.starts_with("Invalid number")
+        || detail.starts_with("Encountered unexpected character");
+    let class = if lex_error {
+        "TokenMgrError"
+    } else {
+        "ParseException"
+    };
+    format!("org.apache.rocketmq.filter.parser.{}: {}", class, detail)
+}
+
 /// broker `CHECK_CLIENT_CONFIG` 门控（Java: `ClientManageProcessor#checkClientConfig`，
-/// `ClientManageProcessor.java:168-204`）。
+/// `ClientManageProcessor.java:168-210`，4.9.2 tag）。
 ///
-/// 顺序与 Java 完全一致：类过滤旁路（`ExpressionMessageFilter` 短路 → 成功）
-/// → TAG 直接成功 → 非 TAG 查 `enablePropertyFilter` 门控
-///（Java `BrokerConfig#isEnablePropertyFilter`，`BrokerConfig.java:664-666`）
-/// → `FilterFactory.compile`（`ClientManageProcessor.java:191`），失败即 23。
+/// 顺序与 Java 完全一致：TAG（`ExpressionType.isTagType`，null/""/TAG → true）
+/// 直接成功 → 非 TAG 查 `enablePropertyFilter` 门控（Java
+/// `BrokerConfig#isEnablePropertyFilter`，`BrokerConfig.java:664-666`，默认
+/// `false`）→ `FilterFactory.INSTANCE.get(type).compile(subString)`
+///（`ClientManageProcessor.java:191`），catch 即 23。
+///
+/// 注意：**wire handler 链上没有 classFilterMode 旁路**——`classFilterMode`
+/// 只在拉取侧 `ExpressionMessageFilter#isMatchedByCommitLog` 短路，不参与本判定。
+/// `subString` 为 `None`（Java null）：未知类型走 NPE 面（remark null）；
+/// SQL92 走 `SelectorParser((String)null)` NPE（remark
+/// `"java.lang.NullPointerException"`）。
 pub fn check_client_config(
     expression_type: Option<&str>,
     sub_string: Option<&str>,
-    class_filter_mode: bool,
     enable_property_filter: bool,
 ) -> CheckClientConfigResult {
-    if class_filter_mode {
-        return CheckClientConfigResult::Success;
-    }
     if is_tag_type(expression_type) {
         return CheckClientConfigResult::Success;
     }
@@ -1165,9 +1199,26 @@ pub fn check_client_config(
             expression_type: expression_type.unwrap_or("").to_string(),
         };
     }
-    match compile(sub_string.unwrap_or("")) {
+    if expression_type != Some(EXPRESSION_TYPE_SQL92) {
+        // Java: `FilterFactory.get(type)` 只注册了 SqlFilter（`FilterFactory.java:32-34`
+        // static block），未知类型返回 null → `.compile()` NPE → catch →
+        // 23 + remark null（Java 8 NPE message 为 null）。
+        return CheckClientConfigResult::ParseFailed { message: None };
+    }
+    let Some(sql) = sub_string else {
+        // Java: `SqlFilter#compile(null)` → `SelectorParser((String)null)` NPE
+        //（`SelectorParser.java:74-76` `new StringReader(null)`）→
+        // 23 + `"java.lang.NullPointerException"`（NPE message = null，
+        // `exceptionSimpleDesc` 类名直出）。
+        return CheckClientConfigResult::ParseFailed {
+            message: Some("java.lang.NullPointerException".to_string()),
+        };
+    };
+    match compile(sql) {
         Ok(_) => CheckClientConfigResult::Success,
-        Err(e) => CheckClientConfigResult::ParseFailed { message: e },
+        Err(e) => CheckClientConfigResult::ParseFailed {
+            message: Some(parse_exception_remark(&e)),
+        },
     }
 }
 
@@ -1508,29 +1559,43 @@ mod tests {
 
     #[test]
     fn check_client_config_gate() {
-        // Java: ClientManageProcessor.java:178-198。
-        let ok = check_client_config(Some("TAG"), Some("TagA||TagB"), false, false);
+        // Java: ClientManageProcessor.java:178-198（wire 链无 classFilterMode 旁路）。
+        let ok = check_client_config(Some("TAG"), Some("TagA||TagB"), false);
         assert_eq!(ok, CheckClientConfigResult::Success);
         assert_eq!(ok.code(), SUCCESS);
         assert_eq!(ok.remark(), None);
 
-        let gated = check_client_config(Some("SQL92"), Some("a = 1"), false, false);
+        let gated = check_client_config(Some("SQL92"), Some("a = 1"), false);
         assert_eq!(gated.code(), SYSTEM_ERROR);
         assert!(gated.remark().unwrap().contains("SQL92"));
 
-        let bad = check_client_config(Some("SQL92"), Some("a ="), false, true);
+        let bad = check_client_config(Some("SQL92"), Some("a ="), true);
         assert_eq!(bad.code(), SUBSCRIPTION_PARSE_FAILED);
-        assert!(bad.remark().is_some());
+        // Java: MQFilterException `super(cause)` → e.getMessage() = cause.toString()
+        //（MQFilterException.java:28-32）→ 前缀 = 异常类名。
+        let bad_remark = bad.remark().unwrap();
+        assert!(
+            bad_remark.starts_with("org.apache.rocketmq.filter.parser."),
+            "remark 前缀须为 parser 异常类名: {bad_remark}"
+        );
+        assert!(bad_remark.contains("Encountered"));
 
-        let good = check_client_config(Some("SQL92"), Some("a = 1"), false, true);
+        let good = check_client_config(Some("SQL92"), Some("a = 1"), true);
         assert_eq!(good, CheckClientConfigResult::Success);
 
-        let class = check_client_config(Some("SQL92"), Some("garbage((("), true, false);
-        assert_eq!(class, CheckClientConfigResult::Success);
+        // Java: ClientManageProcessor.java:191 `FilterFactory.get("FOO")` → null
+        // → `.compile()` NPE → catch → 23 + remark null（NPE message 为 null）。
+        let unknown = check_client_config(Some("FOO"), Some("a = 1"), true);
+        assert_eq!(unknown.code(), SUBSCRIPTION_PARSE_FAILED);
+        assert_eq!(unknown.remark(), None);
 
         // Java: ExpressionType.java:61-66 —— "" 同 TAG，直接成功。
-        let empty = check_client_config(Some(""), Some("a = 1"), false, false);
+        let empty = check_client_config(Some(""), Some("a = 1"), false);
         assert_eq!(empty, CheckClientConfigResult::Success);
+
+        // Java: ExpressionType.isTagType(null) → true（61-66 行三元首支）。
+        let null_type = check_client_config(None, Some("a = 1"), false);
+        assert_eq!(null_type, CheckClientConfigResult::Success);
     }
 
     #[test]

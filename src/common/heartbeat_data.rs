@@ -417,6 +417,116 @@ impl Default for SubscriptionData {
     }
 }
 
+/// Java: `common/protocol/body/CheckClientRequestBody.java:23-52`（4.9.2 tag，
+/// `extends RemotingSerializable`）—— `clientId`/`group` 可 null，
+/// `subscriptionData` 为 heartbeat 包的 `SubscriptionData`。
+/// 用途：`CHECK_CLIENT_CONFIG`(46) 请求体
+///（`MQClientAPIImpl.checkClientInBroker` 组装 `{clientId, group,
+/// subscriptionData}` 后 `encode()` 成 body）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckClientRequestBody {
+    /// Java 24 行 `clientId`；缺键/`null` → `None`。
+    pub client_id: Option<String>,
+    /// Java 26 行 `group`；缺键/`null` → `None`。
+    pub group: Option<String>,
+    /// Java 28 行 `subscriptionData`；缺键/`null` → `None`（Java null，
+    /// handler `requestBody.getSubscriptionData() != null` 门直接旁路）。
+    pub subscription_data: Option<SubscriptionData>,
+}
+
+impl CheckClientRequestBody {
+    /// Java: `RemotingSerializable#decode`（`new String(data, UTF_8)` +
+    /// `JSON.parseObject`）—— 本移植两条 NPE 面拆开：
+    /// - body `None`：Java handler 直收 `byte[] null` → `new String(null)` NPE，
+    ///   走外层 catch（wire 层 SYSTEM_ERROR），不经此函数；
+    /// - body `Some(空)`：fastjson `parseObject("")` → **null**（实测），
+    ///   handler `requestBody != null` 门旁路 → SUCCESS。此处返回 `Ok(None)`
+    ///   精确承载该 face；
+    /// - 非 UTF-8：Java 以 U+FFFD 替换后继续（fastjson 抛错 → 外层 catch），
+    ///   此处 fail-closed `Err`（偏差 6 惯例）；
+    /// - 坏 JSON：`Err`（Java fastjson 抛 `JSONException` → 外层 catch）。
+    pub fn decode(bytes: &[u8]) -> Result<Option<Self>, String> {
+        let s = std::str::from_utf8(bytes).map_err(|_| "body 非 UTF-8".to_string())?;
+        Self::from_json(s)
+    }
+
+    /// Java: `RemotingSerializable#fromJson`（`JSON.parseObject`）。
+    /// 空串/`"null"` → `Ok(None)`（fastjson 语义：null 入参/空串 → null 引用）；
+    /// 未知键跳过；`subscriptionData` 复用 [`parse_subscription_data`]
+    ///（缺键默认值同 heartbeat 面：`subVersion`=now、`expressionType`="TAG"）。
+    pub fn from_json(s: &str) -> Result<Option<Self>, String> {
+        let trimmed = s.trim_matches(|c: char| c.is_whitespace());
+        if trimmed.is_empty() || trimmed == "null" {
+            return Ok(None);
+        }
+        let mut cur = JsonCursor::new(s);
+        let v = parse_check_client_request_body(&mut cur)?;
+        cur.end()?;
+        Ok(Some(v))
+    }
+}
+
+/// Java: `CheckClientRequestBody.java:23-28` 反序列化 —— 三键直取；
+/// 未知键跳过（fastjson 宽容语义）；重复键首见胜（与 heartbeat 面一致）。
+fn parse_check_client_request_body(cur: &mut JsonCursor) -> Result<CheckClientRequestBody, String> {
+    cur.expect('{')?;
+    let mut data = CheckClientRequestBody {
+        client_id: None,
+        group: None,
+        subscription_data: None,
+    };
+    let mut seen = (false, false, false);
+    if cur.peek() == Some('}') {
+        cur.pos += 1;
+        return Ok(data);
+    }
+    loop {
+        let key = cur.parse_string()?;
+        cur.expect(':')?;
+        match key.as_str() {
+            "clientId" => {
+                if !seen.0 {
+                    seen.0 = true;
+                    if !cur.consume_null() {
+                        data.client_id = Some(cur.parse_string()?);
+                    }
+                } else {
+                    cur.skip_value()?;
+                }
+            }
+            "group" => {
+                if !seen.1 {
+                    seen.1 = true;
+                    if !cur.consume_null() {
+                        data.group = Some(cur.parse_string()?);
+                    }
+                } else {
+                    cur.skip_value()?;
+                }
+            }
+            "subscriptionData" => {
+                if !seen.2 {
+                    seen.2 = true;
+                    if !cur.consume_null() {
+                        data.subscription_data = Some(parse_subscription_data(cur)?);
+                    }
+                } else {
+                    cur.skip_value()?;
+                }
+            }
+            _ => cur.skip_value()?,
+        }
+        match cur.peek() {
+            Some(',') => cur.pos += 1,
+            Some('}') => {
+                cur.pos += 1;
+                return Ok(data);
+            }
+            other => return Err(format!("JSON 对象期望 ','/}}，实际 {:?}", other)),
+        }
+    }
+}
+
 /// Java: `HeartbeatData.java:27`（`extends RemotingSerializable`）—— `clientID`（28 行，
 /// 可 null）+ `producerDataSet/consumerDataSet = new HashSet<>()`（29-30 行）
 /// + `withoutSub`（5.3.0 新增 `private boolean isWithoutSub`，本移植线字节键取
